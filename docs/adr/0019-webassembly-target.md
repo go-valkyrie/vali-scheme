@@ -2,7 +2,7 @@
 
 - **Status:** Proposed
 - **Date:** 2026-11-18
-- **Related:** 0002 (32-bit targets), 0003 (strategies, stack maps), 0004 #11 (deferred here), 0005 (bytecode as the code generator's input), 0006 (ABI version), 0008 (isolates as futures), 0009 (capabilities), 0013 (standalone executables), 0014 (line tables), 0016 (native libraries), 0017 (the IR)
+- **Related:** 0002 (32-bit targets), 0003 (strategies, stack maps), 0004 #11 (deferred here), 0005 (bytecode as the code generator's input), 0006 (ABI version), 0008 (isolates as futures), 0009 (capabilities), 0013 (standalone executables), 0014 (line tables), 0016 (native libraries), 0017 (the IR), 0026 (async integration)
 
 ## Context
 
@@ -59,7 +59,7 @@ A WebAssembly build also has to reach native code. There are two kinds:
    - **Calls, returns and tail calls:** a call writes the return word and `return_call`s the callee; a return `return_call_indirect`s through the word; a tail call reuses the frame and `return_call`s. A closure's code word (ADR 0002) holds the entry's table index.
    - **Values live in WebAssembly locals only within one piece.** Whatever is live across a call is already kept in frame slots (ADR 0004 #5).
 6. **The collector never scans the engine's stack.** At every call that can collect, live values are in frame slots, so a stack map is a statement of which slots are live. That is the format ADR 0004 #5 already uses. Locals that hold pointers are reloaded after such a call.
-7. **Continuations and suspension follow ADR 0004 #8 and #9 unchanged.** Capturing seals segments, and the underflow flag copies frames back lazily. The engine's stack under the running piece holds only the run loop, so a task suspends by returning to the loop, and the isolate's future returns `Pending` (ADR 0008 #4). Nested runs for Rust callbacks (ADR 0004 #10) work as they do natively.
+7. **Continuations and suspension follow ADR 0004 #8 and #9 unchanged.** Capturing seals segments, and the underflow flag copies frames back lazily. The engine's stack under the running piece holds only the run loop, so a task suspends by returning to the loop, and the isolate's future returns `Pending` (ADR 0008 #4). Rust code calls Scheme only by awaiting a call (ADR 0004 #10), as it does natively.
 8. **Raising and escaping drop segments, which are data.** Scheme errors don't need WebAssembly exceptions. Fuel and the memory limit (ADR 0009 #21) apply unchanged.
 9. **Backtraces walk the explicit stack.** A return word identifies a continuation function, and each function has a debug record (ADR 0004 #6): its name, line table (ADR 0014) and inline chain. One backtrace builder serves tier 0 and compiled code. The name section names each piece `f` and `f@k` for continuation `k`, so engine traces, which show only the innermost piece, still make sense. Generating DWARF for browser and Wasmtime debuggers is left open. Proper tail calls drop frames here as everywhere (ADR 0004, Consequences).
 10. **The ABI version (ADR 0006 #4) covers the WebAssembly generator too:** the return word's meaning, the function-table layout and the runtime functions' imports.
