@@ -2,14 +2,14 @@
 
 - **Status:** Accepted
 - **Date:** 2026-11-17
-- **Related:** 0002 (the Port and Rust-object heap types), 0003 (handles, freeing), 0004 (Rust never in the middle of a Scheme stack), 0007 #5 (bridges declare Rust types), 0008 (isolates are `Send`), 0009 (loaders, expansion-safe bridges)
+- **Related:** 0002 (the Port and Rust-object heap types), 0003 (handles, freeing), 0004 (Rust never in the middle of a Scheme stack), 0007 #5 (bridges declare Rust types), 0008 (isolates are `Send` when their runtime is), 0009 (loaders, expansion-safe bridges), 0026 (async bridges, runtimes)
 
 ## Context
 
 Vali is embedded in Rust programs, so how Rust code is exposed to Scheme is most of what an embedder sees. Several records already assume a bridge layer without designing it:
 
 - ADR 0007 #5: bridges declare ordinary Rust parameter types, converted by exactness, with an error naming the argument.
-- ADR 0004 #10: a bridge returns a value, asks for a tail call, or returns a future; Rust is never in the middle of a Scheme stack, except in a nested run behind a continuation barrier.
+- ADR 0004 #10: a bridge returns a value, asks for a tail call, or returns a future; Rust is never in the middle of a Scheme stack, and Rust code that needs Scheme's answer awaits a call (ADR 0026 #30).
 - ADR 0009 #15 to #18: a bridge's author marks it expansion-safe, with a version, where it is defined.
 - ADR 0003: bridged Rust objects hold handles, not Scheme values the collector must trace.
 - ADR 0002: the heap reserves types for ports and Rust objects.
@@ -33,10 +33,10 @@ What makes an embedding API pleasant, judging by mlua, pyo3, rquickjs and wasmti
 
 ### How aliasing is ruled out
 
-A bridge taking `&mut T` must not see the same object through another reference. Without threads (ADR 0008), two cases remain: one call passing the same object for a `&mut` parameter and another parameter, as `(copy-port! p p)` could; and a nested run (ADR 0004 #10), where Rust waiting on a Scheme callback holds `&mut T` while the callback reaches the same object. Async bridges cannot conflict, since their futures are `'static` and hold no borrow across an `await`.
+A bridge taking `&mut T` must not see the same object through another reference. Without threads (ADR 0008), and with no Rust code waiting synchronously on Scheme (ADR 0004 #10), two cases remain: one call passing the same object for a `&mut` parameter and another parameter, as `(copy-port! p p)` could; and host code in `Cx::with` borrowing the same object twice. Async bridges cannot conflict, since their futures are `'static` and hold no borrow across an `await`.
 
 - **A borrow flag per table entry**, set as arguments convert and cleared when the call ends, by a guard, on return, error and panic alike. A conflict raises a Scheme condition. A load and a store per object argument. This is what pyo3, mlua and wasmtime do.
-- **A per-call alias check**, comparing a call's object arguments, plus a rule that a nested run cannot start while a bridge holds an object borrow. No per-object state, but the rule is coarse: holding a `&mut` across a nested run always fails, even when the callback never reaches the object, so authors must re-borrow through `Obj<T>` after it.
+- **A per-call alias check**, comparing a call's object arguments. No per-object state, but it sees only one call's arguments, so host borrows need a check of their own.
 
 ### How bindings reach the expander
 
@@ -57,10 +57,10 @@ The expander needs a library's export names at compile time; the isolate needs t
 6. **Bridges see the isolate through an object-safe context, not `Cx<S>`.** A native library must not depend on the memory strategy, since the compiler sees it through the loader without knowing which strategy will run it. Conversions reach the isolate through a `dyn` context trait that `Cx<S>` implements: one dynamic call at the boundary. Vali's core primitives stay monomorphic `NativeFn<S>`, as now, where calls are hot.
 7. **Borrows are checked per object.** Each table entry has a borrow flag, set as a receiver or another `&T` or `&mut T` parameter converts and cleared when the call ends, however it ends; host code borrowing through `Cx::with` checks it too. A conflicting borrow raises "*procedure*: *name* is already borrowed", never undefined behaviour.
 8. **Native libraries come through the loader.** A loader serves a library either as source or as a native library, `Arc<NativeLibrary>`. The compiler turns a native library into a module whose variables link to its functions, each by the library's identity and the function's name, and exports them, so expansion, imports and linking treat it as any other library. The compiled program keeps the `Arc`, and loading it registers the library with the isolate, where the module's links find exactly those functions as it loads, so the export list and the bindings cannot disagree. No procedure turns a string into a native function, so code can reach a native library only by importing it. The expander's isolate registers the program's native libraries too, but there a function not marked expansion-safe is a stub that fails when called (ADR 0009 #17). Vali's own native libraries, such as `(vali ports)`, are deterministic and marked so; every isolate registers them as it installs the primitives.
-9. **A panic in a bridge becomes a Scheme condition** naming the procedure (ADR 0007), and leaves the isolate usable; the borrow guards and the table stay consistent because both are released by `Drop`. **A panic in a core primitive poisons the isolate.** Primitives work on raw heap words, so one that panics partway through an update may leave an object Scheme can still reach half-written. The VM catches the panic so it never unwinds through frames, records it, and returns `Error::Poisoned` naming the primitive. Like `Exit` and `OutOfFuel` it is not a condition: no `guard`, handler or `dynamic-wind` after thunk runs, since that is Scheme code on a suspect heap. Every later `Cx::call` or `run` returns the same error, and the host drops the isolate. An error a primitive returns is unchanged and stays catchable. Poisoning the isolate rather than only the task is deliberate: tasks share one heap.
+9. **A panic poisons the isolate (not built yet: today a bridge's panic is a catchable condition, and only a core primitive's poisons),** in a bridge, sync or async, and in a core primitive alike. It is a programmer error, not a condition (ADR 0026 #18). Primitives work on raw heap words, so one that panics partway through an update may leave an object Scheme can still reach half-written, and a bridge's panic is treated the same, for one rule. The VM catches the panic so it never unwinds through frames, records it, and re-raises it as a panic from the host call that hit it. No `guard`, handler or `dynamic-wind` after thunk runs, since that is Scheme code on a suspect heap. Every later call returns `Error::Poisoned`, naming the procedure and what the panic said, and the host drops the isolate. An error a bridge or primitive returns is unchanged and stays catchable, and a bridge author who wants resilience catches the panic inside the bridge and returns `Err`. Poisoning the isolate rather than only the task is deliberate: tasks share one heap.
 10. **Ports are Vali's first Rust objects.** One `Port` type, with an input or output direction, textual or binary, its procedures bridges in the native library `(vali ports)` that `(scheme base)` wraps to supply the current ports. Its data is a string or a bytevector for now; each isolate's console ports are string ports the host gives input to and takes output from. Files and sockets, and backends a host adds, come with capabilities, through a backend trait. `port?` is a type check on `Port`.
 
-11. **Async bridges** (`async fn`, ADR 0008 #8) come with the async integration, converting through the same traits.
+11. **Async bridges** (`async fn`, ADR 0008 #8) convert through the same traits and are declared as functions that return a future, which must be `Send` and `'static` and holds no Scheme value and no borrow across an await. ADR 0026 #3 and #13 to #17 settle them: a bridge may be generic over the runtime, `#[bridge] impl<R: Runtime> ...`, with `NativeLibrary<R>` generic, so a runtime-specific bridge is a `NativeLibrary<Tokio>` and registering it on `Smol` is a compile error; a bridge returns a future whose synchronous part does the borrowing; `Resume<T>` serves callback-style APIs; and `SchemeFn<Args, Ret, R>`, a typed `Callable<R>` that is also a parameter type, lets a bridge call a Scheme procedure with `call_in(&ctx, args)` under the call context `cx.call_context()` supplies, or `call_with(args, opts)` for a new root call. A bridge may also declare a fuel cost, fixed or computed from its arguments (ADR 0026 #8). Not built yet.
 
 ## Consequences
 
@@ -72,11 +72,11 @@ The expander needs a library's export names at compile time; the isolate needs t
 
 ## Alternatives considered
 
-The per-call alias check was rejected for the borrow flag: the flag costs about the same, is local to the conversion code, and does not fail code that keeps a borrow across a nested run that never reaches the object. A separate registry for native libraries was rejected for the loader, so the export list and the bindings cannot disagree. Inline objects were rejected for boxed ones, which work for any type and need no pinned space.
+The per-call alias check was rejected for the borrow flag: the flag costs about the same, is local to the conversion code, and checks host borrows through `Cx::with` with the same mechanism. A separate registry for native libraries was rejected for the loader, so the export list and the bindings cannot disagree. Inline objects were rejected for boxed ones, which work for any type and need no pinned space.
 
 ## Left open
 
-- The async bridge API, with the async integration.
+- The macro's spelling of async and generic bridges, and how a result that may be a value or a future is typed (ADR 0026 #3 and #13 to #16).
 - Weak handles, for Rust objects that must refer to Scheme values in cycles.
 
 ## References
