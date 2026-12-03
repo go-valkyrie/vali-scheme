@@ -17,10 +17,12 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     // The decoder validates, so what it returns must encode, and decode to
-    // the same module again.
+    // the same module again. Compared by encoding, not `==`: a NaN flonum
+    // constant is never `==` to itself, as `Constant` has it on purpose.
     let encoded = vali_dist::encode(&module).expect("a decoded module is valid");
     let again = vali_dist::decode(&encoded).expect("an encoded module decodes");
-    assert!(again == module, "encoding a decoded module changed it");
+    let reencoded = vali_dist::encode(&again).expect("a decoded module is valid");
+    assert!(reencoded == encoded, "encoding a decoded module changed it");
 
     if let Ok(plain) = vali_bytecode::convert(&module) {
         let _ = vali_bytecode::validate(&plain);

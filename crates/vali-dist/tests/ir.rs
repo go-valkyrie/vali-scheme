@@ -510,6 +510,21 @@ mod encoding {
         assert_eq!(decoded.constants, module.constants);
     }
 
+    /// A NaN flonum keeps its bits through a round trip, though it is never
+    /// `==` to itself: what the `ir` fuzz target checks by encoding.
+    #[test]
+    fn nan_constants_survive_encoding() {
+        let mut module = sum();
+        module.constants.extend([
+            Constant::Flonum(f64::from_bits(0xffff_fffe_0a31_b715)),
+            Constant::Flonum(f64::NAN),
+        ]);
+        let bytes = encode(&module).unwrap();
+        let decoded = decode(&bytes).unwrap();
+        assert!(decoded != module);
+        assert_eq!(encode(&decoded).unwrap(), bytes);
+    }
+
     #[test]
     fn labelled_constants_survive_encoding() {
         let mut module = sum();
