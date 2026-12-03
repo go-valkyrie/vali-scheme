@@ -1,0 +1,244 @@
+export const meta = {
+  name: 'vali-review',
+  description: 'Review one Gerrit patch set of a Vali change: context, four independent reviewers, adversarial verification, then a gerrit-review answer (not posted)',
+  whenToUse: 'A deep review of a Vali change or design record on GerritHub. args: {change: 1261146, patchset: 3, model?: \'opus\'}',
+  phases: [
+    { title: 'Context', detail: 'fetch the patch set, read what it relies on, gather related work' },
+    { title: 'Review', detail: 'four reviewers, each on one dimension, blind to earlier review' },
+    { title: 'Verify', detail: 'one skeptic per reviewer tries to refute each finding' },
+    { title: 'Answer', detail: 'dedupe, follow up earlier threads, vote, write the answer with review.sh' },
+  ],
+}
+
+const change = args && Number(args.change)
+const patchset = args && Number(args.patchset)
+if (!change || !patchset) throw new Error('args must be {change, patchset}')
+// Every agent names its model, so the run doesn't depend on the machine's
+// default subagent model. The context and answer steps are mechanical
+// and stay on Sonnet; `model` is the reviewers' and verifiers'.
+const model = (args && args.model) || 'opus'
+const ref = `${change},${patchset}`
+const scripts = '.claude/skills/gerrit-review/scripts'
+const reviewDir = `.review/wf-${change}-${patchset}-${model}`
+
+const BRIEF = {
+  type: 'object',
+  properties: {
+    rev: { type: 'string', description: "the patch set's commit hash" },
+    kind: { type: 'string', enum: ['code', 'design', 'mixed'], description: 'design = a change that is mostly docs/adr/' },
+    files: { type: 'array', items: { type: 'string' } },
+    summary: { type: 'string', description: 'what the change does, in a short paragraph, from the commit message and diff' },
+    relies_on: { type: 'array', items: { type: 'string' }, description: 'ADRs, source files and types the change touches or depends on, each with a few words on why' },
+    related_work: { type: 'string', description: 'the stack, other open changes and open issues that bear on this one, and what each says; or "none"' },
+    commit_rules: { type: 'string', description: 'any commit-message rule from AGENTS.md the commit breaks (subject type and scope, lower-case description, no full stop, body wrapped at 72, only Fixes/Co-Authored-By/Change-Id trailers, a Fixes: for each issue it resolves and none for one it does not), or "none"' },
+    cutoff: { type: ['string', 'null'], description: "when the next patch set was uploaded (its `created`, as Gerrit gives it), or null if this is the current patch set" },
+  },
+  required: ['rev', 'kind', 'files', 'summary', 'relies_on', 'related_work', 'commit_rules', 'cutoff'],
+}
+
+const FINDINGS = {
+  type: 'object',
+  properties: {
+    findings: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          file: { type: 'string', description: 'repo-relative path of a file the change changes' },
+          line: { type: ['integer', 'null'], description: 'line as `git show REV:path` numbers it; null for the whole file' },
+          severity: { type: 'string', enum: ['blocking', 'not_blocking', 'nit'] },
+          problem: { type: 'string', description: 'one sentence' },
+          evidence: { type: 'string', description: 'what shows it: the input, sequence, probe and its output, or the contradicting text with locations' },
+          fix: { type: 'string' },
+        },
+        required: ['file', 'line', 'severity', 'problem', 'evidence', 'fix'],
+      },
+    },
+    checked: { type: 'array', items: { type: 'string' }, description: 'things you verified that hold up, one line each, with how you know' },
+  },
+  required: ['findings', 'checked'],
+}
+
+const VERDICTS = {
+  type: 'object',
+  properties: {
+    verdicts: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          index: { type: 'integer' },
+          status: { type: 'string', enum: ['confirmed', 'partly', 'rejected'] },
+          severity: { type: 'string', enum: ['blocking', 'not_blocking', 'nit'], description: 'the severity you would give it' },
+          reason: { type: 'string' },
+        },
+        required: ['index', 'status', 'severity', 'reason'],
+      },
+    },
+  },
+  required: ['verdicts'],
+}
+
+const ANSWER = {
+  type: 'object',
+  properties: {
+    vote: { type: 'integer', enum: [-1, 0, 1] },
+    answer_path: { type: 'string' },
+    comments: { type: 'integer' },
+    replies: { type: 'integer' },
+    dropped: { type: 'array', items: { type: 'string' }, description: 'findings left out, each with why: "thread N settled it" or "duplicate of <finding>"' },
+  },
+  required: ['vote', 'answer_path', 'comments', 'replies', 'dropped'],
+}
+
+const SEVERITY = `Severity:
+- blocking: the change must not land as is. In code: a bug, a safety hole, a lost check, a panic where an error belongs, a cost that grows badly on inputs programs will meet, a test that can't fail. In a design record: a decision that cannot work as written (it deadlocks, is unsound, cannot be expressed in Rust, contradicts itself so an implementer must guess), or one that breaks a guarantee the record itself or another ADR makes (a limit that can be escaped, a promise that something never blocks or never leaks). How many words the fix takes doesn't matter.
+- not_blocking: worth acting on, but the change can land without it: an unstated cost, a missing alternative, an imprecise but recoverable description.
+- nit: wording, a citation, a typo.`
+
+const BLIND = `Do not read the change's earlier review in any form: no \`history.sh\`, no \`review.sh threads\`, no Gerrit comments or review messages, no interdiff. Judge the patch set as it stands, fresh.`
+
+const GROUND = (brief) => `You are reviewing Gerrit change ${ref} of Vali (commit ${brief.rev}), a Scheme built to be embedded in Rust hosts.
+
+The working tree is main plus a pending review-skill edit; it is NOT the change. Read the change with \`git show ${brief.rev}\`, a file as the change has it with \`git show ${brief.rev}:path\`, and as before with \`git show ${brief.rev}^:path\`. Code "as built" is what \`${brief.rev}^\` has.
+
+${BLIND}
+
+Context gathered for you:
+- Kind: ${brief.kind}. Files: ${brief.files.join(', ')}
+- What it does: ${brief.summary}
+- It relies on: ${brief.relies_on.join('; ')}
+- Related work: ${brief.related_work}
+
+Probing: when something looks off, check it by running it, never in this working tree. Make a scratch dir with \`mktemp -d\`. For Scheme behaviour, follow the "Probe what looks wrong" section of .claude/skills/gerrit-review/SKILL.md. For a Rust claim, write a tiny cargo crate there.
+
+Report every finding you can point to. Severity decides blocking vs not_blocking vs nit; it never decides whether you report it.
+
+${SEVERITY} A suspicion you can't show yet is a not_blocking finding whose evidence says what you'd check. Each finding goes on a file the change changes; a problem elsewhere goes on the changed line that causes it. Quote identifiers exactly. No praise, no restating the diff.`
+
+const DIMENSIONS = [
+  {
+    key: 'correctness',
+    code: 'Correctness and safety: wrong results, off-by-one errors, unhandled cases, checks a refactor loses, limits that panic instead of returning an error, behaviour that differs between the memory strategies or under VALI_NO_OPT / VALI_ROUND_TRIP / VALI_EAGER, reference-counting mistakes under precise counting, and `unsafe` whose safety argument does not hold. Tests: do they cover the change, including its failure paths, and would they fail without it? A Scheme test marked `expect: fail` must lose the marker once it passes.',
+    design: 'Internal consistency: read the whole record, item by item. Does a later item contradict an earlier one? Does an example contradict a rule? Is a type, method or name spelled or shaped differently in two places? Does a decision rely on something the record removed elsewhere? Is every cross-reference (item numbers, other ADRs) right?',
+  },
+  {
+    key: 'as-built',
+    code: 'Design and docs: does the change do what its commit message says, and what the ADRs it relies on describe? If it changes a design, does it edit the ADR to match? Do doc comments and AGENTS.md still describe the code? Check any claim it makes about other crates or systems against their documentation.',
+    design: "Agreement with the code as built and with the other ADRs. For every type, trait, generic parameter, receiver, function and error the record names, find it in the code at REV^ and compare: does the record keep it, change it, or silently drop or contradict it? A dropped generic parameter or a stale receiver is a finding. Do its \"Not built yet\" markers match the code? Do the other ADRs it edits, and those it cites, agree with it? Also check every claim it makes about other crates, runtimes and systems (Tokio, smol, the polling crate, Wasmtime, Lua, Chez, …) against their documentation, using the web.",
+  },
+  {
+    key: 'prober',
+    code: 'Probe it: build the change in a scratch copy and run it. Try the edges, adversarial inputs, and the values real programs would use but its tests do not. Time anything whose cost could grow at N, 4N and 16N and say how it grows. Report what you ran and what it printed.',
+    design: 'Probe its Rust claims in a scratch cargo crate: do the traits, blanket impls and bounds it describes compile and stay coherent; is a future it says is Send actually Send (and !Send where it says so); can each signature it shows be written in stable Rust; does an API sketch type-check when stubbed out? Report the code you compiled and the compiler output.',
+  },
+  {
+    key: 'guarantees',
+    code: 'Break its guarantees. List every invariant, check and limit the change relies on or promises (a bound is checked, a count stays balanced, an error is returned rather than a panic, a cost stays linear, a limit cannot be escaped). For each, build the concrete input or call sequence that defeats it, and run it in a scratch copy. Report the ones you broke, with the probe and its output, and the ones you tried that held as checked lines.',
+    design: 'Break its guarantees. List every promise the record makes: a limit bounds some work, something never blocks or never deadlocks, a budget cannot be escaped, cancellation or a drop is safe at any point, a panic or error is contained, a cost is bounded. For each, look for the concrete input or sequence that defeats it, in the design and in the code it builds on: work the limit does not see (in Rust primitives, bridges, callbacks, other tasks), a path that blocks or re-enters, an owner that cannot be reached. Probe it where it can be run: a Scheme program against today\'s runtime, or a scratch crate. Report each guarantee you broke, with the input; list the ones that held as checked lines.',
+  },
+]
+
+phase('Context')
+const brief = await agent(
+  `Gather context for reviewing Gerrit change ${ref} of Vali. Work from the repository root.
+
+1. Fetch the patch set: \`${scripts}/fetch.sh ${change} ${patchset}\` prints its commit, REV.
+2. Read \`git log -1 --format=%B REV\` and \`git show --stat REV\`, then skim the diff.
+3. List what it relies on: the ADRs under docs/adr/ it edits or cites, and the source files and types it touches or describes (find them at REV^).
+4. Related work: \`${scripts}/stack.sh ${change} REV\`, \`${scripts}/open-changes.sh ${change}\`, \`${scripts}/open-issues.sh\`; read the diff of any open change that touches the same files, subsystem or ADR (fetch it as .claude/skills/gerrit-review/SKILL.md says), and \`${scripts}/issue.sh N\` for issues it names or that are about what it touches.
+
+5. Check the commit message against AGENTS.md's commit rules (\`commit_rules\`).
+6. The cutoff: \`curl -fsS 'https://review.gerrithub.io/changes/${change}?o=ALL_REVISIONS' | tail -c +5\` lists every patch set under \`revisions\` with its \`_number\` and \`created\`. If a patch set numbered ${patchset + 1} exists, cutoff is its \`created\`; otherwise null.
+
+${BLIND}
+
+Return the brief. kind is "design" when the change is mostly docs/adr/.`,
+  { label: 'context', phase: 'Context', schema: BRIEF, model: 'sonnet' },
+)
+if (!brief) throw new Error('context agent failed')
+log(`${ref} is ${brief.rev.slice(0, 7)}, a ${brief.kind} change touching ${brief.files.length} files`)
+
+const reviewed = await pipeline(
+  DIMENSIONS,
+  (d) => agent(
+    `${GROUND(brief)}
+
+Your dimension, and only this one (others cover the rest): ${brief.kind === 'code' ? d.code : d.design}${brief.kind === 'mixed' ? `\nFor the code part: ${d.code}` : ''}`,
+    { label: `review:${d.key}`, phase: 'Review', schema: FINDINGS, model },
+  ),
+  (r, d) => {
+    if (!r) return null
+    if (!r.findings.length) return { d, r, verdicts: [] }
+    const list = r.findings.map((f, i) => `[${i}] ${f.file}:${f.line ?? '-'} (${f.severity}) ${f.problem}\n    evidence: ${f.evidence}\n    fix: ${f.fix}`).join('\n')
+    return agent(
+      `You are a skeptic checking another reviewer's findings on Gerrit change ${ref} of Vali (commit ${brief.rev}). Read the change with \`git show ${brief.rev}\` and files with \`git show ${brief.rev}:path\`; code as built is at \`${brief.rev}^\`. ${BLIND}
+
+For each finding, try to refute it: re-read the cited text and the code, re-run any probe in a scratch dir from \`mktemp -d\` (never in this working tree), check any doc claim. "rejected" when it is wrong or not shown; "partly" when part holds; "confirmed" when you could not refute it. Also give the severity you would give it, by this rule:
+
+${SEVERITY}
+
+Keep the reviewer's severity unless you can say why it is wrong; a lower severity needs a reason in \`reason\`, and so does a higher one. A finding whose evidence is a concrete input or sequence that defeats a guarantee the change makes stays blocking unless you show that input does not defeat it.
+
+Findings (dimension: ${d.key}):
+${list}`,
+      { label: `verify:${d.key}`, phase: 'Verify', schema: VERDICTS, model },
+    ).then((v) => ({ d, r, verdicts: v ? v.verdicts : null }))
+  },
+)
+
+const kept = []
+const rejected = []
+const checked = []
+const gaps = []
+const uncovered = []
+reviewed.forEach((x, i) => {
+  if (!x) {
+    uncovered.push(DIMENSIONS[i].key)
+    gaps.push(`review:${DIMENSIONS[i].key}: no usable result`)
+  } else if (x.verdicts === null) {
+    gaps.push(`verify:${x.d.key}: no usable result; its findings are kept unverified`)
+  }
+})
+for (const x of reviewed.filter(Boolean)) {
+  checked.push(...x.r.checked.map((c) => `[${x.d.key}] ${c}`))
+  x.r.findings.forEach((f, i) => {
+    const v = x.verdicts && x.verdicts.find((y) => y.index === i)
+    const item = { ...f, dimension: x.d.key, verdict: v ? v.status : 'unverified', verified_severity: v ? v.severity : f.severity, verify_reason: v ? v.reason : 'the verifier failed' }
+    if (v && v.status === 'rejected') rejected.push(item)
+    else kept.push(item)
+  })
+}
+log(`${kept.length} findings survive verification, ${rejected.length} rejected`)
+
+phase('Answer')
+const answer = await agent(
+  `Write the review answer for Gerrit change ${ref} of Vali (commit ${brief.rev}), from findings that independent reviewers made and skeptics verified. Do not post anything.
+
+Read .claude/skills/gerrit-review/SKILL.md, sections "The earlier review", "Review format" and "Your answer", and follow them, with one difference: run every \`review.sh\` command with \`REVIEW_DIR=${reviewDir}\` set, so the answer lands in ${reviewDir}/answer.json. A finding with line null is on the whole file: pass \`-\` as review.sh's LINE for it.
+
+1. \`REVIEW_DIR=${reviewDir} ${scripts}/review.sh init ${ref} ${brief.rev}\`, then \`review.sh threads\`.${brief.cutoff ? `
+   This is an old patch set: patch set ${patchset + 1} was uploaded at ${brief.cutoff}. The earlier review is only what existed then. Read \`${scripts}/history.sh ${change}\` and ignore every comment and message dated (\`updated\`, \`date\`) at or after the cutoff; a thread's state is that of its latest comment before it. \`review.sh threads\` shows the threads as they stand today, so use it only for their numbers. Don't run interdiff.sh.` : ''}
+2. Drop findings that an earlier thread already settled, or that the author answered and a reviewer accepted; each drop names that thread's number in \`dropped\`, and a finding no thread settled is never dropped. Merge duplicates across dimensions. Use the verified severity.
+3. Follow up every unresolved earlier thread as the skill says; \`${scripts}/interdiff.sh ${change} ${patchset}\` shows what this patch set changed since the last reviewed one.
+4. Group the remaining findings by root cause: findings from different reviewers, or at different places, that one fix would settle are one finding. Post one inline comment per root cause that is blocking or not_blocking, on the line where it starts, naming every other place it shows up and taking the highest severity among them. Nits get no inline comment: list each in the summary's Not blocking section as one line, \`Nit: path:line: ...\`. Nothing is dropped for being minor; it moves to the summary.
+5. Vote per the skill: -1 if any remaining finding is blocking; +1 only if the whole patch set was reviewed and nothing must change. Write the summary: Checked draws on the reviewers' checked lines below and the related work. Commit-message findings go in the summary: ${brief.commit_rules}. List Blocking first, then Not blocking with the not_blocking findings before the nits; keep each nit's comment to a sentence or two.
+6. \`review.sh check\` must pass.${uncovered.length ? `
+7. These dimensions have no usable reviewer result, so the patch set is not fully covered: ${uncovered.join(', ')}. If anything material could hide there, vote 0 and say what you didn't cover; otherwise note the gap in the summary.` : ''}
+
+Related work: ${brief.related_work}
+
+Findings that survived verification (JSON):
+${JSON.stringify(kept, null, 1)}
+
+What the reviewers checked:
+${checked.join('\n')}
+
+Rejected by verification (don't post these; listed so you can tell a duplicate):
+${JSON.stringify(rejected.map((f) => ({ file: f.file, line: f.line, problem: f.problem, reason: f.verify_reason })), null, 1)}`,
+  { label: 'answer', phase: 'Answer', schema: ANSWER, model: 'sonnet' },
+)
+
+if (!answer) gaps.push('answer: no usable result')
+
+return { status: gaps.length ? 'partial' : 'complete', unresolved: gaps, ref, model, rev: brief.rev, kind: brief.kind, answer, kept, rejected, checked }

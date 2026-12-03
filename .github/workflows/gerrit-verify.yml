@@ -101,7 +101,8 @@ jobs:
   #
   # Muse works in a checkout of main, with the patch set fetched in as a
   # commit it reads through git. So everything Muse takes as instructions is
-  # main's: AGENTS.md, the gerrit-review skill (.claude/skills) and the mise
+  # main's: AGENTS.md, the vali-review workflow (.agents/workflows),
+  # the gerrit-review skill it uses (.claude/skills) and the mise
   # configuration Muse comes from. The change is only ever material to
   # review, which is why the workspace can be trusted.
   #
@@ -255,9 +256,10 @@ jobs:
           token=$(jq -r .token "$RUNNER_TEMP/token.json")
           rm -f "$RUNNER_TEMP/token.json"
           # Muse keeps a session log under this ID, which the next step
-          # exports. It builds its answer with the skill's review.sh, in
-          # .review/answer.json, so no one writes the JSON by hand; stdout
-          # carries only its closing message.
+          # exports. It runs the saved vali-review workflow, which builds
+          # the answer with the skill's review.sh, in
+          # .review/wf-CHANGE-PATCHSET-muse/answer.json, so no one writes
+          # the JSON by hand; stdout carries only its closing message.
           session=$(cat /proc/sys/kernel/random/uuid)
           echo "SESSION=$session" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/muse-review"
@@ -302,11 +304,11 @@ jobs:
               --disable-request-user-input \
               --no-foreign-personal-context \
               --max-model-steps 200 \
-              "/gerrit-review $CHANGE,$PATCHSET $REVISION" \
+              "Run the saved workflow named \"vali-review\" with args {\"change\": $CHANGE, \"patchset\": $PATCHSET}, and wait for it to finish. The patch set's commit $REVISION is already fetched in this repository; the working tree stays main's. Reply with one line: the vote and the answer.json path." \
               > "$RUNNER_TEMP/muse-review/final.md" || status=$?
           # The answer, copied out of the workspace as data; the post job
           # checks it with its own copy of review.sh, not the workspace's.
-          cp .review/answer.json "$RUNNER_TEMP/muse-review/review.json" 2> /dev/null || true
+          cp ".review/wf-$CHANGE-$PATCHSET-muse/answer.json" "$RUNNER_TEMP/muse-review/review.json" 2> /dev/null || true
           # Let the viewer print the last of the log, then stop it.
           sleep 2
           kill -- -"$watcher" 2> /dev/null || true
@@ -422,7 +424,7 @@ jobs:
                     then "\n\n**Notes that can'"'"'t go inline**\n"
                       + ([$other[] | "\n- \(where): \(.message | gsub("\n"; "\n  "))"] | join(""))
                     else "" end)
-                 + "\n\n---\nReviewed by Muse Code with the gerrit-review skill. The whole session is on the run'"'"'s page: " + $run),
+                 + "\n\n---\nReviewed by Muse Code with the vali-review workflow. The whole session is on the run'"'"'s page: " + $run),
                codeReview,
                comments: [$inline[]
                  | {path, line, message, in_reply_to: .inReplyTo, patch_set: .patchSet,
