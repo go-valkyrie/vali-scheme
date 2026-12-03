@@ -112,7 +112,7 @@ jobs:
           # files above are.
           ignored() {
             case "$1" in
-              docs/* | *.md | LICENSE | .gitignore | .claude/* | .jouet/* | \
+              docs/* | *.md | LICENSE | .gitignore | .claude/* | .agents/* | .jouet/* | \
                 fuzz/* | .github/workflows/fuzz.yml | \
                 .github/workflows/gerrit-verify.yml | .github/review/* | \
                 mise.review.toml) return 0 ;;
