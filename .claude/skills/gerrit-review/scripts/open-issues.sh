@@ -15,7 +15,8 @@ all='[]'
 while :; do
   batch=$(curl -fsS --retry 2 ${auth[@]+"${auth[@]}"} -H 'Accept: application/vnd.github+json' \
     "https://api.github.com/repos/$repository/issues?state=open&per_page=100&page=$page")
-  all=$(jq -n --argjson a "$all" --argjson b "$batch" '$a + $b')
+  # Through stdin, not arguments, which Linux caps at 128 KiB each.
+  all=$(printf '%s\n%s' "$all" "$batch" | jq -s '.[0] + .[1]')
   [ "$(jq length <<< "$batch")" -eq 100 ] || break
   page=$((page + 1))
 done

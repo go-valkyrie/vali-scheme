@@ -13,8 +13,11 @@ change_arg "${1:-}"
 api="changes/$project_id~$1"
 comments=$(gerrit "$api/comments")
 messages=$(gerrit "$api/messages")
-jq -n --argjson comments "$comments" --argjson messages "$messages" '
-  [$comments | to_entries[] | .key as $path | .value[]
+# Through files, not arguments: Linux caps one argument at 128 KiB, and a
+# long-reviewed change's comments pass that.
+jq -n --slurpfile comments <(printf '%s' "$comments") --slurpfile messages <(printf '%s' "$messages") '
+  $comments[0] as $comments | $messages[0] as $messages
+  | [$comments | to_entries[] | .key as $path | .value[]
     | {id, patch_set, path: $path, line, in_reply_to, unresolved,
        author: (.author.username // .author.name), updated, message}] as $all
   | ($all | map({key: .id, value: .}) | from_entries) as $by

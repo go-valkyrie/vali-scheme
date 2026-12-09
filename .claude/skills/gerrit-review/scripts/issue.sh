@@ -17,7 +17,8 @@ get() {
 }
 issue=$(get "$api")
 comments=$(get "$api/comments?per_page=100")
-jq -n --argjson i "$issue" --argjson c "$comments" '{
+# Through files, not arguments, which Linux caps at 128 KiB each.
+jq -n --slurpfile i <(printf '%s' "$issue") --slurpfile c <(printf '%s' "$comments") '$i[0] as $i | $c[0] as $c | {
   number: $i.number, title: $i.title, type: $i.type.name,
   milestone: $i.milestone.title, state: $i.state, body: $i.body,
   comments: [$c[] | {author: .user.login, created_at, body}]
