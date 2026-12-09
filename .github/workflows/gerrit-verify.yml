@@ -317,7 +317,10 @@ jobs:
 
       # Muse's answer and session log, for post-review. Kept even when Muse
       # failed, to see why. A workflow's subagents are sessions of their own,
-      # under the session's directory, so their logs go too.
+      # under the session's directory, so their logs go too: only regular
+      # files, one level down, never a link. Muse ran commands in an untrusted checkout,
+      # and upload-artifact follows symlinks, so a link planted there would
+      # put the file it names, anywhere on the runner, into the artifact.
       - name: Collect Muse's answer and session
         if: always() && steps.token.outputs.review == 'true' && env.SESSION != ''
         env:
@@ -327,9 +330,15 @@ jobs:
           out="$RUNNER_TEMP/muse-review"
           "$MUSE" export --session "$SESSION" --out "$out/session.json"
           session_dir=$(find "$HOME/.local/share/muse/sessions" -maxdepth 4 -type d -name "$SESSION" -print -quit 2>/dev/null || true)
-          if [ -n "$session_dir" ] && [ -d "$session_dir/subagent" ]; then
-            mkdir -p "$out/session-dir"
-            cp -R "$session_dir/subagent" "$out/session-dir/"
+          if [ -n "$session_dir" ] && [ -d "$session_dir/subagent" ] && [ ! -L "$session_dir/subagent" ]; then
+            # find does not follow links, -type f skips symbolic ones and
+            # -links 1 hard ones.
+            find "$session_dir/subagent" -mindepth 2 -maxdepth 2 -type f -links 1 -name '*.jsonl' -print0 |
+              while IFS= read -r -d '' log; do
+                agent=$(basename "$(dirname "$log")")
+                mkdir -p "$out/session-dir/subagent/$agent"
+                cp -P "$log" "$out/session-dir/subagent/$agent/"
+              done
           fi
 
       - name: Keep Muse's answer and session
