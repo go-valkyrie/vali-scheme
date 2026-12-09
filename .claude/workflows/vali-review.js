@@ -86,13 +86,13 @@ const ANSWER = {
     answer_path: { type: 'string' },
     comments: { type: 'integer' },
     replies: { type: 'integer' },
-    dropped: { type: 'array', items: { type: 'string' }, description: 'findings left out, each with why: "thread N settled it" or "duplicate of <finding>"' },
+    dropped: { type: 'array', items: { type: 'string' }, description: 'findings left out, each with why: "thread N settled it", "moved into the reply on thread N" or "duplicate of <finding>"' },
   },
   required: ['vote', 'answer_path', 'comments', 'replies', 'dropped'],
 }
 
 const SEVERITY = `Severity:
-- blocking: the change must not land as is. In code: a bug, a safety hole, a lost check, a panic where an error belongs, a cost that grows badly on inputs programs will meet, a test that can't fail. In a design record: a decision that cannot work as written (it deadlocks, is unsound, cannot be expressed in Rust, contradicts itself so an implementer must guess), or one that breaks a guarantee the record itself or another ADR makes (a limit that can be escaped, a promise that something never blocks or never leaks). How many words the fix takes doesn't matter.
+- blocking: the change must not land as is. In code: a bug, a safety hole, a lost check, a panic where an error belongs, a cost that grows badly on inputs programs will meet, a test that can't fail. In a design record: a decision that cannot work as written (it deadlocks, is unsound, cannot be expressed in Rust, contradicts itself so an implementer must guess), or one that breaks a guarantee the record itself or another ADR makes (a limit that can be escaped, a promise that something never blocks or never leaks). How many words the fix takes doesn't matter. A design finding is blocking only when you can name what goes wrong: what an implementer following the record would build that compiles and is wrong, which guarantee fails at run time, or a decision Rust cannot express at all; and the input, or the scratch crate that fails to compile, that shows it. When the compiler or the only sensible reading forces the right answer (a missing bound, which of two signatures returns a Result), it is not_blocking, however exact the contradiction. Something the record lists as left open is not blocking merely for being unspecified, only when a guarantee the record makes depends on it and no way of settling it keeps that guarantee.
 - not_blocking: worth acting on, but the change can land without it: an unstated cost, a missing alternative, an imprecise but recoverable description.
 - nit: wording, a citation, a typo.`
 
@@ -112,7 +112,7 @@ Context gathered for you:
 
 Probing: when something looks off, check it by running it, never in this working tree. Make a scratch dir with \`mktemp -d\`. For Scheme behaviour, follow the "Probe what looks wrong" section of .claude/skills/gerrit-review/SKILL.md. For a Rust claim, write a tiny cargo crate there.
 
-Report every finding you can point to. Severity decides blocking vs not_blocking vs nit; it never decides whether you report it.
+Report every finding you can point to. Severity decides blocking vs not_blocking vs nit; it never decides whether you report it. Give it only in the severity field, never in problem, evidence or fix: a skeptic grades each finding without seeing yours.
 
 ${SEVERITY} A suspicion you can't show yet is a not_blocking finding whose evidence says what you'd check. Each finding goes on a file the change changes; a problem elsewhere goes on the changed line that causes it. Quote identifiers exactly. No praise, no restating the diff.`
 
@@ -170,15 +170,15 @@ Your dimension, and only this one (others cover the rest): ${brief.kind === 'cod
   (r, d) => {
     if (!r) return null
     if (!r.findings.length) return { d, r, verdicts: [] }
-    const list = r.findings.map((f, i) => `[${i}] ${f.file}:${f.line ?? '-'} (${f.severity}) ${f.problem}\n    evidence: ${f.evidence}\n    fix: ${f.fix}`).join('\n')
+    const list = r.findings.map((f, i) => `[${i}] ${f.file}:${f.line ?? '-'} ${f.problem}\n    evidence: ${f.evidence}\n    fix: ${f.fix}`).join('\n')
     return agent(
       `You are a skeptic checking another reviewer's findings on Gerrit change ${ref} of Vali (commit ${brief.rev}). Read the change with \`git show ${brief.rev}\` and files with \`git show ${brief.rev}:path\`; code as built is at \`${brief.rev}^\`. ${BLIND}
 
-For each finding, try to refute it: re-read the cited text and the code, re-run any probe in a scratch dir from \`mktemp -d\` (never in this working tree), check any doc claim. "rejected" when it is wrong or not shown; "partly" when part holds; "confirmed" when you could not refute it. Also give the severity you would give it, by this rule:
+For each finding, try to refute it: re-read the cited text and the code, re-run any probe in a scratch dir from \`mktemp -d\` (never in this working tree), check any doc claim. "rejected" when it is wrong or not shown; "partly" when part holds; "confirmed" when you could not refute it. Also grade its severity yourself, by this rule; you are not shown the reviewer's, and the answer uses yours:
 
 ${SEVERITY}
 
-Keep the reviewer's severity unless you can say why it is wrong; a lower severity needs a reason in \`reason\`, and so does a higher one. A finding whose evidence is a concrete input or sequence that defeats a guarantee the change makes stays blocking unless you show that input does not defeat it.
+Say in \`reason\` why the severity is what it is; for blocking, name the consequence the rule asks for. A finding whose evidence is a concrete input or sequence that defeats a guarantee the change makes is blocking unless you show that input does not defeat it.
 
 Findings (dimension: ${d.key}):
 ${list}`,
@@ -204,7 +204,7 @@ for (const x of reviewed.filter(Boolean)) {
   checked.push(...x.r.checked.map((c) => `[${x.d.key}] ${c}`))
   x.r.findings.forEach((f, i) => {
     const v = x.verdicts && x.verdicts.find((y) => y.index === i)
-    const item = { ...f, dimension: x.d.key, verdict: v ? v.status : 'unverified', verified_severity: v ? v.severity : f.severity, verify_reason: v ? v.reason : 'the verifier failed' }
+    const item = { ...f, dimension: x.d.key, verdict: v ? v.status : 'unverified', verified_severity: v ? v.severity : null, verify_reason: v ? v.reason : 'the verifier failed' }
     if (v && v.status === 'rejected') rejected.push(item)
     else kept.push(item)
   })
@@ -219,8 +219,8 @@ Read .claude/skills/gerrit-review/SKILL.md, sections "The earlier review", "Revi
 
 1. \`REVIEW_DIR=${reviewDir} ${scripts}/review.sh init ${ref} ${brief.rev}\`, then \`review.sh threads\`.${brief.cutoff ? `
    This is an old patch set: patch set ${patchset + 1} was uploaded at ${brief.cutoff}. The earlier review is only what existed then. Read \`${scripts}/history.sh ${change}\` and ignore every comment and message dated (\`updated\`, \`date\`) at or after the cutoff; a thread's state is that of its latest comment before it. \`review.sh threads\` shows the threads as they stand today, so use it only for their numbers. Don't run interdiff.sh.` : ''}
-2. Drop findings that an earlier thread already settled, or that the author answered and a reviewer accepted; each drop names that thread's number in \`dropped\`, and a finding no thread settled is never dropped. Merge duplicates across dimensions. Use the verified severity.
-3. Follow up every unresolved earlier thread as the skill says; \`${scripts}/interdiff.sh ${change} ${patchset}\` shows what this patch set changed since the last reviewed one.
+2. Follow up every unresolved earlier thread as the skill says; \`${scripts}/interdiff.sh ${change} ${patchset}\` shows what this patch set changed since the last reviewed one. Do this before dropping anything, so step 3 knows which threads this answer settles.
+3. Drop findings with the same root cause as a thread that an earlier review settled, that the author answered and a reviewer accepted, or that your reply in step 2 resolves; each drop names that thread's number in \`dropped\`, and a finding no thread covers is never dropped. A finding about a part that a thread's fix missed goes in that thread's reply, left unresolved, not in a new comment, and still counts in the vote at its severity. Merge duplicates across dimensions. Use the verified severity. A finding whose verdict is "unverified" has none: post it as not_blocking, saying it wasn't verified, and if its reviewer graded it blocking and nothing else blocks, vote 0 and name it in the summary.
 4. Group the remaining findings by root cause: findings from different reviewers, or at different places, that one fix would settle are one finding. Post one inline comment per root cause that is blocking or not_blocking, on the line where it starts, naming every other place it shows up and taking the highest severity among them. Nits get no inline comment: list each in the summary's Not blocking section as one line, \`Nit: path:line: ...\`. Nothing is dropped for being minor; it moves to the summary.
 5. Vote per the skill: -1 if any remaining finding is blocking; +1 only if the whole patch set was reviewed and nothing must change. Write the summary: Checked draws on the reviewers' checked lines below and the related work. Commit-message findings go in the summary: ${brief.commit_rules}. List Blocking first, then Not blocking with the not_blocking findings before the nits; keep each nit's comment to a sentence or two.
 6. \`review.sh check\` must pass.${uncovered.length ? `
