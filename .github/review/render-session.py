@@ -8,15 +8,21 @@ REVIEW.json, if given, is the review the job posts. The HTML page is
 self-contained: a header with the model, tokens, time and vote; the review
 and its inline comments; then a timeline of the session, with Muse's
 reasoning and messages, and each model call and tool call as a row that
-opens to its details. The prompt and the diff are folded away. The summary
-is a short Markdown version for the job's step summary.
+opens to its details. The prompt and the diff are folded away. When the
+session ran a workflow, each agent it started follows, folded, as the
+export names it; --session-dir, the session's directory, adds each agent's
+prompt and its own timeline from its log, and adds any agent the export
+left out. The summary is a short Markdown version for the job's step summary.
 
 Standard library only, so the review job needs nothing installed for it.
 """
 
 import argparse
+import functools
 import html
 import json
+import math
+import os
 import re
 import sys
 
@@ -34,7 +40,7 @@ def records(export):
     for record in export.get("events", []):
         envelope = record.get("envelope", {})
         payload = envelope.get("payload") or {}
-        at = envelope.get("recorded_at") or record.get("recorded_at")
+        at = number(envelope.get("recorded_at")) or number(record.get("recorded_at"))
         yield (at / 1e6 if at else None), envelope.get("payload_type", ""), payload.get("event") or payload
 
 
@@ -101,41 +107,181 @@ def outcome(export):
 def subagent_usage(session_dir):
     """Token use of the workflow subagents a session started, which its export
     leaves out: each is a session of its own under the session's directory."""
-    import glob, os
     sums = {"input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0}
     agents = calls = 0
     if not session_dir:
         return sums, agents, calls
 
     def walk(o):
-        if isinstance(o, dict):
-            if o.get("kind") == "model_completed" and isinstance(o.get("usage"), dict):
-                yield o
-            for v in o.values():
-                yield from walk(v)
-        elif isinstance(o, list):
-            for v in o:
-                yield from walk(v)
+        # With a stack, not recursion: a log nested thousands deep is data.
+        stack = [o]
+        while stack:
+            o = stack.pop()
+            if isinstance(o, dict):
+                if o.get("kind") == "model_completed" and isinstance(o.get("usage"), dict):
+                    yield o
+                stack.extend(o.values())
+            elif isinstance(o, list):
+                stack.extend(o)
 
-    for sub in sorted(glob.glob(os.path.join(session_dir, "subagent", "*"))):
+    for name in agent_dirs(session_dir):
         agents += 1
         seen = set()
-        for path in glob.glob(os.path.join(sub, "**", "*.jsonl"), recursive=True):
-            with open(path, encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    try:
-                        record = json.loads(line)
-                    except ValueError:
+        try:
+            for line in log_lines(session_dir, name):
+                record = parse_line(line)
+                for mc in walk(record):
+                    key = json.dumps(mc, sort_keys=True)
+                    if key in seen:
                         continue
-                    for mc in walk(record):
-                        key = json.dumps(mc, sort_keys=True)
-                        if key in seen:
-                            continue
-                        seen.add(key)
-                        calls += 1
-                        for k in sums:
-                            sums[k] += mc["usage"].get(k) or 0
+                    seen.add(key)
+                    calls += 1
+                    for k in sums:
+                        sums[k] += number(mc["usage"].get(k))
+        except Exception:  # noqa: BLE001 - one bad log costs its own count, not the page
+            continue
     return sums, agents, calls
+
+
+def parse_line(line):
+    """One record of a log, or None when the line is not JSON a page can use."""
+    try:
+        return json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+
+
+@functools.lru_cache(maxsize=None)
+def agent_dirs(session_dir):
+    """The names of the agents' log directories: real directories directly
+    under subagent/, never a link, so nothing outside the session is read."""
+    root = os.path.join(session_dir, "subagent")
+    if not os.path.isdir(root) or os.path.islink(root):
+        return ()
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return ()
+    # Listed once per render: every reader of a log checks its name here.
+    return tuple(n for n in names if plain_name(n)
+                 and os.path.isdir(os.path.join(root, n)) and not os.path.islink(os.path.join(root, n)))
+
+
+def log_lines(session_dir, name):
+    """The lines of an agent's logs: its regular .jsonl files, not links and
+    not a nested agent's further down. An unreadable file is skipped."""
+    if name not in agent_dirs(session_dir):
+        return
+    folder = os.path.join(session_dir, "subagent", name)
+    try:
+        entries = sorted(os.listdir(folder))
+    except OSError:
+        return
+    for entry in entries:
+        path = os.path.join(folder, entry)
+        if not entry.endswith(".jsonl") or os.path.islink(path) or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                yield from f
+        except OSError:
+            continue
+
+
+def subagent_export(session_dir, session_id):
+    """A workflow subagent's log, shaped as an export: its session's directory
+    holds the same records, one per line, that an export wraps."""
+    events = []
+    # The ID must name one of agent_dirs(): a plain name, never a path, a
+    # pattern or a link.
+    for line in log_lines(session_dir, session_id):
+        record = parse_line(line)
+        if isinstance(record, dict) and "payload_type" in record:
+            events.append({"envelope": record})
+    events.sort(key=lambda r: (number(r["envelope"].get("recorded_at")), number(r["envelope"].get("sequence"))))
+    return {"events": events}
+
+
+def plain_name(value):
+    return (isinstance(value, str) and value not in ("", ".", "..")
+            and os.sep not in value and (os.altsep or os.sep) not in value)
+
+
+def number(value):
+    """A count or a time from a log, or 0 when it is not a finite number."""
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    return value if ok else 0
+
+
+def child_prompt(sub):
+    """A workflow agent's prompt: its session starts with Muse's protocol for
+    workflow children, then the input the workflow gave it as a JSON string."""
+    for _, _, ev in records(sub):
+        if ev.get("kind") == "started" and isinstance(ev.get("prompt"), str):
+            text = ev["prompt"]
+            marker = "Workflow child input JSON string:"
+            if marker in text:
+                rest = text.split(marker, 1)[1].strip()
+                try:
+                    value, _ = json.JSONDecoder().raw_decode(rest)
+                    return value if isinstance(value, str) else json.dumps(value, indent=2)
+                except ValueError:
+                    return rest
+            return text
+    return prompt_text(sub)
+
+
+def workflow_agents(export, session_dir):
+    """The agents a workflow started, in the order it started them: each one's
+    label, phase, model, time, tokens and how it ended, and its prompt and
+    own timeline from its log."""
+    children = {}
+    order = []
+    for at, _, ev in records(export):
+        if ev.get("kind") != "workflow_child_lifecycle":
+            continue
+        key = ev.get("child_id")
+        if not key or not isinstance(key, str):
+            continue
+        if key not in children:
+            children[key] = {"label": None, "phase": None, "session": None, "model": None,
+                             "at": at, "status": None, "usage": {}, "duration_ms": None, "error": None}
+            order.append(key)
+        child = children[key]
+        stream = ev.get("session_stream")
+        if isinstance(stream, dict) and plain_name(stream.get("id")):
+            child["session"] = stream["id"]
+        for field in ("label", "phase"):
+            if isinstance(ev.get(field), str) and ev[field]:
+                child[field] = ev[field]
+        if isinstance(ev.get("model_id"), str):
+            child["model"] = ev["model_id"]
+        if isinstance(ev.get("usage"), dict):
+            child["usage"] = {k: number(v) for k, v in ev["usage"].items()}
+        if number(ev.get("duration_ms")):
+            child["duration_ms"] = ev["duration_ms"]
+        if ev.get("error") or ev.get("error_kind"):
+            child["error"] = " ".join(str(x) for x in (ev.get("error_kind"), ev.get("error")) if x)
+        child["status"] = next((v for v in (ev.get("terminal"), ev.get("status")) if isinstance(v, str) and v),
+                               child["status"])
+    agents = [children[k] for k in order]
+    if session_dir:
+        known = {a["session"] for a in agents}
+        for name in agent_dirs(session_dir):
+            if name not in known:
+                # A log the workflow's events name no agent for.
+                agents.append({"label": f"unnamed agent {name}", "phase": None, "session": name, "model": None, "at": None,
+                               "status": None, "usage": {}, "duration_ms": None, "error": None})
+    for agent in agents:
+        agent["prompt"], agent["start"], agent["entries"], agent["outcome"] = "", None, [], {}
+        try:
+            sub = subagent_export(session_dir, agent["session"]) if session_dir and agent["session"] else {"events": []}
+            agent["prompt"] = child_prompt(sub)
+            agent["start"], agent["entries"] = timeline(sub)
+            agent["outcome"] = outcome(sub)
+        except Exception as err:  # noqa: BLE001 - one bad log costs its agent's timeline, not the page
+            agent["error"] = agent["error"] or f"its log could not be read: {type(err).__name__}"
+    return agents
 
 
 def totals(entries):
@@ -259,6 +405,7 @@ def e(text):
 def seconds(value):
     if value is None:
         return ""
+    value = max(value, 0)
     return f"{value:.1f} s" if value < 60 else f"{int(value // 60)} m {int(value % 60)} s"
 
 
@@ -341,6 +488,7 @@ details.more { border:none; padding:0; } details.more > summary { color:var(--ac
 .feed details { margin:0; }
 .tool summary code { background:none; padding:0; font-weight:600; }
 .tool .target { font:0.88em ui-monospace, Menlo, monospace; }
+details.agent { margin:10px 0; } details.agent > summary { padding:6px 0; }
 """
 
 
@@ -396,7 +544,54 @@ def render_html(export, review, session_dir=None):
     if appended:
         out.append(f"<details><summary>The change and its diff</summary>{markdown(appended)}</details>")
 
-    out.append("<h2>Timeline</h2><ol class=feed>")
+    out.append("<h2>Timeline</h2>")
+    out += feed(entries, start)
+
+    agents = workflow_agents(export, session_dir)
+    if agents:
+        out.append(f"<h2>Workflow agents ({len(agents)})</h2>")
+        out.append("<p class=meta>Each agent the workflow started, in the order it started them. "
+                   "Times in an agent's timeline count from its own start.</p>")
+        for a in agents:
+            # One agent whose log is malformed costs its own row, not the page.
+            try:
+                out += agent_block(a)
+            except Exception as err:  # noqa: BLE001
+                out.append(f"<details class=agent><summary><strong>{e(a.get('label') or a.get('session') or 'agent')}</strong> "
+                           f"<span class=meta>· could not be shown: {e(type(err).__name__)}</span></summary></details>")
+    out.append("</main></body></html>")
+    return "\n".join(out)
+
+
+def agent_block(a):
+    """One workflow agent, folded: its label, phase, time, tokens and end, then
+    its prompt and its own timeline."""
+    u = a["usage"]
+    tools = sum(1 for x in a["entries"] if x["type"] == "tool")
+    ended = a["error"] or a["status"] or a["outcome"].get("terminal") or "unfinished"
+    bad = " bad" if a["error"] else ""
+    name = a["label"] or a["session"] or "agent"
+    parts = [e(a["phase"]) if a["phase"] else "",
+             seconds(a["duration_ms"] / 1000) if a["duration_ms"] else "",
+             f"{u.get('input_tokens') or 0:,} in / {u.get('output_tokens') or 0:,} out" if u else "",
+             f"{tools} tool calls", f'<span class="vote{bad}">{e(ended)}</span>']
+    out = [f"<details class=agent><summary><strong>{e(name)}</strong> "
+           f"<span class=meta>· {' · '.join(p for p in parts if p)}</span></summary>"]
+    if a["prompt"]:
+        out.append(f"<details><summary>Prompt</summary>{markdown(a['prompt'])}</details>")
+    if a["entries"]:
+        out += feed(a["entries"], a["start"])
+    elif not a["session"]:
+        out.append("<p class=meta>No log was kept for this agent: the workflow's events name no session for it.</p>")
+    else:
+        out.append("<p class=meta>Its log holds no timeline entries.</p>")
+    out.append("</details>")
+    return out
+
+
+def feed(entries, start):
+    """A timeline as a list of rows, each tool call and model call opening to its details."""
+    out = ["<ol class=feed>"]
     for x in entries:
         out.append(f"<li><span class=t>{clock(x['at'], start)}</span><div>")
         if x["type"] == "reasoning":
@@ -421,8 +616,8 @@ def render_html(export, review, session_dir=None):
             out.append(result_block(x["result"]))
             out.append("</details>")
         out.append("</div></li>")
-    out.append("</ol></main></body></html>")
-    return "\n".join(out)
+    out.append("</ol>")
+    return out
 
 
 def render_summary(export, review, session_dir=None):
@@ -457,7 +652,7 @@ def main():
     parser.add_argument("review", nargs="?")
     parser.add_argument("--html", required=True)
     parser.add_argument("--summary")
-    parser.add_argument("--session-dir", help="the session's directory, to count its subagents' tokens")
+    parser.add_argument("--session-dir", help="the session's directory, for its workflow agents' logs and token counts")
     args = parser.parse_args()
     with open(args.export, encoding="utf-8") as f:
         export = json.load(f)
