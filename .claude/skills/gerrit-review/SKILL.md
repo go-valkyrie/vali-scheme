@@ -145,8 +145,6 @@ it's unresolved and its first and last comments; you reply to a thread by
 its number. Do this part after you have reviewed the whole change and formed
 your own findings, never in place of that. Then:
 
-- **Drop your own findings** that an earlier thread already settled, or that
-  the author answered and a reviewer accepted; don't raise them again.
 - **Follow up every unresolved thread** from an earlier patch set, yours or
   anyone's, that is about the code: decide whether this patch set settles it.
   `interdiff.sh CHANGE PATCHSET` shows what this patch set changed since the
@@ -156,9 +154,24 @@ your own findings, never in place of that. Then:
     meets the point), `--resolved`.
   - Not settled: reply saying what still goes wrong, `--unresolved`.
     If the thread was blocking, it still is, and it counts in your vote.
-  - Partly settled: say which part is done and which isn't; `--unresolved`.
+  - Partly settled: say which part is done and which isn't. Leave it
+    `--unresolved` when the part left over is blocking; otherwise resolve
+    it, `--resolved`, naming what is left in the reply, so a note never
+    holds a thread open on its own.
+  - Answered with a reason or a stated limit in place of the fix asked for:
+    judge it. If the reason holds, or the limit is true, stated where an
+    implementer will read it, and breaks no guarantee the change makes
+    elsewhere, reply saying why, `--resolved`.
   - A question for the author, or a thread you can't judge from the code:
     leave it alone.
+
+  Before you keep any thread open, check that what you would still ask for
+  can be done; probe it when it is a claim about Rust.
+- **Then drop your own findings** that an earlier thread already settled,
+  that the author answered and a reviewer accepted, or that your follow-up
+  just resolved; don't raise them again. A finding about a part that a
+  thread's fix missed goes in that thread's reply, not in a new comment,
+  and if it is blocking it counts in your vote as any blocker does.
 - **Open the summary** with how the earlier threads stand, before the verdict
   line, when there are any: "Patch set 5 settles both blocking threads from
   patch set 4; one note still applies (see the reply)."
@@ -275,6 +288,15 @@ Use them to understand the change, not to review other work:
   code. If you suspect something but can't show it, say what you'd check, as
   a Not blocking comment when it's on a changed line; it doesn't count toward
   a -1.
+- **A blocker names its consequence.** In a design record, that is what an
+  implementer following it would build that compiles and is wrong, which
+  guarantee fails at run time, or a decision Rust cannot express at all,
+  each shown by its own evidence: a sketch of that build, the input that
+  defeats the guarantee, or a scratch crate that fails to compile. When the compiler or the
+  only sensible reading forces the right answer, it's Not blocking, however
+  exact the contradiction. Something the record leaves open isn't blocking
+  merely for being unspecified, only when a guarantee the record makes
+  depends on it and no way of settling it keeps that guarantee.
 - **Be specific about fixes.** Suggest one, briefly, where it isn't obvious.
 - **Don't pad.** No praise, no restating the diff, no general advice. That
   rules out filler, not findings.
