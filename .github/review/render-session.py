@@ -8,7 +8,9 @@ REVIEW.json, if given, is the review the job posts. The HTML page is
 self-contained: a header with the model, tokens, time and vote; the review
 and its inline comments; then a timeline of the session, with Muse's
 reasoning and messages, and each model call and tool call as a row that
-opens to its details. The prompt and the diff are folded away. The summary
+opens to its details. The prompt and the diff are folded away. When the
+session ran a workflow and --session-dir names its directory, each agent the
+workflow started follows, folded, with its prompt and its own timeline. The summary
 is a short Markdown version for the job's step summary.
 
 Standard library only, so the review job needs nothing installed for it.
@@ -136,6 +138,85 @@ def subagent_usage(session_dir):
                         for k in sums:
                             sums[k] += mc["usage"].get(k) or 0
     return sums, agents, calls
+
+
+def subagent_export(session_dir, session_id):
+    """A workflow subagent's log, shaped as an export: its session's directory
+    holds the same records, one per line, that an export wraps."""
+    import glob, os
+    events = []
+    paths = sorted(glob.glob(os.path.join(session_dir, "subagent", session_id, "**", "*.jsonl"), recursive=True))
+    for path in paths:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(record, dict) and "payload_type" in record:
+                    events.append({"envelope": record})
+    events.sort(key=lambda r: (r["envelope"].get("recorded_at") or 0, r["envelope"].get("sequence") or 0))
+    return {"events": events}
+
+
+def child_prompt(sub):
+    """A workflow agent's prompt: its session starts with Muse's protocol for
+    workflow children, then the input the workflow gave it as a JSON string."""
+    for _, _, ev in records(sub):
+        if ev.get("kind") == "started" and isinstance(ev.get("prompt"), str):
+            text = ev["prompt"]
+            marker = "Workflow child input JSON string:"
+            if marker in text:
+                rest = text.split(marker, 1)[1].strip()
+                try:
+                    value, _ = json.JSONDecoder().raw_decode(rest)
+                    return value if isinstance(value, str) else json.dumps(value, indent=2)
+                except ValueError:
+                    return rest
+            return text
+    return prompt_text(sub)
+
+
+def workflow_agents(export, session_dir):
+    """The agents a workflow started, in the order it started them: each one's
+    label and phase, how it ended, and its own timeline from its log."""
+    import glob, os
+    children = {}
+    order = []
+    for at, _, ev in records(export):
+        if ev.get("kind") != "workflow_child_lifecycle":
+            continue
+        key = ev.get("child_id")
+        if key not in children:
+            children[key] = {"label": None, "phase": None, "session": None, "model": None,
+                             "at": at, "status": None, "usage": {}, "duration_ms": None, "error": None}
+            order.append(key)
+        child = children[key]
+        child["session"] = (ev.get("session_stream") or {}).get("id") or child["session"]
+        for field in ("label", "phase"):
+            child[field] = ev.get(field) or child[field]
+        child["model"] = ev.get("model_id") or child["model"]
+        if ev.get("usage"):
+            child["usage"] = ev["usage"]
+        if ev.get("duration_ms") is not None:
+            child["duration_ms"] = ev["duration_ms"]
+        if ev.get("error") or ev.get("error_kind"):
+            child["error"] = " ".join(str(x) for x in (ev.get("error_kind"), ev.get("error")) if x)
+        child["status"] = ev.get("terminal") or ev.get("status") or child["status"]
+    agents = [children[k] for k in order]
+    if session_dir:
+        known = {a["session"] for a in agents}
+        for sub in sorted(glob.glob(os.path.join(session_dir, "subagent", "*"))):
+            name = os.path.basename(sub)
+            if name not in known:
+                agents.append({"label": None, "phase": None, "session": name, "model": None, "at": None,
+                               "status": None, "usage": {}, "duration_ms": None, "error": None})
+    for agent in agents:
+        sub = subagent_export(session_dir, agent["session"]) if session_dir and agent["session"] else {"events": []}
+        agent["prompt"] = child_prompt(sub)
+        agent["start"], agent["entries"] = timeline(sub)
+        agent["outcome"] = outcome(sub)
+    return agents
 
 
 def totals(entries):
@@ -341,6 +422,7 @@ details.more { border:none; padding:0; } details.more > summary { color:var(--ac
 .feed details { margin:0; }
 .tool summary code { background:none; padding:0; font-weight:600; }
 .tool .target { font:0.88em ui-monospace, Menlo, monospace; }
+details.agent { margin:10px 0; } details.agent > summary { padding:6px 0; }
 """
 
 
@@ -396,7 +478,40 @@ def render_html(export, review, session_dir=None):
     if appended:
         out.append(f"<details><summary>The change and its diff</summary>{markdown(appended)}</details>")
 
-    out.append("<h2>Timeline</h2><ol class=feed>")
+    out.append("<h2>Timeline</h2>")
+    out += feed(entries, start)
+
+    agents = workflow_agents(export, session_dir)
+    if agents:
+        out.append(f"<h2>Workflow agents ({len(agents)})</h2>")
+        out.append("<p class=meta>Each agent the workflow started, in the order it started them. "
+                   "Times in an agent's timeline count from its own start.</p>")
+        for a in agents:
+            u = a["usage"]
+            tools = sum(1 for x in a["entries"] if x["type"] == "tool")
+            ended = a["error"] or a["status"] or a["outcome"].get("terminal") or "unfinished"
+            bad = " bad" if a["error"] else ""
+            name = a["label"] or a["session"] or "agent"
+            parts = [e(a["phase"]) if a["phase"] else "",
+                     seconds((a["duration_ms"] or 0) / 1000) if a["duration_ms"] else "",
+                     f"{u.get('input_tokens', 0):,} in / {u.get('output_tokens', 0):,} out" if u else "",
+                     f"{tools} tool calls", f'<span class="vote{bad}">{e(ended)}</span>']
+            out.append(f"<details class=agent><summary><strong>{e(name)}</strong> "
+                       f"<span class=meta>· {' · '.join(p for p in parts if p)}</span></summary>")
+            if a["prompt"]:
+                out.append(f"<details><summary>Prompt</summary>{markdown(a['prompt'])}</details>")
+            if a["entries"]:
+                out += feed(a["entries"], a["start"])
+            else:
+                out.append("<p class=meta>No log was kept for this agent.</p>")
+            out.append("</details>")
+    out.append("</main></body></html>")
+    return "\n".join(out)
+
+
+def feed(entries, start):
+    """A timeline as a list of rows, each tool call and model call opening to its details."""
+    out = ["<ol class=feed>"]
     for x in entries:
         out.append(f"<li><span class=t>{clock(x['at'], start)}</span><div>")
         if x["type"] == "reasoning":
@@ -421,8 +536,8 @@ def render_html(export, review, session_dir=None):
             out.append(result_block(x["result"]))
             out.append("</details>")
         out.append("</div></li>")
-    out.append("</ol></main></body></html>")
-    return "\n".join(out)
+    out.append("</ol>")
+    return out
 
 
 def render_summary(export, review, session_dir=None):
@@ -457,7 +572,7 @@ def main():
     parser.add_argument("review", nargs="?")
     parser.add_argument("--html", required=True)
     parser.add_argument("--summary")
-    parser.add_argument("--session-dir", help="the session's directory, to count its subagents' tokens")
+    parser.add_argument("--session-dir", help="the session's directory, to show its workflow agents and count their tokens")
     args = parser.parse_args()
     with open(args.export, encoding="utf-8") as f:
         export = json.load(f)
