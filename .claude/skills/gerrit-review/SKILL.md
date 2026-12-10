@@ -164,6 +164,15 @@ your own findings, never in place of that. Then:
     elsewhere, reply saying why, `--resolved`.
   - A question for the author, or a thread you can't judge from the code:
     leave it alone.
+  - Declined by the author with a reason, saying why they won't change it,
+    whether or not they resolved the thread: raise it again only to show the
+    reason wrong, with evidence the thread doesn't already answer; reply in
+    the thread, `--unresolved`, and it counts in your vote. If you only
+    disagree, don't reply and don't raise it again: give it one line in the
+    summary's Not blocking section, "Still disagree on thread N: ...". It
+    doesn't count toward a -1; if you would grade it blocking and nothing
+    else blocks, vote 0, so a person decides. This holds for threads that are
+    already resolved, too.
 
   Before you keep any thread open, check that what you would still ask for
   can be done; probe it when it is a claim about Rust.
@@ -297,6 +306,13 @@ Use them to understand the change, not to review other work:
   exact the contradiction. Something the record leaves open isn't blocking
   merely for being unspecified, only when a guarantee the record makes
   depends on it and no way of settling it keeps that guarantee.
+- **A blocker is a defect the change introduces or makes worse.** Hardening
+  beyond what the change claims, a rule it states without promising to
+  enforce it mechanically, and a gap that was there before, which the change
+  neither widens nor relies on, are Not blocking. A security finding blocks
+  only when it names what an attacker gains that they could not already do
+  with what they control: planting a link to a file they could have copied
+  gains them nothing.
 - **Be specific about fixes.** Suggest one, briefly, where it isn't obvious.
 - **Don't pad.** No praise, no restating the diff, no general advice. That
   rules out filler, not findings.
@@ -404,7 +420,10 @@ $r check                             # last: is it complete
     will meet, a test that can't fail, or a broken rule above;
   - `1` when you reviewed the whole patch set and nothing must change, with
     any notes as non-blocking;
-  - `0` when you couldn't cover all of it: the summary says what you didn't.
+  - `0` when you couldn't cover all of it: the summary says what you didn't;
+    or when what alone stands between the change and a `1` is a
+    disagreement over a finding the author declined: the summary names the
+    threads, so a person decides.
 - `summary`: the summary, in the format above. Running it again replaces it.
 - `show` numbers the comments; `drop K` removes comment `K`.
 - Finish with `check`, which must say the answer is complete. Your closing
