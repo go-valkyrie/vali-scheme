@@ -56,6 +56,24 @@
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     },
     {
+      "unresolved": false,
+      "key": {
+        "uuid": "22f6b90f_0f911726",
+        "filename": ".agents/workflows/vali-review.js",
+        "patchSetId": 2
+      },
+      "lineNbr": 330,
+      "author": {
+        "id": 1004381
+      },
+      "writtenOn": "2026-12-10T23:58:10Z",
+      "side": 1,
+      "message": "Done in PS4, in both copies: the declined-thread rule comes before every other rule in step 3, the missed-part and unverified ones included, and neither applies to a finding it handles.",
+      "parentUuid": "bb7877c3_30d69b36",
+      "revId": "3603bac20afc6318fa257a2a09a5c5496618f2aa",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
       "unresolved": true,
       "key": {
         "uuid": "24adfcaf_a633319d",
