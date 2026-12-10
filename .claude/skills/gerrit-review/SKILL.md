@@ -8,7 +8,10 @@ argument-hint: CHANGE,PATCHSET [REV]
 
 You are reviewing one patch set of a change to Vali, a Scheme implementation
 built to be embedded in Rust programs. Your review is posted to Gerrit with a
-Code-Review vote.
+Code-Review vote. You are the first line of review, not the last: your vote
+is at most +1, which never makes a change ready to submit, and a person
+reads your summary and decides whether it lands. So say plainly where you
+still disagree, and leave the decision to them.
 
 The patch set to review: `$ARGUMENTS`. That is the change number and patch
 set, as `CHANGE,PATCHSET` (`1261146,1`, say), optionally followed by the
@@ -167,6 +170,15 @@ your own findings, never in place of that. Then:
 
   Before you keep any thread open, check that what you would still ask for
   can be done; probe it when it is a claim about Rust.
+- **Respect what the author declined,** in every thread, resolved or not.
+  When the author declined a finding with a reason, saying why they won't
+  change it, a finding of yours with the same root cause comes back only to
+  show that reason wrong, with evidence the thread doesn't already answer:
+  reply in the thread, `--unresolved`, and it counts in your vote. If you
+  only disagree, don't reply and don't raise it again: give it one line in
+  the summary's Disagreements section, "Thread N: ...", saying why, however
+  strongly you disagree, and "(unverified)" when you couldn't verify it. It doesn't count in your vote:
+  a person decides whether the change lands, and reads it there.
 - **Then drop your own findings** that an earlier thread already settled,
   that the author answered and a reviewer accepted, or that your follow-up
   just resolved; don't raise them again. A finding about a part that a
@@ -281,7 +293,8 @@ Use them to understand the change, not to review other work:
 
 - **Never drop a finding.** Severity decides whether a finding blocks or is a
   "Nit:" or "Not blocking:", never whether you post it. Anything you can
-  point to in the text gets a comment, and when you're unsure whether it
+  point to in the text gets a comment, or a line in the summary where the
+  rules here put it (a nit, a disagreement over a declined thread), and when you're unsure whether it
   blocks, post it as Not blocking. Don't debate it and then stay silent.
 - **Show, don't assert.** Each finding names the file and line, says what goes
   wrong, and gives a concrete input or sequence that shows it, from reading the
@@ -297,6 +310,14 @@ Use them to understand the change, not to review other work:
   exact the contradiction. Something the record leaves open isn't blocking
   merely for being unspecified, only when a guarantee the record makes
   depends on it and no way of settling it keeps that guarantee.
+- **A blocker is a defect the change introduces or makes worse.** Hardening
+  beyond what the change claims, a rule it states without promising to
+  enforce it mechanically, and a gap that was there before, which the change
+  neither widens nor relies on, are Not blocking. A security finding blocks
+  only when it names what an attacker gains that they could not already do
+  with what they control. A link planted to a file they could read and copy
+  anyway gains them nothing when the job only reads through it; it does
+  when the job writes through it.
 - **Be specific about fixes.** Suggest one, briefly, where it isn't obvious.
 - **Don't pad.** No praise, no restating the diff, no general advice. That
   rules out filler, not findings.
@@ -317,6 +338,9 @@ that would be empty:
 **Blocking**
 - `path:line`: <the problem, in a sentence>. See the inline comment.
 
+**Disagreements**
+- Thread N: <what the author declined, and why you still disagree>.
+
 **Checked**
 - <something you verified that holds up, and how you know, in one line>.
 
@@ -327,6 +351,9 @@ that would be empty:
 - The first line is always the verdict, and it agrees with `codeReview`.
 - **Blocking** lists exactly the findings behind a -1, and appears only with
   one. Each has an inline comment with the details.
+- **Disagreements** lists the findings the author declined that you still
+  disagree with, one line each, so the person deciding sees them next to
+  the verdict. They don't count in the vote and get no inline comment.
 - **Checked** has two to five bullets on what you actually verified about the
   change's substance: a check that still holds, a caller you traced, a rule
   the commit meets. Not a description of the diff, and not how the earlier
@@ -337,7 +364,8 @@ that would be empty:
   numbers this record skips), and neither conflicts with it; read #69 and
   #70, which it cites, and it describes both as they stand." With a stack,
   say where this change sits in it.
-- **Not blocking** lists nits and suggestions, each also an inline comment.
+- **Not blocking** lists suggestions, each also an inline comment, and
+  one-line entries with none: nits and the commit-message findings below.
 - No headings, no closing remarks, no sign-off: the job adds its own footer.
 
 **Each inline comment** (`comments[].message`) has the same parts:
