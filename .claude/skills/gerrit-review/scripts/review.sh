@@ -78,6 +78,8 @@ case "$cmd" in
       rev=$fetched
     fi
     rev=$(git rev-parse "$rev^{commit}")
+    # fetch.sh checked this when it ran; a commit already here skips it.
+    [ -n "${fetched:-}" ] || review_on_main
     mkdir -p "$dir"
     if ! $force && [ -f "$answer" ] &&
       jq -e '.review != "" or .codeReview != null or (.comments | length) > 0' "$answer" > /dev/null 2>&1; then
@@ -200,6 +202,30 @@ case "$cmd" in
                  and (.patchSet | type == "number" and . >= 1)))
         and (.resolved == null or (.resolved | type == "boolean")))' "$file" > /dev/null ||
       die "$file isn't a complete answer: it needs a summary (\`review.sh summary\`), a vote (\`review.sh vote\`) and well-formed comments"
+    # The summary's shape, as SKILL.md's Review format gives it. Lines are
+    # trimmed first: Markdown doesn't show the whitespace around them (a CR
+    # included), so it mustn't hide a section or verdict from this check.
+    # The check is main's rule only when this copy of the script is main's,
+    # which is why the review runs from a checkout of main (review_on_main).
+    shape=$(jq -r '
+      .codeReview as $vote
+      | (.review | split("\n") | map(gsub("^\\s+|\\s+$"; ""))) as $lines
+      | ["Blocking", "Disagreements", "Checked", "Not blocking"] as $known
+      | [$lines[] | select(test("^#{1,6}(\\s|$)"))] as $headings
+      | [$lines[] | select(test("^\\*\\*Code-Review"))] as $verdicts
+      | [$lines[] | select(test("^\\*\\*[^*]+\\*\\*$")) | .[2:-2] | gsub("^\\s+|\\s+$"; "")] as $sections
+      | [$lines[] | select(test("^\\*\\*[^*]+\\*\\*.")) | capture("^\\*\\*(?<s>[^*]+)\\*\\*").s | gsub("^\\s+|\\s+$"; "") | select(IN($known[]))] as $crowded
+      | if ($headings | length) > 0 then "it has a Markdown heading, \($headings[0]); sections are bold lines, such as **Checked**"
+        elif ($crowded | length) > 0 then "a section line holds only its name: put what follows **\($crowded[0])** on the lines below it"
+        elif ($verdicts | length) != 1 then "it needs exactly one verdict line, **Code-Review N:** ..."
+        elif ($verdicts[0] | test("^\\*\\*Code-Review (-1|\\+1|0):\\*\\* \\S") | not) then "its verdict line must read **Code-Review -1:**, **Code-Review +1:** or **Code-Review 0:**, then a sentence"
+        elif ($verdicts[0] | capture("^\\*\\*Code-Review (?<v>[-+]?[01]):").v | ltrimstr("+") | tonumber) != $vote then "its verdict line disagrees with the vote, \($vote)"
+        elif any($sections[]; IN($known[]) | not) then "it has a section SKILL.md does not define: \([$sections[] | select(IN($known[]) | not)] | join(", ")); only \($known | join(", ")) may appear"
+        elif ($sections | map(. as $s | $known | index($s))) as $at | $at != ($at | unique) or ($at | length) != ($at | unique | length) then "its sections must appear once each, in this order: \($known | join(", "))"
+        elif ($sections | index("Blocking")) != null and $vote != -1 then "it has a Blocking section without a -1"
+        elif ($sections | index("Checked")) == null then "it has no Checked section; every review says what it verified"
+        else "" end' "$file")
+    [ -z "$shape" ] || die "the summary doesn't follow the review format: $shape"
     echo "The answer is complete: vote $(jq '.codeReview' "$file"), $(jq '.comments | length' "$file") comments."
     echo "Nothing more to do: there is no submit step. This file is the answer as it is."
     ;;

@@ -16,6 +16,18 @@ gerrit() {
   curl -fsS --retry 2 "$host/$1" | tail -c +5
 }
 
+# Stops unless the review's own rules here are main's: the gerrit-review
+# skill and its scripts, the vali-review workflow and AGENTS.md. The review
+# holds a change to main's rules, which only works when those are the
+# copies it runs, so it runs from a checkout of main.
+review_on_main() {
+  git fetch -q --no-tags "$repo_url" main
+  git diff --quiet FETCH_HEAD -- ':/.claude/skills/gerrit-review' ':/.claude/workflows/vali-review.js' ':/AGENTS.md' || {
+    echo "$(basename "$0"): this checkout's review skill, workflow or AGENTS.md differ from main's: review from a checkout of main" >&2
+    exit 1
+  }
+}
+
 # A change number, or nothing.
 change_arg() {
   case "${1:-}" in
