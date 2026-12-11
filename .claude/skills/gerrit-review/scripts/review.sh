@@ -8,15 +8,24 @@
 # repository's root (REVIEW_DIR moves it).
 #
 #   review.sh init [--force] CHANGE PATCHSET [REV]   (or CHANGE,PATCHSET)
-#                                          start an answer; fetches REV if needed
+#                                          start an answer; fetches REV if needed,
+#                                          and main, so it needs the network
 #   review.sh threads                      the earlier threads, numbered
 #   review.sh reply N [--resolved | --unresolved]   message on stdin
 #   review.sh comment PATH LINE|- [--resolved | --unresolved]   message on stdin
 #   review.sh drop K                       remove comment K (as `show` numbers it)
 #   review.sh vote -1|0|1
-#   review.sh summary                      the summary, on stdin
+#   review.sh verdict                      the verdict's one sentence, on stdin
+#   review.sh opening                      a re-review's opening line, on stdin
+#   review.sh add SECTION                  one line under SECTION, on stdin:
+#                                          blocking, disagreements, checked
+#                                          or not-blocking
+#   review.sh remove SECTION K             remove line K of SECTION
 #   review.sh show                         the answer as it stands
 #   review.sh check [FILE]                 is it complete and well formed
+#
+# review.sh writes the summary (`review`) from the vote, the verdict, the
+# opening and the sections' lines, so its Markdown is right by construction.
 #
 # A reply goes on the thread's latest comment, on that comment's patch set,
 # file and line; a new comment goes on this patch set. Without a flag, a
@@ -49,10 +58,39 @@ resolved_flag() {
     *) die "unknown flag $1: use --resolved or --unresolved" ;;
   esac
 }
+# The summary, written from the answer's parts: the opening, the verdict
+# line, then each section that has lines, in SKILL.md's order.
+sections='["Blocking", "Disagreements", "Checked", "Not blocking"]'
+render='def render: .review = ([
+    (.opening | select(. != "")),
+    (select(.codeReview != null and .verdict != "")
+      | "**Code-Review \(if .codeReview == 1 then "+1" else .codeReview end):** \(.verdict)"),
+    (.sections as $s | '"$sections"'[] | . as $name | $s[$name]
+      | select(length > 0) | "**\($name)**\n" + (map("- " + .) | join("\n")))
+  ] | join("\n\n"));'
+# Applies a jq filter, its last argument, to the answer, and writes the
+# summary again.
 update() {
-  local tmp
+  local tmp filter=${*: -1}
   tmp=$(mktemp "$dir/answer.XXXXXX")
-  jq "$@" "$answer" > "$tmp" && mv "$tmp" "$answer"
+  jq "${@:1:$#-1}" "$render ($filter) | render" "$answer" > "$tmp" && mv "$tmp" "$answer"
+}
+# One line of the summary, on stdin.
+line() {
+  local text
+  # In a command substitution errexit is off, so stop on message's refusal.
+  text=$(message) || exit 1
+  case $text in *$'\n'* | *$'\r'*) die "give $1 as one line" ;; esac
+  printf '%s' "$text"
+}
+section_name() {
+  case "${1:-}" in
+    blocking) echo Blocking ;;
+    disagreements) echo Disagreements ;;
+    checked) echo Checked ;;
+    not-blocking) echo "Not blocking" ;;
+    *) die "SECTION is blocking, disagreements, checked or not-blocking" ;;
+  esac
 }
 room() {
   [ "$(jq '.comments | length' "$answer")" -lt "$max_comments" ] || die "the answer has $max_comments comments already, Gerrit's limit"
@@ -71,6 +109,7 @@ case "$cmd" in
     change_arg "${1:-}" "PATCHSET [REV]"
     case "${2:-}" in "" | *[!0-9]*) die "usage: review.sh init CHANGE,PATCHSET [REV], or CHANGE PATCHSET [REV]" ;; esac
     rev=${3:-}
+    fetched=
     if [ -z "$rev" ] || ! git cat-file -e "$rev^{commit}" 2> /dev/null; then
       fetched=$("$here/fetch.sh" "$1" "$2")
       [ -z "$rev" ] || [ "$fetched" = "$(git rev-parse "$rev" 2> /dev/null || echo "$rev")" ] ||
@@ -78,6 +117,8 @@ case "$cmd" in
       rev=$fetched
     fi
     rev=$(git rev-parse "$rev^{commit}")
+    # fetch.sh checked this when it ran; a commit already here skips it.
+    [ -n "${fetched:-}" ] || review_on_main
     mkdir -p "$dir"
     if ! $force && [ -f "$answer" ] &&
       jq -e '.review != "" or .codeReview != null or (.comments | length) > 0' "$answer" > /dev/null 2>&1; then
@@ -107,7 +148,8 @@ case "$cmd" in
               started_on: $t[0].patch_set, latest: $l.id, unresolved: $l.unresolved, comments: ($t | length),
               author: $t[0].author, first: $t[0].message, last: $l.message}],
          history_unavailable: (.unavailable // false)}' <<< "$history" > "$context"
-    jq -n '{review: "", codeReview: null, comments: []}' > "$answer"
+    jq -n --argjson s "$sections" \
+      '{review: "", codeReview: null, verdict: "", opening: "", sections: ($s | map({(.): []}) | add), comments: []}' > "$answer"
     jq -r '"Started an answer to \(.change),\(.patchset) at \(.rev[0:12]): \(.files | length) files, \(.threads | length) earlier threads (`review.sh threads`)."' "$context"
     ;;
 
@@ -170,16 +212,44 @@ case "$cmd" in
     echo "Vote: $1."
     ;;
 
-  summary)
+  verdict)
     need
-    text=$(message)
-    update --arg s "$text" '.review = $s'
-    echo "Summary set ($(printf '%s\n' "$text" | wc -l | tr -d ' ') lines)."
+    text=$(line "the verdict")
+    update --arg t "$text" '.verdict = $t'
+    echo "Verdict set."
+    ;;
+
+  opening)
+    need
+    text=$(line "the opening")
+    update --arg t "$text" '.opening = $t'
+    echo "Opening set."
+    ;;
+
+  add)
+    need
+    name=$(section_name "${1:-}")
+    text=$(line "each line of $name")
+    update --arg n "$name" --arg t "$text" '.sections[$n] += [$t]'
+    echo "Added to $name ($(jq --arg n "$name" '.sections[$n] | length' "$answer") lines)."
+    ;;
+
+  remove)
+    need
+    name=$(section_name "${1:-}")
+    case "${2:-}" in "" | *[!0-9]*) die "usage: review.sh remove SECTION K" ;; esac
+    [ "$2" -ge 1 ] && [ "$2" -le "$(jq --arg n "$name" '.sections[$n] | length' "$answer")" ] ||
+      die "$name has no line $2: \`review.sh show\` shows the summary"
+    update --arg n "$name" --argjson k "$2" 'del(.sections[$n][$k - 1])'
+    echo "Removed line $2 of $name."
     ;;
 
   show)
     need
-    jq -r '"Vote: \(.codeReview // "not set")\n\nSummary:\n\(if .review == "" then "(not written)" else .review end)\n\nComments (\(.comments | length)):",
+    jq -r '"Vote: \(.codeReview // "not set")\n\nSummary:\n\(if .review == "" then "(not written)" else .review end)\n",
+      (.sections | to_entries[] | select(.value | length > 0) | .key as $n
+       | "\($n) lines: " + ([.value | to_entries[] | "\(.key + 1). \(.value[0:60])"] | join("; "))),
+      "\nComments (\(.comments | length)):",
       (.comments | to_entries[] | .key as $k | .value
        | "\($k + 1). \(if .inReplyTo then "reply on patch set \(.patchSet)," else "new," end) \(.path)\(if .line then ":\(.line)" else "" end)\(if .resolved == true then ", resolved" elif .resolved == false then ", unresolved" else "" end)\n   \(.message | gsub("\n"; "\n   "))")' "$answer"
     ;;
@@ -188,8 +258,10 @@ case "$cmd" in
     file=${1:-$answer}
     [ -f "$file" ] || die "no answer at $file"
     jq -e --argjson max "$max_comments" --argjson len "$max_message" '
-      (.review | type == "string" and length > 0)
+      (.review | type == "string")
       and (.codeReview | IN(-1, 0, 1))
+      and (.verdict | type == "string") and (.opening | type == "string")
+      and (.sections | type == "object" and ([.[][] | type == "string"] | all))
       and (.comments | type == "array" and length <= $max)
       and all(.comments[];
         (.path | type == "string" and length > 0)
@@ -199,7 +271,17 @@ case "$cmd" in
              or ((.inReplyTo | type == "string" and test("^[0-9a-f]{8}_[0-9a-f]{8}$"))
                  and (.patchSet | type == "number" and . >= 1)))
         and (.resolved == null or (.resolved | type == "boolean")))' "$file" > /dev/null ||
-      die "$file isn't a complete answer: it needs a summary (\`review.sh summary\`), a vote (\`review.sh vote\`) and well-formed comments"
+      die "$file isn't a complete answer: it needs a vote (\`review.sh vote\`) and well-formed comments"
+    # What SKILL.md's Review format asks of the summary's parts; review.sh
+    # writes the Markdown itself, so a summary it didn't write is refused.
+    missing=$(jq -r "$render"' .sections as $s | .codeReview as $v
+      | if .verdict == "" then "a verdict (`review.sh verdict`)"
+        elif ($s.Blocking | length) > 0 and $v != -1 then "no Blocking lines, since the vote is not -1"
+        elif ($s.Blocking | length) == 0 and $v == -1 then "a Blocking line for each finding behind the -1 (`review.sh add blocking`)"
+        elif ($s.Checked | length) == 0 then "a Checked line on what you verified (`review.sh add checked`)"
+        elif .review != (render | .review) then "the summary review.sh wrote: build it with review.sh, not by hand"
+        else "" end' "$file")
+    [ -z "$missing" ] || die "the answer needs $missing"
     echo "The answer is complete: vote $(jq '.codeReview' "$file"), $(jq '.comments | length' "$file") comments."
     echo "Nothing more to do: there is no submit step. This file is the answer as it is."
     ;;
