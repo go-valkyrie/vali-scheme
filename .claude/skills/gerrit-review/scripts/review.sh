@@ -71,6 +71,7 @@ case "$cmd" in
     change_arg "${1:-}" "PATCHSET [REV]"
     case "${2:-}" in "" | *[!0-9]*) die "usage: review.sh init CHANGE,PATCHSET [REV], or CHANGE PATCHSET [REV]" ;; esac
     rev=${3:-}
+    fetched=
     if [ -z "$rev" ] || ! git cat-file -e "$rev^{commit}" 2> /dev/null; then
       fetched=$("$here/fetch.sh" "$1" "$2")
       [ -z "$rev" ] || [ "$fetched" = "$(git rev-parse "$rev" 2> /dev/null || echo "$rev")" ] ||
@@ -78,6 +79,8 @@ case "$cmd" in
       rev=$fetched
     fi
     rev=$(git rev-parse "$rev^{commit}")
+    # fetch.sh checked this when it ran; a commit already here skips it.
+    [ -n "${fetched:-}" ] || review_on_main
     mkdir -p "$dir"
     if ! $force && [ -f "$answer" ] &&
       jq -e '.review != "" or .codeReview != null or (.comments | length) > 0' "$answer" > /dev/null 2>&1; then
@@ -200,6 +203,47 @@ case "$cmd" in
                  and (.patchSet | type == "number" and . >= 1)))
         and (.resolved == null or (.resolved | type == "boolean")))' "$file" > /dev/null ||
       die "$file isn't a complete answer: it needs a summary (\`review.sh summary\`), a vote (\`review.sh vote\`) and well-formed comments"
+    # The summary's shape, as SKILL.md's Review format gives it. What Gerrit
+    # shows is Markdown, so the check reads lines as Markdown does: it splits
+    # at every line ending (a lone CR included), trims whitespace and
+    # invisible format characters (a zero-width space, a BOM) from each,
+    # skips fenced code, and takes bold as ** or __, bold italic included.
+    # The check is main's rule only when this copy of the script is main's,
+    # which is why the review runs from a checkout of main (review_on_main).
+    shape=$(jq -r '
+      def tidy: gsub("^[\\s\\p{Cf}]+|[\\s\\p{Cf}]+$"; "");
+      # A line that is bold alone names a section.
+      "^(\\*\\*\\*?|___?)(?<s>[^*_]+)(\\*\\*\\*?|___?)" as $bold
+      | def name: capture($bold).s | tidy;
+      .codeReview as $vote
+      | ["Blocking", "Disagreements", "Checked", "Not blocking"] as $known
+      | (reduce (.review | splits("\r\n|\r|\n") | tidy) as $l ({fenced: false, lines: []};
+          if ($l | test("^(```|~~~)")) then .fenced |= not | .lines += [""]
+          elif .fenced then .lines += [""]
+          else .lines += [$l] end) | .lines) as $lines
+      | [$lines[] | select(test("^#{1,6}(\\s|$)"))] as $atx
+      | [range(1; $lines | length) | select(($lines[.] | test("^(=+|-+)$")) and $lines[. - 1] != "") | $lines[. - 1]] as $setext
+      | [$lines[] | select(test("^[*_]{2,3}Code-Review [-+]?[0-9]"))] as $verdicts
+      | [$lines[] | select(test($bold + "$")) | name] as $sections
+      | [$lines[] | select(test($bold + ".")) | name | select(IN($known[]))] as $crowded
+      | (reduce $lines[] as $l ({at: null, n: {}};
+          if ($l | test($bold + "$")) then .at = ($l | name) | .n[.at] = 0
+          elif .at != null and ($l | test("^([-*+]|[0-9]+[.)])\\s+\\S")) then .n[.at] += 1
+          else . end) | .n) as $bullets
+      | if ($atx | length) > 0 then "it has a Markdown heading, \($atx[0]); sections are bold lines, such as **Checked**"
+        elif ($setext | length) > 0 then "it has a Markdown heading, \($setext[0]) over a line of - or =; sections are bold lines, such as **Checked**"
+        elif ($crowded | length) > 0 then "a section line holds only its name: put what follows **\($crowded[0])** on the lines below it"
+        elif ($verdicts | length) != 1 then "it needs exactly one verdict line, **Code-Review N:** ..."
+        elif ($verdicts[0] | test("^\\*\\*Code-Review (-1|\\+1|0):\\*\\* \\S") | not) then "its verdict line must read **Code-Review -1:**, **Code-Review +1:** or **Code-Review 0:**, then a sentence"
+        elif ($verdicts[0] | capture("^\\*\\*Code-Review (?<v>[-+]?[01]):").v | ltrimstr("+") | tonumber) != $vote then "its verdict line disagrees with the vote, \($vote)"
+        elif any($sections[]; IN($known[]) | not) then "it has a section SKILL.md does not define: \([$sections[] | select(IN($known[]) | not)] | join(", ")); only \($known | join(", ")) may appear"
+        elif ($sections | map(. as $s | $known | index($s))) as $at | $at != ($at | unique) or ($at | length) != ($at | unique | length) then "its sections must appear once each, in this order: \($known | join(", "))"
+        elif ($sections | index("Blocking")) != null and $vote != -1 then "it has a Blocking section without a -1"
+        elif ($sections | index("Blocking")) == null and $vote == -1 then "a -1 needs a Blocking section, listing what must change"
+        elif ($sections | index("Checked")) == null then "it has no Checked section; every review says what it verified"
+        elif ($bullets.Checked // 1) < 1 then "its Checked section has no bullets; list what you verified"
+        else "" end' "$file")
+    [ -z "$shape" ] || die "the summary doesn't follow the review format: $shape"
     echo "The answer is complete: vote $(jq '.codeReview' "$file"), $(jq '.comments | length' "$file") comments."
     echo "Nothing more to do: there is no submit step. This file is the answer as it is."
     ;;
