@@ -72,6 +72,15 @@ run = [
     "CARGO_PROFILE_RELEASE_DEBUG=line-tables-only VALI_TEST_DEBUG_INFO=line-tables cargo test -p vali-runtime --release --features native-frames --test debugger",
 ]
 
+[tasks.test-review]
+description = "Test the gerrit-review skill's summary builder and main-checkout guard (needs jq and git)"
+# The gerrit-review skill's own tests. Not part of `check`, and CI doesn't
+# run them: run them after editing the skill's scripts.
+run = [
+    ".claude/skills/gerrit-review/tests/check.sh",
+    ".claude/skills/gerrit-review/tests/guard.sh",
+]
+
 [tasks.lint]
 description = "Check formatting and run Clippy with warnings as errors"
 run = [
