@@ -200,6 +200,22 @@ case "$cmd" in
                  and (.patchSet | type == "number" and . >= 1)))
         and (.resolved == null or (.resolved | type == "boolean")))' "$file" > /dev/null ||
       die "$file isn't a complete answer: it needs a summary (\`review.sh summary\`), a vote (\`review.sh vote\`) and well-formed comments"
+    # The summary's shape, as SKILL.md's Review format gives it. This copy of
+    # the script is main's, so a change under review can't reshape it.
+    shape=$(jq -r '
+      .codeReview as $vote
+      | (.review | split("\n")) as $lines
+      | [$lines[] | select(test("^\\*\\*Code-Review"))] as $verdicts
+      | [$lines[] | select(test("^\\*\\*[^*]+\\*\\*$")) | .[2:-2]] as $sections
+      | ["Blocking", "Disagreements", "Checked", "Not blocking"] as $known
+      | if ($verdicts | length) != 1 then "it needs exactly one verdict line, **Code-Review N:** ..."
+        elif ($verdicts[0] | test("^\\*\\*Code-Review (-1|\\+1|0):\\*\\* \\S") | not) then "its verdict line must read **Code-Review -1:**, **Code-Review +1:** or **Code-Review 0:**, then a sentence"
+        elif ($verdicts[0] | capture("^\\*\\*Code-Review (?<v>[-+]?[01]):").v | ltrimstr("+") | tonumber) != $vote then "its verdict line disagrees with the vote, \($vote)"
+        elif any($sections[]; IN($known[]) | not) then "it has a section SKILL.md does not define: \([$sections[] | select(IN($known[]) | not)] | join(", ")); only \($known | join(", ")) may appear"
+        elif ($sections | map(. as $s | $known | index($s))) as $at | $at != ($at | unique) or ($at | length) != ($at | unique | length) then "its sections must appear once each, in this order: \($known | join(", "))"
+        elif ($sections | index("Blocking")) != null and $vote != -1 then "it has a Blocking section without a -1"
+        else "" end' "$file")
+    [ -z "$shape" ] || die "the summary doesn't follow the review format: $shape"
     echo "The answer is complete: vote $(jq '.codeReview' "$file"), $(jq '.comments | length' "$file") comments."
     echo "Nothing more to do: there is no submit step. The review job posts this file as it is."
     ;;
