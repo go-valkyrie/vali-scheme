@@ -8,7 +8,8 @@
 # repository's root (REVIEW_DIR moves it).
 #
 #   review.sh init [--force] CHANGE PATCHSET [REV]   (or CHANGE,PATCHSET)
-#                                          start an answer; fetches REV if needed
+#                                          start an answer; fetches REV if needed,
+#                                          and main, so it needs the network
 #   review.sh threads                      the earlier threads, numbered
 #   review.sh reply N [--resolved | --unresolved]   message on stdin
 #   review.sh comment PATH LINE|- [--resolved | --unresolved]   message on stdin
@@ -71,6 +72,7 @@ case "$cmd" in
     change_arg "${1:-}" "PATCHSET [REV]"
     case "${2:-}" in "" | *[!0-9]*) die "usage: review.sh init CHANGE,PATCHSET [REV], or CHANGE PATCHSET [REV]" ;; esac
     rev=${3:-}
+    fetched=
     if [ -z "$rev" ] || ! git cat-file -e "$rev^{commit}" 2> /dev/null; then
       fetched=$("$here/fetch.sh" "$1" "$2")
       [ -z "$rev" ] || [ "$fetched" = "$(git rev-parse "$rev" 2> /dev/null || echo "$rev")" ] ||
@@ -78,6 +80,8 @@ case "$cmd" in
       rev=$fetched
     fi
     rev=$(git rev-parse "$rev^{commit}")
+    # fetch.sh checked this when it ran; a commit already here skips it.
+    [ -n "${fetched:-}" ] || review_on_main
     mkdir -p "$dir"
     if ! $force && [ -f "$answer" ] &&
       jq -e '.review != "" or .codeReview != null or (.comments | length) > 0' "$answer" > /dev/null 2>&1; then
@@ -200,6 +204,13 @@ case "$cmd" in
                  and (.patchSet | type == "number" and . >= 1)))
         and (.resolved == null or (.resolved | type == "boolean")))' "$file" > /dev/null ||
       die "$file isn't a complete answer: it needs a summary (\`review.sh summary\`), a vote (\`review.sh vote\`) and well-formed comments"
+    # The summary's shape, as SKILL.md's Review format gives it, judged on
+    # the Markdown tree Gerrit renders it from (shape.mjs, with marked).
+    # The check is main's rule only when this copy of the script is main's,
+    # which is why the review runs from a checkout of main (review_on_main).
+    command -v node > /dev/null || die "checking the summary's shape needs node"
+    shape=$(node "$here/shape.mjs" "$file") || die "couldn't read the summary's Markdown (shape.mjs failed)"
+    [ -z "$shape" ] || die "the summary doesn't follow the review format: $shape"
     echo "The answer is complete: vote $(jq '.codeReview' "$file"), $(jq '.comments | length' "$file") comments."
     echo "Nothing more to do: there is no submit step. This file is the answer as it is."
     ;;
