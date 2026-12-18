@@ -62,6 +62,23 @@ impl Console {
     }
 }
 
+/// The process's standard error, after what was written to its standard
+/// output: that keeps a line in its buffer until it ends, so without this
+/// an error would come out before the text written before it.
+struct ProcessError;
+
+impl std::io::Write for ProcessError {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        // Its failing is for what next writes there to report.
+        let _ = std::io::stdout().flush();
+        std::io::stderr().write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::stderr().flush()
+    }
+}
+
 impl<S: Strategy, R: Runtime> Clone for Engine<S, R> {
     fn clone(&self) -> Engine<S, R> {
         Engine {
@@ -136,6 +153,24 @@ impl<S: Strategy, R: Runtime> Engine<S, R> {
     /// A fresh isolate, its primitives installed, whose `eval` finds
     /// libraries through the engine's loaders.
     pub fn isolate(&self) -> Result<Isolate<S, R>, Error> {
+        Ok(Isolate {
+            isolate: self.raw_isolate()?,
+            loader: Arc::clone(&self.shared.loader),
+        })
+    }
+
+    /// A REPL (R7RS 5.7) in a fresh isolate set up as [`Engine::isolate`]
+    /// sets one up, whose `(import ...)` finds libraries through the
+    /// engine's loaders. Starting it imports all of R7RS-small, so it is a
+    /// call into Scheme, and async.
+    pub async fn repl(&self) -> Result<vali_compiler::Repl<S, R>, Error> {
+        let loader: Arc<dyn Loader + Send + Sync> = self.shared.loader.clone();
+        vali_compiler::Repl::in_isolate(self.raw_isolate()?, Some(loader)).await
+    }
+
+    /// A fresh runtime isolate, its primitives installed and its console
+    /// ports set up.
+    fn raw_isolate(&self) -> Result<vali_runtime::Isolate<S, R>, Error> {
         let isolate = vali_runtime::Isolate::<S, R>::new(&self.shared.heap);
         isolate.with(|cx| {
             cx.install_primitives()?;
@@ -145,16 +180,13 @@ impl<S: Strategy, R: Runtime> Engine<S, R> {
                 Console::Writer(make) => cx.set_console_output(make())?,
             }
             match &self.shared.error {
-                Console::Process => cx.set_console_error(std::io::stderr())?,
+                Console::Process => cx.set_console_error(ProcessError)?,
                 Console::Buffered => {}
                 Console::Writer(make) => cx.set_console_error(make())?,
             }
             Ok(())
         })?;
-        Ok(Isolate {
-            isolate,
-            loader: Arc::clone(&self.shared.loader),
-        })
+        Ok(isolate)
     }
 
     /// The loaders, as compiling asks them.
