@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "15f11b75_9454988e",
+        "filename": "docs/adr/0027-tasks-and-srfi-18.md",
+        "patchSetId": 1
+      },
+      "lineNbr": 3,
+      "author": {
+        "id": 1040172
+      },
+      "writtenOn": "2026-12-18T17:15:09Z",
+      "side": 1,
+      "message": "Marked \"Accepted, not built\", but 3f03b0a and e5e3551 build parts of it, while #4 (deadlock detection) isn\u0027t built yet. A \"partly built\" status with a \"Not built yet\" list (as ADR 0026 has) would say what\u0027s true once the stack lands.",
+      "revId": "59e140badfc6528225e58ea324c596d4953cc149",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    }
+  ]
+}
