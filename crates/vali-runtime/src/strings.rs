@@ -210,7 +210,12 @@ fn make_string<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Err
         None => ' ',
         Some(v) => char_arg(cx, "make-string", v)?,
     };
-    let text: String = std::iter::repeat_n(fill, k).collect();
+    cx.check_fits("make-string", k, fill.len_utf8() as u64)?;
+    let mut text = String::new();
+    // Reserved first, so memory the process cannot have fails the call.
+    text.try_reserve_exact(k * fill.len_utf8())
+        .map_err(|_| Error::OutOfMemory)?;
+    text.extend(std::iter::repeat_n(fill, k));
     Ok(cx.string_raw(&text, false)?)
 }
 
@@ -736,7 +741,12 @@ fn make_bytevector<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value,
         None => 0,
         Some(v) => byte_arg(cx, "make-bytevector", v)?,
     };
-    Ok(cx.bytevector_raw(&vec![fill; k])?)
+    cx.check_fits("make-bytevector", k, 1)?;
+    let mut bytes = Vec::new();
+    // Reserved first, so memory the process cannot have fails the call.
+    bytes.try_reserve_exact(k).map_err(|_| Error::OutOfMemory)?;
+    bytes.resize(k, fill);
+    Ok(cx.bytevector_raw(&bytes)?)
 }
 
 fn bytevector<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Error> {

@@ -214,7 +214,7 @@ fn eq<S: Strategy>(_cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Error> {
 /// `eqv?`: `eq?`, or numbers of the same exactness and value. Flonums
 /// compare by their bits, with every NaN alike, so `0.0` and `-0.0` differ
 /// (ADR 0007).
-fn eqv_values<S: Strategy>(cx: &Cx<S>, a: Value, b: Value) -> bool {
+pub(crate) fn eqv_values<S: Strategy>(cx: &Cx<S>, a: Value, b: Value) -> bool {
     if a == b {
         return true;
     }
@@ -302,6 +302,7 @@ fn make_vector<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Err
     let Some(n) = args[0].as_fixnum().filter(|n| *n >= 0) else {
         return Err(type_error("make-vector", "a non-negative fixnum", args[0]));
     };
+    cx.check_fits("make-vector", n as usize, 8)?;
     let fill = args.get(1).copied().filter(|v| *v != Value::DEFAULT);
     // SAFETY: the fill is a valid value.
     Ok(unsafe { cx.make_vector_raw(n as usize, fill.unwrap_or(Value::FALSE))? })
