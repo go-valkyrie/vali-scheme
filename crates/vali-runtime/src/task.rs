@@ -45,6 +45,11 @@ pub(crate) struct Task {
     /// continuation captured in a future's task runs only in it (ADR 0026
     /// #25).
     pub(crate) id: u64,
+    /// Which of its call's tasks this one works for, so links to the
+    /// libraries that one is instantiating (ADR 0027 #9): itself, or for a
+    /// call made with `call_in`, the task whose bridge made it, which
+    /// waits for it.
+    pub(crate) works_for: u64,
     /// The flag its run has kept since it first paused, which its
     /// [`Paused`] sets when dropped: one for the run's whole life, so a
     /// call waiting for a library the run instantiates watches the one
@@ -124,6 +129,7 @@ impl Task {
             pending: None,
             instantiating: Vec::new(),
             id: 0,
+            works_for: 0,
             closed: None,
         }
     }

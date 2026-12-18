@@ -309,6 +309,7 @@ impl<S: Strategy> Context for Cx<S> {
         Some(CallContext {
             drive: self.drive.as_ref()?.upgrade()?,
             account: Arc::clone(self.account.as_ref()?),
+            task: self.task.works_for,
         })
     }
 

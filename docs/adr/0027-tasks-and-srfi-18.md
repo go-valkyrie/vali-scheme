@@ -1,6 +1,6 @@
 # 0027. Tasks and SRFI 18 threads
 
-- **Status:** Accepted, partly built (#1 to #3)
+- **Status:** Accepted, partly built (#1 to #3, #9)
 - **Date:** 2026-12-17
 - **Related:** 0004 (frames and continuations), 0008 (threading model), 0009 (capabilities), 0023 (resource limits), 0026 (async integration)
 
@@ -36,7 +36,7 @@ SRFI 18, read for this record:
 6. **A spawned task inherits as SRFI 18 says:** the creator's parameterization, an empty `dynamic-wind` stack, and the initial exception handler. What it does not catch ends it and is kept on its future: `await` re-raises it as it is, as for a lazy future; `thread-join!` raises an `uncaught-exception` with it as the reason, or a `terminated-thread-exception` for a task `thread-terminate!` ended.
 7. **Mutexes and condition variables are records with a queue of waiting tasks, and calls on one isolate may share them,** so a library's top-level mutex can guard its state between calls. A waiter, and a mutex's owner, is named by its call and its task, since every call's own task has the number 0. Blocking parks the task, as awaiting does, until a `mutex-unlock!` or `condition-variable-signal!` makes it ready. A mutex whose owner ends is abandoned, and the next `mutex-lock!` takes it and raises an `abandoned-mutex-exception`, as SRFI 18 says.
 8. **Continuations stay refused across tasks** (0026 #25). Lifting the refusal is its own change, once a continuation carries what a task now holds for it.
-9. **Libraries `eval` is instantiating are marked by task,** not by call (0026 #29), so preemption never shows a task a library half-instantiated. A body that waits on a task importing its own library is reported by #4.
+9. **Libraries `eval` is instantiating are marked by task,** not by call (0026 #29), so preemption never shows a task a library half-instantiated. A callback a bridge makes with `call_in` works for the task the bridge runs in, and links to what that one may. A body that waits on a task importing its own library is reported by #4.
 10. **Relative waits need the timer capability; absolute times need the clock.** They are two grants (0009 #5 and #15), so a host can let a sandbox sleep without giving it the time. `thread-sleep!` and the timeouts of `thread-join!`, `mutex-lock!` and `mutex-unlock!` given in seconds await `R::sleep` through the timer; `current-time` needs the clock, and a time object as a timeout needs both. Without its grant, each raises, naming it. Code with a timer can still measure time, by counting short sleeps as it works, so a host that must keep time from a sandbox grants neither. Tasks themselves need no grant: they run inside the call's poll, and their slices count fuel (#5), which tells no time.
 11. **Futures stay with the call that made them** (0026 #25): calls exchange values through the host, or later through channels (0008, Left open).
 12. **No priorities.** Gambit's `thread-base-priority` and its kin are not provided; the scheduler is round-robin over ready tasks in the order they became ready, as SRFI 18 asks an implementation to document.
