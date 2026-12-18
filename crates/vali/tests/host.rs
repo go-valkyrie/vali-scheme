@@ -163,3 +163,62 @@ fn one_error_for_compiling_and_running() {
     let error = go(&engine, "(import (scheme base)) (car 1)").unwrap_err();
     assert!(matches!(error, vali::Error::Scheme(_)), "{error:?}");
 }
+
+/// A writer that keeps what is written, shared with the test.
+#[derive(Clone, Default)]
+struct Shared(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Shared {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Shared {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+/// Output goes to the writers the engine is given as it is written, so it
+/// is there before the call ends; or, asked for, it waits in the isolate.
+#[test]
+fn output_goes_where_the_engine_says() {
+    let (out, err) = (Shared::default(), Shared::default());
+    let engine = Engine::builder()
+        .output({
+            let out = out.clone();
+            move || out.clone()
+        })
+        .error_output({
+            let err = err.clone();
+            move || err.clone()
+        })
+        .build();
+    let isolate = engine.isolate().unwrap();
+    let program = engine
+        .compile(
+            "(import (scheme base) (scheme write))
+             (display \"hello\")
+             (write-string \"oops\" (current-error-port))
+             (newline)",
+        )
+        .unwrap();
+    pollster::block_on(isolate.run(program).unwrap()).unwrap();
+    assert_eq!(out.text(), "hello\n");
+    assert_eq!(err.text(), "oops");
+    assert_eq!(isolate.with(|cx| Ok(cx.take_output())).unwrap(), "");
+
+    let engine = Engine::builder().buffered_output().build();
+    let isolate = engine.isolate().unwrap();
+    let program = engine
+        .compile("(import (scheme base) (scheme write)) (display 42)")
+        .unwrap();
+    pollster::block_on(isolate.run(program).unwrap()).unwrap();
+    assert_eq!(isolate.with(|cx| Ok(cx.take_output())).unwrap(), "42");
+}

@@ -272,11 +272,8 @@ fn run(file: &str, args: Vec<String>, options: Options) -> ExitCode {
     let result = given
         .and_then(|()| isolate.run(program))
         .and_then(|call| pollster::block_on(call).map(|_| ()).map_err(Error::from));
-    let (output, error_output) = isolate
-        .with(|cx| Ok((cx.take_output(), cx.take_error_output())))
-        .unwrap_or_default();
-    print!("{output}");
-    eprint!("{error_output}");
+    // The engine's isolates write to standard output and error as the
+    // program writes; what is buffered goes out before any error.
     let _ = std::io::stdout().flush();
     match result {
         Ok(()) => ExitCode::SUCCESS,

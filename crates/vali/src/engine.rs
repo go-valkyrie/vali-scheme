@@ -39,6 +39,27 @@ struct Shared {
     loader: Arc<Chain>,
     cache: Option<Cache>,
     heap: HeapConfig,
+    output: Console,
+    error: Console,
+}
+
+/// Where an isolate's console output port, or its error port, writes.
+#[derive(Clone)]
+enum Console {
+    /// The process's standard output, or standard error.
+    Process,
+    /// The port gathers it until the host takes it (`Cx::take_output`).
+    Buffered,
+    /// A writer made for each isolate.
+    Writer(Arc<dyn Fn() -> Box<dyn std::io::Write + Send> + Send + Sync>),
+}
+
+impl Console {
+    fn writer<W: std::io::Write + Send + 'static>(
+        make: impl Fn() -> W + Send + Sync + 'static,
+    ) -> Console {
+        Console::Writer(Arc::new(move || Box::new(make())))
+    }
 }
 
 impl<S: Strategy, R: Runtime> Clone for Engine<S, R> {
@@ -74,6 +95,8 @@ impl Engine {
             cache: None,
             heap: HeapConfig::default(),
             prebuilt: true,
+            output: Console::Process,
+            error: Console::Process,
             types: PhantomData,
         }
     }
@@ -108,7 +131,20 @@ impl<S: Strategy, R: Runtime> Engine<S, R> {
     /// libraries through the engine's loaders.
     pub fn isolate(&self) -> Result<Isolate<S, R>, Error> {
         let isolate = vali_runtime::Isolate::<S, R>::new(&self.shared.heap);
-        isolate.with(|cx| cx.install_primitives())?;
+        isolate.with(|cx| {
+            cx.install_primitives()?;
+            match &self.shared.output {
+                Console::Process => cx.set_console_output(std::io::stdout())?,
+                Console::Buffered => {}
+                Console::Writer(make) => cx.set_console_output(make())?,
+            }
+            match &self.shared.error {
+                Console::Process => cx.set_console_error(std::io::stderr())?,
+                Console::Buffered => {}
+                Console::Writer(make) => cx.set_console_error(make())?,
+            }
+            Ok(())
+        })?;
         Ok(Isolate {
             isolate,
             loader: Arc::clone(&self.shared.loader),
@@ -136,6 +172,8 @@ pub struct Builder<S: Strategy = DefaultStrategy, R: Runtime = Smol> {
     cache: Option<Cache>,
     heap: HeapConfig,
     prebuilt: bool,
+    output: Console,
+    error: Console,
     types: PhantomData<fn() -> (S, R)>,
 }
 
@@ -169,6 +207,36 @@ impl<S: Strategy, R: Runtime> Builder<S, R> {
         self
     }
 
+    /// Makes what each isolate writes to its console output port, the
+    /// default current output port, go to a writer `make` makes for it, as
+    /// it is written; by default, the process's standard output.
+    pub fn output<W: std::io::Write + Send + 'static>(
+        mut self,
+        make: impl Fn() -> W + Send + Sync + 'static,
+    ) -> Builder<S, R> {
+        self.output = Console::writer(make);
+        self
+    }
+
+    /// As [`Builder::output`], for the console error port; by default, the
+    /// process's standard error.
+    pub fn error_output<W: std::io::Write + Send + 'static>(
+        mut self,
+        make: impl Fn() -> W + Send + Sync + 'static,
+    ) -> Builder<S, R> {
+        self.error = Console::writer(make);
+        self
+    }
+
+    /// Keeps what each isolate writes to its console output and error
+    /// ports in them, for the host to take with `Cx::take_output` and
+    /// `Cx::take_error_output`.
+    pub fn buffered_output(mut self) -> Builder<S, R> {
+        self.output = Console::Buffered;
+        self.error = Console::Buffered;
+        self
+    }
+
     /// Makes isolates count fuel, so calls may be given a limit
     /// (`CallOptions::fuel`).
     pub fn metered(mut self) -> Builder<S, R> {
@@ -189,6 +257,8 @@ impl<S: Strategy, R: Runtime> Builder<S, R> {
             cache: self.cache,
             heap: self.heap,
             prebuilt: self.prebuilt,
+            output: self.output,
+            error: self.error,
             types: PhantomData,
         }
     }
@@ -200,6 +270,8 @@ impl<S: Strategy, R: Runtime> Builder<S, R> {
             cache: self.cache,
             heap: self.heap,
             prebuilt: self.prebuilt,
+            output: self.output,
+            error: self.error,
             types: PhantomData,
         }
     }
@@ -218,6 +290,8 @@ impl<S: Strategy, R: Runtime> Builder<S, R> {
                 loader: Arc::new(self.loader),
                 cache: self.cache,
                 heap: self.heap,
+                output: self.output,
+                error: self.error,
             }),
             types: PhantomData,
         }
