@@ -166,11 +166,11 @@ fn errors_name_the_procedure_and_argument() {
     assert!(
         error("(both (make-counter 1) 2)").contains("both: argument 2: expected counter, got 2")
     );
-    // A panic is an error, and the isolate goes on.
-    assert!(error("(boom)").contains("boom: panicked: kaboom"));
-    assert_eq!(
-        run("(guard (e (#t (counter-value (make-counter 7)))) (boom))").as_deref(),
-        Ok("7")
+    // A panic poisons the isolate: no guard sees it (ADR 0026 #18).
+    assert!(error("(boom)").contains("the isolate is poisoned: boom: panicked: kaboom"));
+    assert!(
+        error("(guard (e (#t (counter-value (make-counter 7)))) (boom))")
+            .contains("the isolate is poisoned: boom: panicked: kaboom")
     );
 }
 
@@ -361,14 +361,15 @@ fn the_macros_write_the_bridges() {
     );
     let error = run("(define g (make-greeter \"x\")) (helper g)").unwrap_err();
     assert!(error.contains("helper"), "{error}");
-    // A panic converting an argument after the receiver is borrowed releases
-    // the borrow: the greeter is usable afterwards.
-    assert_eq!(
-        run("(define g (make-greeter \"ab\"))
+    // A panic converting an argument, after the receiver is borrowed,
+    // poisons the isolate as any panic in a bridge does (ADR 0026 #18).
+    let error = run("(define g (make-greeter \"ab\"))
              (guard (e (#t #f)) (greeter-repeat! g #f))
              (greeter-repeat! g 2)")
-        .as_deref(),
-        Ok("4")
+    .unwrap_err();
+    assert!(
+        error.contains("the isolate is poisoned: greeter-repeat!: panicked: touchy about #f"),
+        "{error}"
     );
 }
 

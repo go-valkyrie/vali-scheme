@@ -137,6 +137,11 @@ impl Paused {
         std::task::Poll::Ready(())
     }
 
+    /// The bridge whose future the run waits on, if it waits on one.
+    pub(crate) fn bridge(&self) -> Option<&str> {
+        self.awaiting.as_ref().map(|a| &*a.bridge)
+    }
+
     /// Whether the run waits on a future that has not resolved.
     pub(crate) fn waiting(&self) -> bool {
         self.awaiting.as_ref().is_some_and(|a| a.future.is_some())

@@ -83,6 +83,10 @@ impl<S: Strategy, R: Runtime> Isolate<S, R> {
     /// [`Error::Poisoned`], and the host should drop it (ADR 0026 #18).
     pub fn with<T>(&self, f: impl FnOnce(&mut Cx<S>) -> Result<T, Error>) -> Result<T, Error> {
         let mut cx = self.shared.enter()?;
+        // A poisoned isolate may hold a half-updated heap: nothing reads it.
+        if let Some(what) = &cx.poisoned {
+            return Err(Error::Poisoned(what.clone()));
+        }
         cx.tear_down_closed();
         f(&mut cx)
     }
@@ -180,6 +184,7 @@ impl<S: Strategy, R: Runtime> From<Cx<S>> for Isolate<S, R> {
                     waiters: Mutex::new(VecDeque::new()),
                     metered,
                     fuel_used: AtomicU64::new(fuel_used),
+                    poison: Mutex::new(None),
                 }
             }),
             runtime: PhantomData,
@@ -202,6 +207,30 @@ pub(crate) struct Shared<S: Strategy> {
     /// The fuel counter as the last entry left it, for
     /// [`Isolate::fuel_used`].
     fuel_used: AtomicU64,
+    /// Why the isolate is poisoned, if it is (ADR 0026 #18): kept here as
+    /// well as in the context, so a panic in a bridge's future, polled
+    /// outside the lock, poisons it without taking the lock.
+    poison: Mutex<Option<String>>,
+}
+
+impl<S: Strategy> Shared<S> {
+    /// Why the isolate is poisoned, if it is.
+    fn poisoned(&self) -> Option<String> {
+        self.poison
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Poisons the isolate, unless it is already, and goes on unwinding
+    /// with `panic` from the poll that caught it.
+    fn poison_and_unwind(&self, what: String, panic: Box<dyn std::any::Any + Send>) -> ! {
+        self.poison
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(what);
+        std::panic::resume_unwind(panic)
+    }
 }
 
 /// A number for the current thread, never zero.
@@ -213,9 +242,17 @@ fn thread_token() -> u64 {
     TOKEN.with(|token| *token)
 }
 
-/// What the isolate's mutex poisoned means: a poll unwound holding it.
-fn poisoned() -> Error {
-    Error::Poisoned("a call panicked inside the isolate".to_owned())
+/// The context behind a mutex a poll unwound holding: poisoned, with the
+/// reason the poll gave if it gave one (ADR 0026 #18). It is entered
+/// anyway, so `with` and every call say why.
+fn recovered<S: Strategy>(
+    poisoned: std::sync::PoisonError<MutexGuard<'_, Cx<S>>>,
+) -> MutexGuard<'_, Cx<S>> {
+    let mut guard = poisoned.into_inner();
+    guard
+        .poisoned
+        .get_or_insert_with(|| "a call panicked inside the isolate".to_owned());
+    guard
 }
 
 impl<S: Strategy> Shared<S> {
@@ -224,7 +261,7 @@ impl<S: Strategy> Shared<S> {
         match self.cx.try_lock() {
             Ok(guard) => Ok(Some(self.entered(guard))),
             Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Poisoned(_)) => Err(poisoned()),
+            Err(TryLockError::Poisoned(e)) => Ok(Some(self.entered(recovered(e)))),
         }
     }
 
@@ -236,7 +273,7 @@ impl<S: Strategy> Shared<S> {
         if self.holder.load(Ordering::Acquire) == thread_token() {
             return Err(Error::Reentered);
         }
-        let guard = self.cx.lock().map_err(|_| poisoned())?;
+        let guard = self.cx.lock().unwrap_or_else(recovered);
         Ok(self.entered(guard))
     }
 
@@ -261,8 +298,12 @@ impl<S: Strategy> Shared<S> {
         }
     }
 
-    fn entered<'a>(&'a self, guard: MutexGuard<'a, Cx<S>>) -> Entered<'a, S> {
+    fn entered<'a>(&'a self, mut guard: MutexGuard<'a, Cx<S>>) -> Entered<'a, S> {
         self.holder.store(thread_token(), Ordering::Release);
+        // A panic outside the lock poisons the context too.
+        if guard.poisoned.is_none() {
+            guard.poisoned = self.poisoned();
+        }
         Entered {
             shared: self,
             guard: ManuallyDrop::new(guard),
@@ -296,6 +337,13 @@ impl<S: Strategy> Drop for Entered<'_, S> {
         self.shared
             .fuel_used
             .store(self.guard.fuel_counter(), Ordering::Relaxed);
+        if let Some(what) = &self.guard.poisoned {
+            self.shared
+                .poison
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(|| what.clone());
+        }
         self.shared.holder.store(0, Ordering::Release);
         // SAFETY: dropped once, here, and not used after.
         unsafe { ManuallyDrop::drop(&mut self.guard) };
@@ -324,6 +372,9 @@ impl<S: Strategy> Drive for Shared<S> {
         finish: Finish<'_>,
     ) -> Poll<Result<(), Stop>> {
         let account = Arc::clone(&run.account);
+        if let Some(what) = self.poisoned() {
+            return Poll::Ready(Err(Stop::Failed(Error::Poisoned(what))));
+        }
         if run.nested && account.is_closed() {
             return Poll::Ready(Err(Stop::Failed(Error::CallClosed)));
         }
@@ -357,7 +408,7 @@ impl<S: Strategy> Shared<S> {
             // A run waiting on an async bridge's future polls it first,
             // outside the lock (ADR 0026 #13).
             if let Some(Step::Resume(paused)) = run.step_mut()
-                && paused.poll_awaiting(task).is_pending()
+                && self.poll_future(paused, task).is_pending()
             {
                 // A call made in its context that ran out of fuel stops
                 // this one, the root, for the host to refuel.
@@ -386,6 +437,9 @@ impl<S: Strategy> Shared<S> {
             Ok(cx) => cx,
             Err(e) => return Poll::Ready(Some(Err(Stop::Failed(e)))),
         };
+        if let Some(what) = &cx.poisoned {
+            return Poll::Ready(Some(Err(Stop::Failed(Error::Poisoned(what.clone())))));
+        }
         let account = Arc::clone(&run.account);
         let options = account.options();
         if options.fuel.is_some() && !cx.limits.metered {
@@ -410,7 +464,8 @@ impl<S: Strategy> Shared<S> {
         cx.set_run_deadline(deadline);
         // A bridge's `CallContext` continues this call's account.
         cx.account = Some(Arc::clone(&account));
-        let ran = match run.take() {
+        let step = run.take();
+        let ran = self.guarded(&mut cx, |cx| match step {
             Step::Start { procedure, args } => {
                 let args = match args {
                     CallArgs::Handles(args) => Ok(args),
@@ -420,13 +475,21 @@ impl<S: Strategy> Shared<S> {
             }
             Step::Resume(paused) => cx.resume(paused),
             Step::Fail(e) => Err(e),
-        };
+        });
+        // A bridge or primitive panicked, and the VM caught it: the poll
+        // unwinds with it, the isolate poisoned (ADR 0026 #18).
+        if let Some(panic) = cx.panic.take() {
+            drop(cx);
+            std::panic::resume_unwind(panic);
+        }
         cx.account = None;
         account.spend(cx.fuel_counter() - base);
         cx.set_run_deadline(None);
         Poll::Ready(Some(match ran {
             Err(e) => Err(Stop::Failed(e)),
-            Ok(Run::Returned(value)) => finish(&mut *cx, &value).map_err(Stop::Failed),
+            Ok(Run::Returned(value)) => self
+                .guarded(&mut cx, |cx| finish(cx, &value))
+                .map_err(Stop::Failed),
             Ok(Run::Paused(paused)) if paused.waiting() => {
                 run.park(paused);
                 return Poll::Ready(None);
@@ -475,5 +538,42 @@ fn check_arity<S: Strategy>(
             "{name} does not take {count} argument{}",
             if count == 1 { "" } else { "s" }
         )))
+    }
+}
+
+impl<S: Strategy> Shared<S> {
+    /// Runs `f` under the lock: a panic in it, converting a call's
+    /// arguments or result say, poisons the isolate, unlocks it and goes on
+    /// unwinding from the poll (ADR 0026 #18).
+    fn guarded<T>(&self, cx: &mut Entered<'_, S>, f: impl FnOnce(&mut Cx<S>) -> T) -> T {
+        let inner: &mut Cx<S> = cx;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(inner))) {
+            Ok(value) => value,
+            Err(panic) => {
+                let what = format!("a call panicked: {}", crate::bridge::panic_message(&*panic));
+                cx.poisoned.get_or_insert(what);
+                cx.panic = None;
+                // Unlocking copies the poisoning to `poison`.
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+
+    /// Polls the future a paused run waits on, outside the lock: a panic in
+    /// it poisons the isolate, naming the bridge, and goes on unwinding.
+    fn poll_future(&self, paused: &mut crate::Paused, task: &mut Context<'_>) -> Poll<()> {
+        let polled =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| paused.poll_awaiting(task)));
+        match polled {
+            Ok(poll) => poll,
+            Err(panic) => {
+                let bridge = paused.bridge().unwrap_or("a bridge");
+                let what = format!(
+                    "{bridge}: panicked: {}",
+                    crate::bridge::panic_message(&*panic)
+                );
+                self.poison_and_unwind(what, panic)
+            }
+        }
     }
 }
