@@ -13,7 +13,7 @@ use vali_runtime::bridge::{Answer, Resume};
 use vali_runtime::{
     Call, CallContext, CallOptions, Callable, Cx, DeferredHeadered, DeferredSideCounts, Error,
     Handle, HeapConfig, Isolate, NativeLibrary, NoCollection, PreciseHeadered, PreciseSideCounts,
-    SchemeFn, Stopped, Strategy,
+    Runtime, SchemeFn, Smol, Stopped, Strategy, Tokio,
 };
 
 /// A future that is pending once, waking itself, then ready: an await
@@ -572,4 +572,124 @@ fn the_bridge_macro_writes_async_bridges() {
         })
         .unwrap();
     assert_eq!(written(&isolate, id, "go", vec![]), "(42 3 4)");
+}
+
+/// Serves one native library as `(test runtime)`.
+struct One(Arc<NativeLibrary>);
+
+impl Loader for One {
+    fn load(
+        &self,
+        name: &LibraryName,
+        _importer: Option<&Identity>,
+    ) -> Result<Option<Source>, LoadError> {
+        Ok((name.to_string() == "(test runtime)")
+            .then(|| Source::native(Identity::new("native:test/runtime"), Arc::clone(&self.0))))
+    }
+}
+
+/// Loads a program calling `(test runtime)`'s `nap` into an isolate on
+/// runtime `R`.
+fn napping<R: Runtime>(
+    library: NativeLibrary,
+) -> Result<(Isolate<PreciseHeadered, R>, Handle), Error> {
+    let source = "(import (scheme base) (test runtime)) (define (go) (+ 1 (nap 2)))";
+    let program = compile_program(source, &Identity::new("runtime"), &One(Arc::new(library)))
+        .unwrap_or_else(|e| panic!("{}", e.message));
+    let isolate = Isolate::<PreciseHeadered, R>::new(&HeapConfig::default());
+    let go = isolate.with(|cx| {
+        cx.install_primitives()?;
+        let id = vali_compiler::load(cx, program)?;
+        cx.run(id)?;
+        Ok(cx.variable(id, "go").expect("defined"))
+    })?;
+    Ok((isolate, go))
+}
+
+/// A library whose bridges sleep on runtime `R`'s timer.
+fn timers<R: Runtime>() -> NativeLibrary {
+    NativeLibrary::new(&["test", "runtime"])
+        .for_runtime::<R>()
+        .function("nap", |ms: u64| {
+            Answer::later(async move {
+                R::sleep(std::time::Duration::from_millis(ms)).await;
+                ms
+            })
+        })
+}
+
+/// A library built for one runtime links only into isolates on it, where
+/// its futures can run (ADR 0026 #2).
+#[test]
+fn a_library_links_only_into_isolates_on_its_runtime() {
+    let error = napping::<Smol>(timers::<Tokio>()).unwrap_err();
+    assert!(
+        error.to_string().contains(
+            "nap: the native library native:test/runtime was built for the Tokio runtime, \
+             and this isolate runs on Smol"
+        ),
+        "{error}"
+    );
+    let (isolate, go) = napping::<Tokio>(timers::<Tokio>()).unwrap();
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let value = tokio.block_on(isolate.callable(&go).call([])).unwrap();
+    assert_eq!(value.as_fixnum(), Some(3));
+    let (isolate, go) = napping::<Smol>(timers::<Smol>()).unwrap();
+    let value = pollster::block_on(isolate.callable(&go).call([])).unwrap();
+    assert_eq!(value.as_fixnum(), Some(3));
+}
+
+/// A bridge taking a `Callable<R>` belongs to `R`'s isolates, unmarked.
+#[test]
+fn a_callable_parameter_names_its_runtime() {
+    let library = NativeLibrary::new(&["test", "runtime"])
+        .function("nap", |ms: u64| ms)
+        .function("call-later", |f: Callable<Tokio>, context: CallContext| {
+            Answer::later(async move { f.call_in(&context, []).await.map_err(Error::from) })
+        });
+    assert_eq!(
+        library.runtime(),
+        Some(vali_runtime::runtime::RuntimeId::of::<Tokio>())
+    );
+    // Importing the library links all of it.
+    let error = napping::<Smol>(library).unwrap_err();
+    assert!(
+        error.to_string().contains("call-later: the native library"),
+        "{error}"
+    );
+    // An optional parameter names its runtime too.
+    let library = NativeLibrary::new(&["test", "runtime"])
+        .function("nap", |ms: u64, _f: Option<Callable<Tokio>>| ms);
+    let error = napping::<Smol>(library).unwrap_err();
+    assert!(
+        error.to_string().contains("built for the Tokio runtime"),
+        "{error}"
+    );
+}
+
+/// A library cannot belong to two runtimes.
+#[test]
+#[should_panic(expected = "belongs to both the Smol and the Tokio runtime")]
+fn a_library_of_two_runtimes_is_refused() {
+    let _ = NativeLibrary::new(&["test", "runtime"])
+        .for_runtime::<Smol>()
+        .function("call", |f: Callable<Tokio>| f.procedure().clone());
+}
+
+/// A bare context, in no isolate, links any library: it runs no futures.
+#[test]
+fn a_bare_context_links_any_library() {
+    let source = "(import (scheme base) (test runtime)) (define (go) 1)";
+    let program = compile_program(
+        source,
+        &Identity::new("runtime"),
+        &One(Arc::new(timers::<Tokio>())),
+    )
+    .unwrap_or_else(|e| panic!("{}", e.message));
+    let mut cx = Cx::<PreciseHeadered>::new(&HeapConfig::default());
+    cx.install_primitives().unwrap();
+    vali_compiler::load(&mut cx, program).unwrap();
 }

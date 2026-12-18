@@ -14,6 +14,33 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+/// Which runtime an isolate runs on, or a native library was built for:
+/// compared when the library is linked, so a bridge whose future needs one
+/// runtime's reactor never runs on another.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuntimeId {
+    id: std::any::TypeId,
+    name: &'static str,
+}
+
+impl RuntimeId {
+    /// `R`'s.
+    pub fn of<R: Runtime>() -> RuntimeId {
+        let path = std::any::type_name::<R>();
+        RuntimeId {
+            id: std::any::TypeId::of::<R>(),
+            // `Tokio`, not `vali_runtime::runtime::Tokio`.
+            name: path.rsplit("::").next().unwrap_or(path),
+        }
+    }
+
+    /// The runtime's type name, without its path.
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+}
+
 /// A boxed future, `Send` and `'static`, as the runtimes' handles are.
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 

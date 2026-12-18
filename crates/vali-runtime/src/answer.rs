@@ -27,7 +27,7 @@ use std::task::{Context as TaskContext, Poll, Waker};
 use crate::bridge::{BadArg, Context, FromScheme, IntoScheme, Param, ParamKind};
 use crate::call::{CallContext, Callable, IntoArgs, SchemeFn};
 use crate::handle::Error;
-use crate::runtime::Runtime;
+use crate::runtime::{Runtime, RuntimeId};
 use crate::task::{Deferred, Deliver};
 use crate::value::Value;
 
@@ -210,13 +210,29 @@ impl Param for CallContext {
 /// Any procedure, continuations included, as a [`Callable`] of the isolate
 /// the bridge runs in: one a host made, an isolate's, not a bare [`Cx`]'s
 /// (ADR 0026 #15). It captures no call: a call made with it later is a new
-/// one, unless it is made with `call_in`.
+/// one, unless it is made with `call_in`. `R` must be the isolate's
+/// runtime, which it defaults to only if that is [`Smol`]: a bridge taking
+/// one is linked only into isolates on `R`.
 ///
 /// [`Cx`]: crate::Cx
+/// [`Smol`]: crate::Smol
 impl<R: Runtime> FromScheme for Callable<R> {
     const EXPECTED: &'static str = "a procedure";
 
+    /// A bridge taking one is linked only into isolates on `R`.
+    fn runtime() -> Option<RuntimeId> {
+        Some(RuntimeId::of::<R>())
+    }
+
     unsafe fn from_scheme(cx: &mut dyn Context, v: Value) -> Option<Self> {
+        // An isolate on another runtime: linking refuses such a bridge, but
+        // a host converting a result itself may still ask.
+        if cx
+            .runtime()
+            .is_some_and(|running| running != RuntimeId::of::<R>())
+        {
+            return None;
+        }
         // SAFETY: passed on to the caller.
         unsafe { cx.procedure_accepts(v, 0) }?;
         let drive = cx.drive()?;
@@ -229,6 +245,10 @@ impl<R: Runtime> FromScheme for Callable<R> {
 /// [`SchemeFn`]: as for [`Callable`].
 impl<Args: IntoArgs, Ret: FromScheme, R: Runtime> FromScheme for SchemeFn<Args, Ret, R> {
     const EXPECTED: &'static str = "a procedure that takes the arguments it is given";
+
+    fn runtime() -> Option<RuntimeId> {
+        Some(RuntimeId::of::<R>())
+    }
 
     unsafe fn from_scheme(cx: &mut dyn Context, v: Value) -> Option<Self> {
         // SAFETY: passed on to the caller.
