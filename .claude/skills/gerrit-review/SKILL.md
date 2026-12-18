@@ -487,3 +487,9 @@ $r check                             # last: is it complete
   removes comment `K`.
 - Finish with `check`, which must say the answer is complete. Your closing
   message is just a line saying the review is done: the answer is the file.
+- Don't post the answer unless whoever asked for the review told you to.
+  When they did, `post.sh` posts it (`post.sh --dry-run` shows what it
+  would send); it needs Gerrit credentials, which a Claude Code cloud
+  environment's proxy can supply. If it posts the review but some replies
+  don't go through, `post.sh` says whether to fix them or just retry with
+  `post.sh --replies-only`, which leaves the review alone.
