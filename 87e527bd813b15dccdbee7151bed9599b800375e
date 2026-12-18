@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "b9279e0d_7ebfc923",
+        "filename": ".claude/skills/gerrit-review/tests/check.sh",
+        "patchSetId": 4
+      },
+      "lineNbr": 0,
+      "author": {
+        "id": 1040172
+      },
+      "writtenOn": "2026-12-18T01:55:39Z",
+      "side": 1,
+      "message": "Not blocking: the tests cover only `review.sh check`, not the guard and fetch paths this change adds.\n\nNothing calls `review_on_main`, `fetch.sh` or `review.sh init`, so a broken exclude pathspec, a lost refusal, or a leftover ref wouldn\u0027t fail any test. By hand against a local bare origin they behave as described: modified `AGENTS.md`, untracked `.claude/new`, staged `.claude/settings.json`, a checkout behind main and an unreachable `REPO_URL` all refuse, `.claude/worktrees/*` and `settings.local.json` pass, and no `refs/review-main` or `refs/review-fetch` ref is left.\n\nFix: add a case or sibling script that builds a local origin with `git init`, points `REPO_URL` at it and asserts each outcome. It needs no network.",
+      "revId": "87e527bd813b15dccdbee7151bed9599b800375e",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    }
+  ]
+}

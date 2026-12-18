@@ -289,6 +289,24 @@
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     },
     {
+      "unresolved": false,
+      "key": {
+        "uuid": "cdb51809_d3f3ae75",
+        "filename": ".claude/skills/gerrit-review/scripts/review.sh",
+        "patchSetId": 1
+      },
+      "lineNbr": 206,
+      "author": {
+        "id": 1040172
+      },
+      "writtenOn": "2026-12-18T01:55:39Z",
+      "side": 1,
+      "message": "Patch set 4 settles this with the Blocking and Checked rules. Left, not blocking: the check doesn\u0027t enforce that the verdict comes first, as SKILL.md:377 says. `**Checked**`, `- x`, then `**Code-Review +1:** Ready.` passes. Require the verdict\u0027s index to be below the first section line.",
+      "parentUuid": "44d9203d_4f481949",
+      "revId": "af4a2318e7e97364a12052f0f99cd8cd576bc31b",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
       "unresolved": true,
       "key": {
         "uuid": "c81a9d9e_3f487261",
@@ -393,6 +411,24 @@
       "side": 1,
       "message": "Done in patch set 4: check splits on `\\r\\n|\\r|\\n`, trims whitespace and `\\p{Cf}`, reads `__X__` and `***X***` as bold, refuses setext headings, skips fenced code, and only `**Code-Review [-+]?N` counts as a verdict; tests/check.sh has a case for each bypass you listed.",
       "parentUuid": "39f5d999_5f0e7ad5",
+      "revId": "af4a2318e7e97364a12052f0f99cd8cd576bc31b",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "9bd28a31_219a188d",
+        "filename": ".claude/skills/gerrit-review/scripts/review.sh",
+        "patchSetId": 1
+      },
+      "lineNbr": 208,
+      "author": {
+        "id": 1040172
+      },
+      "writtenOn": "2026-12-18T01:55:39Z",
+      "side": 1,
+      "message": "Patch set 4 closes the cases listed here, but the check still reads Markdown differently from Gerrit\u0027s renderer, so a verdict, section or heading can still be hidden or invented. This is blocking.\n\nEach of these passes `review.sh check` under vote 1 (run on patch set 4\u0027s scripts, and checked against CommonMark):\n- `**_Blocking_**` and `_**Blocking**_` (`review.sh:216`): `[^*_]+` can\u0027t start at the `_`, so the line isn\u0027t seen as a section and the Blocking-only-with--1 rule is skipped.\n- Fences (`review.sh:221`): any line that starts with three backticks or tildes toggles the state. A line such as \"```x``` is inline code\", \"```a`\", an indented \"    ```\", a zero-width space before the backticks, or a `~~~` line inside a backtick block, turns the check off for the rest of the summary. Everything after it passes: a second `**Code-Review -1:**`, `**Evil**`, `## Blocking`.\n- Second verdicts (`review.sh:226`): `**Code-Review  -1:**` (two spaces), `**Code-Review: -1**`, U+00A0 before `-1`, U+2212 for the minus, `*Code-Review -1:*`. None is counted as a verdict, and all render as one.\n- Containers: `\u003e **Code-Review -1:** hidden`, `\u003e ## Blocking` and `- # Blocking` render as a verdict or an ATX heading, and the check doesn\u0027t see them.\n- A bullet that is a thematic break: `**Checked**` then `* * *` meets \"at least one bullet\" but renders as an `\u003chr\u003e`.\n\nFix: track fences as CommonMark does (opener character and length, close only on the same character at least as long with nothing after it, a backtick opener with a backtick in its info string is not a fence, at most three spaces of indent); strip emphasis markers before naming a section; count any line starting with bold `Code-Review` as a verdict candidate, so only the canonical spelling passes; strip `\u003e` and list markers before the heading test; and don\u0027t count a thematic break as a bullet. Add each input above to tests/check.sh as a must-refuse case.\n\nNot blocking, same rule: `**Checked**`, `- A check.`, `---` is refused as a setext heading (`review.sh:225`), but a setext underline can\u0027t continue a list item, so it is a list and a rule. Skip the setext test when the previous line is a list item, and add a passing case.",
+      "parentUuid": "e0620618_ba94f64b",
       "revId": "af4a2318e7e97364a12052f0f99cd8cd576bc31b",
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     },

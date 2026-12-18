@@ -70,6 +70,24 @@
       "parentUuid": "0744f4a8_bf066f6c",
       "revId": "8d6ca5c19f56ea2389ab303683a7762d00cbcdca",
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "b7310d76_6134eb07",
+        "filename": ".claude/skills/gerrit-review/scripts/review.sh",
+        "patchSetId": 2
+      },
+      "lineNbr": 203,
+      "author": {
+        "id": 1040172
+      },
+      "writtenOn": "2026-12-18T01:55:39Z",
+      "side": 1,
+      "message": "Patch set 4\u0027s guard covers what this thread asked for. Left, not blocking:\n- `review_on_main` compares only the root `CLAUDE.md`, `AGENTS.md` and `.claude`. A change that adds only a nested `CLAUDE.md`, `CLAUDE.local.md` or `.mcp.json`, reviewed from its own checkout, passes. Add those paths, or say in SKILL.md which are covered.\n- The untracked check uses `--exclude-standard`, so an ignored file such as `.claude/skills/evil/SKILL.md` (listed in `.git/info/exclude`) passes. Drop it, or also list ignored files.\n- \"That catches a review run from the wrong checkout\" (SKILL.md:73) reads wider than the check: a checkout holding a change that edits only `docs/adr/` or code passes, while lines 63-66 call the whole working tree, ADRs included, main\u0027s. Add `docs/adr` to `rules`, or reword.",
+      "parentUuid": "beab9a5f_b4b440c5",
+      "revId": "8d6ca5c19f56ea2389ab303683a7762d00cbcdca",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     }
   ]
 }
