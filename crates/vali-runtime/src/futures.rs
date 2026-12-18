@@ -23,7 +23,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::{Context as TaskContext, Poll, Waker};
 
-use crate::bridge::{Answer, BadArg, Context, FromScheme, NativeLibrary, Param, ParamKind};
+use crate::bridge::{
+    Answer, BadArg, Context, FromScheme, IntoScheme, NativeLibrary, Param, ParamKind,
+};
 use crate::call::{Account, Call, CallContext, Callable, Stopped};
 use crate::handle::{Error, Handle};
 use crate::runtime::{BoxFuture, Runtime, Smol};
@@ -492,12 +494,12 @@ impl Drop for Driving {
 /// as a call in this one's context running `runner`, for the root call to
 /// run as its own run waits (ADR 0027 #1 and #2). It runs whether or not
 /// anything awaits it, until it settles or the call ends.
-fn spawn(context: MaybeContext, cell: CellRef, runner: Handle) -> Result<i64, Error> {
+fn spawn(context: MaybeContext, cell: CellRef, runner: Handle) -> Result<Spawning, Error> {
     let Some(context) = context.0 else {
-        return Ok(NO_CALL);
+        return Ok(Spawning::Refused(NO_CALL));
     };
     if !owned(&cell.0, &context) {
-        return Ok(FOREIGN);
+        return Ok(Spawning::Refused(FOREIGN));
     }
     {
         let mut state = cell.0.lock();
@@ -507,6 +509,7 @@ fn spawn(context: MaybeContext, cell: CellRef, runner: Handle) -> Result<i64, Er
         state.status = Status::Running;
     }
     let call = Callable::<Inline>::new(Arc::clone(&context.drive), runner).call_in(&context, []);
+    context.account.count_tasks(1);
     context.account.spawned().push(Spawned {
         cell: cell.0,
         call: Some(call),
@@ -515,7 +518,35 @@ fn spawn(context: MaybeContext, cell: CellRef, runner: Handle) -> Result<i64, Er
             root: Mutex::new(None),
         }),
     });
-    Ok(0)
+    Ok(Spawning::Started)
+}
+
+/// What `%spawn` answers: why it refused, or 0 for a task it started,
+/// which the running task is preempted for from now on.
+enum Spawning {
+    Refused(i64),
+    Started,
+}
+
+// SAFETY: what each answers converts as it does.
+unsafe impl IntoScheme for Spawning {
+    fn into_scheme(self, cx: &mut dyn Context) -> Result<Value, Error> {
+        if let Spawning::Refused(code) = self {
+            return code.into_scheme(cx);
+        }
+        let slice = cx.call_context().map(|c| c.account.slice_fuel());
+        // With the slice off there is nothing to preempt for, nor to count.
+        if slice.is_some_and(|slice| slice == u64::MAX || cx.preempt_within(slice)) {
+            return 0.into_scheme(cx);
+        }
+        // The running task does not count fuel, so pauses once: its next
+        // poll counts, with a slice.
+        Answer::later(async {
+            YieldOnce(false).await;
+            0
+        })
+        .into_scheme(cx)
+    }
 }
 
 /// A task `spawn` started: its future's cell, its call, and the waker that
@@ -557,16 +588,21 @@ impl std::task::Wake for TaskWake {
 
 /// Runs each task spawned in `account` that is ready, until it pauses,
 /// settling those that end: what the root call does while its own run
-/// waits. `Err` if one failed with an error no handler sees, an exit or a
-/// poisoned isolate, which ends the call. Tasks spawned meanwhile, and
-/// any still ready, are run at the root's next poll, which this asks for.
+/// waits. Once the poll's budget is spent it starts no more, and those it
+/// ran go behind those it did not, so each gets its turn first. `Err` if
+/// one failed with an error no handler sees, an exit or a poisoned isolate,
+/// which ends the call; an ordinary error raised where no handler was yet,
+/// the stack's limit reached as the task started say, stays on its future,
+/// for `await` to raise. Tasks spawned meanwhile, and any still ready, are
+/// run at the root's next poll, which this asks for.
 pub(crate) fn poll_spawned(account: &Account, task: &mut TaskContext<'_>) -> Result<(), Error> {
     // Taken out, so a task that spawns adds to the account, not to this.
     let tasks = std::mem::take(&mut *account.spawned());
     let mut kept = Vec::with_capacity(tasks.len());
+    let mut ran = Vec::new();
     let mut failed = None;
     for mut spawned in tasks {
-        if failed.is_some() {
+        if failed.is_some() || account.poll_spent() {
             kept.push(spawned);
             continue;
         }
@@ -576,6 +612,7 @@ pub(crate) fn poll_spawned(account: &Account, task: &mut TaskContext<'_>) -> Res
             let mut state = spawned.cell.lock();
             if state.cancel {
                 drop(state);
+                account.count_tasks(-1);
                 spawned.cancel();
                 continue;
             }
@@ -587,13 +624,15 @@ pub(crate) fn poll_spawned(account: &Account, task: &mut TaskContext<'_>) -> Res
         }
         let call = spawned.call.as_mut().expect("run until it settles");
         match Pin::new(call).poll(&mut TaskContext::from_waker(&waker)) {
-            Poll::Pending => kept.push(spawned),
+            Poll::Pending => ran.push(spawned),
             Poll::Ready(Ok(_)) => {
                 spawned.call = None;
+                account.count_tasks(-1);
                 spawned.cell.finish();
             }
             Poll::Ready(Err(stopped)) => {
                 spawned.call = None;
+                account.count_tasks(-1);
                 let error = match stopped {
                     Stopped::Failed(e) => e,
                     stopped => Error::from(stopped),
@@ -607,6 +646,7 @@ pub(crate) fn poll_spawned(account: &Account, task: &mut TaskContext<'_>) -> Res
             }
         }
     }
+    kept.append(&mut ran);
     let mut spawned = account.spawned();
     let added = std::mem::replace(&mut *spawned, kept);
     spawned.extend(added);

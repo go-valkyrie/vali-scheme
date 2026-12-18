@@ -66,6 +66,16 @@ const HALVES: &str = "(define-library (test halves)
          (define y 2)
          (define (get) (list x y))))";
 
+/// A library whose body runs long enough between its definitions to be
+/// preempted there.
+const BUSY: &str = "(define-library (test busy)
+  (import (scheme base))
+  (export get)
+  (begin (define x 1)
+         (let loop ((i 0)) (if (< i 200000) (loop (+ i 1))))
+         (define y 2)
+         (define (get) (list x y))))";
+
 /// A library whose body calls back, through a bridge, into code that
 /// imports the library itself.
 const BACK: &str = "(define-library (test back)
@@ -90,7 +100,7 @@ const LEAK: &str = "(define-library (test leak)
          (define (get) (list x y))))";
 
 /// Serves `(test slow)`, which includes `two.scm`, `(test spin)`,
-/// `(test probing)`, `(test halves)`, `(test back)` and
+/// `(test probing)`, `(test halves)`, `(test busy)`, `(test back)` and
 /// `(test leak)`, each after a pause, counting the loads it was asked for,
 /// and the native `(test callback)`.
 #[derive(Default)]
@@ -109,6 +119,7 @@ impl AsyncLoader for Slow {
             "(test spin)" => Some(("test:spin", SPIN)),
             "(test probing)" => Some(("test:probing", PROBING)),
             "(test halves)" => Some(("test:halves", HALVES)),
+            "(test busy)" => Some(("test:busy", BUSY)),
             "(test back)" => Some(("test:back", BACK)),
             "(test leak)" => Some(("test:leak", LEAK)),
             _ => None,
@@ -160,6 +171,10 @@ const PROGRAM: &str = "(import (scheme base) (scheme eval) (vali async))
   (let ((f (spawn halves)))
     (let loop ((i 0)) (if (< i 50) (begin (yield) (loop (+ i 1)))))
     (list (halves) (await f))))
+(define (busy) (eval '(get) (environment '(scheme base) '(test busy))))
+(define (busy-race)
+  (let ((f (spawn busy)))
+    (list (busy) (await f))))
 (define (back) (eval '(get) (environment '(scheme base) '(test back))))
 (define (back-in-future) (await (future back)))
 (define (back-in-task) (await (spawn back)))
@@ -419,6 +434,14 @@ fn finishes(isolate: &Isolate<PreciseHeadered>, id: vali_runtime::ModuleId, name
         })
         .unwrap_or_else(|| panic!("{name} never ends"));
     isolate.with(|cx| cx.write_string(&value)).unwrap()
+}
+
+/// The same when the sibling is preempted in the library's body, which
+/// never pauses of itself.
+#[test]
+fn a_task_waits_for_a_library_its_preempted_sibling_instantiates() {
+    let (isolate, id) = isolate(Arc::new(Slow::default()));
+    assert_eq!(call(&isolate, id, "busy-race"), "((1 2) (1 2))");
 }
 
 /// A library whose call is dropped while instantiating it is loaded
