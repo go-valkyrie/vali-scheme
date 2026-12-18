@@ -13,7 +13,7 @@
 //! bounds, arity, and the stack limit.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use std::cell::UnsafeCell;
 use vali_abi::{Header, Tag, TypeCode, data};
@@ -703,12 +703,14 @@ impl<S: Strategy> Cx<S> {
     pub fn register_instantiating(&mut self, identity: &str, module: ModuleId) {
         self.register_library(identity, module);
         self.task.instantiating.push(identity.into());
+        self.mark_instantiating(identity);
     }
 
     /// Notes that the body of the library `identity`, registered with
     /// [`register_instantiating`](Cx::register_instantiating), returned.
     pub fn instantiated(&mut self, identity: &str) {
         self.task.instantiating.retain(|i| &**i != identity);
+        self.settle(identity);
     }
 
     /// Unregisters the library `identity` if its body has not returned,
@@ -724,6 +726,7 @@ impl<S: Strategy> Cx<S> {
         {
             let identity = self.task.instantiating.remove(at);
             self.libraries.remove(&identity);
+            self.settle(&identity);
             self.abandoned.insert(identity);
         }
     }
@@ -1583,6 +1586,7 @@ impl<S: Strategy> Cx<S> {
         self.finish_run();
         for identity in std::mem::take(&mut self.task.instantiating) {
             self.libraries.remove(&identity);
+            self.settle(&identity);
             self.abandoned.insert(identity);
         }
         // No frame of any task is live now, so no register points into a
@@ -1627,6 +1631,7 @@ impl<S: Strategy> Cx<S> {
         // Every host call starts as the call's own task; a future's run
         // marks itself as it starts (ADR 0026 #25).
         self.task.id = 0;
+        self.task.closed = None;
         self.awaitable = true;
         let ran = self.run_vm(Some((procedure, &args)));
         self.awaitable = false;
@@ -1664,6 +1669,7 @@ impl<S: Strategy> Cx<S> {
         };
         self.parked_stack_words -= parked.task.stack_words;
         let idle = std::mem::replace(&mut self.task, parked.task);
+        self.task.closed = Some(closed);
         if let Some(awaiting) = awaiting {
             // The answer converts under the lock, as a bridge's result does,
             // and nothing collects before the VM takes it (ADR 0026 #14).
@@ -1731,9 +1737,10 @@ impl<S: Strategy> Cx<S> {
         if let Some(spare) = self.task.spare.take() {
             self.task.stack_words -= spare.words();
         }
-        let task = std::mem::replace(&mut self.task, idle);
+        let mut task = std::mem::replace(&mut self.task, idle);
         self.parked_stack_words += task.stack_words;
-        let closed = Arc::new(AtomicBool::new(false));
+        // A run that paused before keeps its flag.
+        let closed = task.closed.take().unwrap_or_default();
         let parked = Some(Parked {
             task,
             closed: Arc::clone(&closed),
@@ -1773,8 +1780,12 @@ impl<S: Strategy> Cx<S> {
             let parked = self.parked[slot].take().expect("checked");
             self.parked_stack_words -= parked.task.stack_words;
             // A poisoned heap may be half updated: its counts are left as
-            // they are, and the stack only freed.
+            // they are, and the stack only freed. Calls waiting for its
+            // libraries wake, to find the isolate poisoned.
             if self.poisoned.is_some() {
+                for identity in &parked.task.instantiating {
+                    self.settle(identity);
+                }
                 continue;
             }
             let idle = std::mem::replace(&mut self.task, parked.task);
@@ -1799,8 +1810,10 @@ impl<S: Strategy> Cx<S> {
     /// call, and chained or shared segments.
     fn finish_run(&mut self) {
         self.task.tail_call = None;
-        // The task may be kept for the next run, which is no future's.
+        // The task may be kept for the next run, which is no future's,
+        // and has not paused.
         self.task.id = 0;
+        self.task.closed = None;
         while let Some(catch) = self.task.catches.pop() {
             if S::PRECISE {
                 S::release(self.heap_mut(), catch.handler);
