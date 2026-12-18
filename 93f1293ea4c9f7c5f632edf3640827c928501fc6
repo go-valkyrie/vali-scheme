@@ -1,0 +1,55 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "676113c4_8d96b8cb",
+        "filename": "crates/vali-runtime/src/isolate.rs",
+        "patchSetId": 1
+      },
+      "lineNbr": 170,
+      "author": {
+        "id": 1040172
+      },
+      "writtenOn": "2026-12-18T17:14:28Z",
+      "side": 1,
+      "message": "Likely bug, by reading only: a panic inside `with` poisons the std `Mutex`, and from then on every entry returns `Poisoned`, for good. If that\u0027s the intent (ADR 0026 #18), it should be said here; if not, recover the guard with `into_inner`. (8aac673 later makes poisoning deliberate, so this may just need the two to agree.)",
+      "revId": "93f1293ea4c9f7c5f632edf3640827c928501fc6",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "167a914b_b59d5186",
+        "filename": "crates/vali-runtime/src/isolate.rs",
+        "patchSetId": 1
+      },
+      "lineNbr": 189,
+      "author": {
+        "id": 1040172
+      },
+      "writtenOn": "2026-12-18T17:14:28Z",
+      "side": 1,
+      "message": "Confirmed by probe: polling a `Call` inside `isolate.with` on the same thread hangs instead of returning `Error::Reentered`. `enter` checks `holder` against `thread_token()`, but `poll_enter` doesn\u0027t, so it queues its waker behind a lock its own thread holds and returns `Pending` forever. It needs the same holder check before it queues.",
+      "revId": "93f1293ea4c9f7c5f632edf3640827c928501fc6",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "40a05b28_93f05a9f",
+        "filename": "crates/vali-runtime/src/runtime.rs",
+        "patchSetId": 1
+      },
+      "lineNbr": 106,
+      "author": {
+        "id": 1040172
+      },
+      "writtenOn": "2026-12-18T17:14:28Z",
+      "side": 1,
+      "message": "Confirmed by probe: dropping the handle this returns means the task never runs. `smol::Task` cancels on drop, but the trait doc (line 39) says \"The future runs whether or not the handle is awaited.\" Either `.detach()` and keep the result some other way, or change the doc and the callers\u0027 expectations.",
+      "revId": "93f1293ea4c9f7c5f632edf3640827c928501fc6",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    }
+  ]
+}
