@@ -186,6 +186,6 @@ The loader rejects a module unless:
 - every direct call's function has no free variables and takes the call's argument count;
 - no `set-variable` assigns an imported variable, and no name is exported twice;
 - no instruction is a `move` or a `drop`;
-- every branch lands on the start of an instruction.
+- every branch lands on the start of an instruction, and only `jump` branches backward, so every loop spends fuel (ADR 0026 #8).
 
 A module that passes can be run without further checks in the dispatch loop (ADR 0005 #7).

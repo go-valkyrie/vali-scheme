@@ -3328,3 +3328,51 @@ fn frames_beyond_256_slots_use_wide_forms() {
         ),
     ]);
 }
+
+/// Compiles `source` and runs it under strategy `S` with a fuel limit of
+/// `fuel`.
+fn run_fuelled<S: Strategy>(source: &str, fuel: u64) -> Result<i64, Error> {
+    let program =
+        vali_compiler::compile_internal_program(source, &Identity::new("test"), &NoLibraries)
+            .unwrap_or_else(|e| panic!("{source}\n{e}"));
+    let mut cx = Cx::<S>::new(&HeapConfig::default());
+    cx.install_primitives()?;
+    let id = vali_compiler::load(&mut cx, program)?;
+    cx.set_fuel_limit(Some(cx.fuel_used() + fuel));
+    let result = cx.run(id)?;
+    Ok(result.as_fixnum().expect("a fixnum"))
+}
+
+/// Loops compiled from Scheme, which the optimiser contifies into
+/// backward jumps, spend fuel as calls do, so one that never ends runs out
+/// under every strategy (#69). The no-opt and eager passes run this too.
+#[test]
+fn compiled_loops_run_out_of_fuel() {
+    let endless = [
+        "(let loop () (loop))",
+        "(do ((i 0 (+ i 1))) (#f i))",
+        "(letrec ((ev (lambda (n) (od (+ n 1)))) (od (lambda (n) (ev (+ n 1))))) (ev 1))",
+        "(let outer ((i 0)) (let inner ((j 0)) (if (< j 10) (inner (+ j 1)))) (outer (+ i 1)))",
+    ];
+    let bounded = "(let loop ((i 0)) (if (= i 1000) i (loop (+ i 1))))";
+    macro_rules! check {
+        ($($s:ty),*) => {$(
+            for source in endless {
+                assert_eq!(
+                    run_fuelled::<$s>(source, 1_000_000).err(),
+                    Some(Error::OutOfFuel),
+                    "{source} under {}",
+                    stringify!($s)
+                );
+            }
+            assert_eq!(run_fuelled::<$s>(bounded, 1_000_000), Ok(1000));
+        )*};
+    }
+    check!(
+        NoCollection,
+        DeferredHeadered,
+        DeferredSideCounts,
+        PreciseHeadered,
+        PreciseSideCounts
+    );
+}

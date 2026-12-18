@@ -485,6 +485,12 @@ pub fn check_function(
             if !target.is_some_and(|t| starts.contains(&t)) {
                 return fail("a branch target is not the start of an instruction".into());
             }
+            // The VM charges fuel at backward jumps only, so a loop made of
+            // a conditional branch would run without spending any (ADR
+            // 0026 #8). The converter never emits one.
+            if offset < 0 && !matches!(instruction, Instruction::Jump { .. }) {
+                return fail("only a jump may branch backward".into());
+            }
         }
     }
     Ok(())

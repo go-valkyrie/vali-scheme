@@ -1580,8 +1580,8 @@ impl<S: Strategy> Cx<S> {
         self.task.stack[0].limit()
     }
 
-    /// How many Scheme procedures have been entered so far: the fuel used
-    /// (ADR 0009).
+    /// The fuel used so far: one unit for each Scheme procedure entered
+    /// and each backward jump taken (ADR 0009 #21, ADR 0026 #8).
     pub fn fuel_used(&self) -> u64 {
         self.fuel_used
     }
@@ -1603,8 +1603,8 @@ impl<S: Strategy> Cx<S> {
         }
     }
 
-    /// Sets how many procedures the isolate may enter, counting from when
-    /// it was made, or no limit. Past it, a run ends with
+    /// Sets how much fuel the isolate may use ([`Cx::fuel_used`]), counting
+    /// from when it was made, or no limit. Past it, a run ends with
     /// [`Error::OutOfFuel`], which Scheme code cannot catch (ADR 0009 #21).
     pub fn set_fuel_limit(&mut self, limit: Option<u64>) {
         self.fuel_limit = limit;
@@ -2895,10 +2895,20 @@ impl<S: Strategy> Cx<S> {
                         }
                         Opcode::Jump => {
                             let offset = field_e_signed(word);
-                            // A loop's backward jump is a safepoint.
-                            if S::COUNTS && offset < 0 && S::epoch_due(self.heap()) {
-                                let roots = self.stack_roots(fp);
-                                self.epoch(&roots);
+                            // A loop's backward jump spends fuel, as a call
+                            // does, so a loop the optimiser contified is
+                            // bounded too (ADR 0026 #8), and it is a
+                            // safepoint. The validator lets no other
+                            // instruction branch backward.
+                            if offset < 0 {
+                                self.fuel_used += 1;
+                                if self.fuel_limit.is_some_and(|limit| self.fuel_used > limit) {
+                                    fail!(Error::OutOfFuel);
+                                }
+                                if S::COUNTS && S::epoch_due(self.heap()) {
+                                    let roots = self.stack_roots(fp);
+                                    self.epoch(&roots);
+                                }
                             }
                             pc = (pc + 1).wrapping_add_signed(offset as isize);
                         }

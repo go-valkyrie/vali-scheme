@@ -837,3 +837,50 @@ fn objects_too_big_to_address_are_refused() {
     let result = unsafe { cx.make_vector_raw(1 << 28, Value::FALSE) };
     assert!(result.is_err());
 }
+
+/// `(define (count-down n) (let loop ((n n)) (if (< n 1) n (loop (- n 1)))))`
+/// with the loop contified: each time round is a backward jump, not a
+/// call.
+fn count_down(m: &mut ModuleBuilder) -> u32 {
+    let mut f = FunctionBuilder::new(Some("count-down"), Arity::exactly(1), 2, 0);
+    let top = f.label();
+    let again = f.label();
+    f.bind(top);
+    f.branch(
+        I::IfLtImm {
+            a: 1,
+            imm: 1,
+            offset: 0,
+        },
+        again,
+    );
+    f.emit(I::Return { src: 1 });
+    f.bind(again);
+    f.emit(I::SubImm {
+        dst: 1,
+        a: 1,
+        imm: 1,
+    });
+    f.jump(top);
+    m.function(f.finish().unwrap())
+}
+
+/// A backward jump spends a unit of fuel, as entering a procedure does,
+/// so a contified loop runs out of fuel like any other (#69).
+#[test]
+fn backward_jumps_spend_fuel() {
+    let mut cx = cx();
+    let m = module("count-down", |m| vec![("count-down", count_down(m))]);
+    let count_down = procedure(&mut cx, m, "count-down");
+    let before = cx.fuel_used();
+    let result = cx.call(&count_down, &[int(100)]).unwrap();
+    assert_eq!(result.as_fixnum(), Some(0));
+    // One entry, and one jump each time round.
+    assert_eq!(cx.fuel_used() - before, 101);
+
+    cx.set_fuel_limit(Some(cx.fuel_used() + 50));
+    assert_eq!(
+        cx.call(&count_down, &[int(100)]).err(),
+        Some(Error::OutOfFuel)
+    );
+}
