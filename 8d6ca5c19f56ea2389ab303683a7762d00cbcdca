@@ -52,6 +52,24 @@
       "parentUuid": "b2536e56_e457c957",
       "revId": "8d6ca5c19f56ea2389ab303683a7762d00cbcdca",
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "beab9a5f_b4b440c5",
+        "filename": ".claude/skills/gerrit-review/scripts/review.sh",
+        "patchSetId": 2
+      },
+      "lineNbr": 203,
+      "author": {
+        "id": 1004381
+      },
+      "writtenOn": "2026-12-18T01:11:51Z",
+      "side": 1,
+      "message": "Done in patch set 4: the guard compares all of .claude, CLAUDE.md and AGENTS.md with main\u0027s tip and refuses untracked files there, except .claude/worktrees and settings.local.json. SKILL.md, gerrit.sh and the commit message say it catches a review run from the wrong checkout, not a change that rewrites the guard.",
+      "parentUuid": "0744f4a8_bf066f6c",
+      "revId": "8d6ca5c19f56ea2389ab303683a7762d00cbcdca",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     }
   ]
 }
