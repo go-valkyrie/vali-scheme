@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # Sourced by the other scripts: where Gerrit is, and a reader for its REST
 # API. GerritHub answers these reads without credentials. REPO_URL is the
-# project's URL on Gerrit (the review job sets it); it defaults to Vali's.
+# project's URL on Gerrit; it defaults to Vali's.
 set -euo pipefail
 
 repo_url=${REPO_URL:-https://review.gerrithub.io/go-valkyrie/vali-scheme}

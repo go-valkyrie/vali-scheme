@@ -3,8 +3,8 @@
 # The jq filters name jq's variables ($t, $m, ...), not the shell's.
 # shellcheck disable=SC2016
 # Builds a review answer one command at a time, checking each as it goes, so
-# no one writes the answer's JSON by hand. The answer is what the review job
-# posts: {review, codeReview, comments}, in .review/answer.json at the
+# no one writes the answer's JSON by hand. The answer is what gets posted to
+# Gerrit: {review, codeReview, comments}, in .review/answer.json at the
 # repository's root (REVIEW_DIR moves it).
 #
 #   review.sh init [--force] CHANGE PATCHSET [REV]   (or CHANGE,PATCHSET)
@@ -201,7 +201,7 @@ case "$cmd" in
         and (.resolved == null or (.resolved | type == "boolean")))' "$file" > /dev/null ||
       die "$file isn't a complete answer: it needs a summary (\`review.sh summary\`), a vote (\`review.sh vote\`) and well-formed comments"
     echo "The answer is complete: vote $(jq '.codeReview' "$file"), $(jq '.comments | length' "$file") comments."
-    echo "Nothing more to do: there is no submit step. The review job posts this file as it is."
+    echo "Nothing more to do: there is no submit step. This file is the answer as it is."
     ;;
 
   "" | -h | --help | help)

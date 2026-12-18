@@ -100,10 +100,9 @@ jobs:
         run: |
           set -o pipefail
           # Files no check reads: prose, agent settings, the fuzz targets
-          # (which fuzz.yml builds), and the Muse review job's files (which
-          # no check reads, and which a patch set's own run can't exercise:
-          # GerritHub's dispatch always runs main's gerrit-verify.yml). In a
-          # case pattern * also matches /.
+          # (which fuzz.yml builds), and gerrit-verify.yml (which a patch
+          # set's own run can't exercise: GerritHub's dispatch always runs
+          # main's). In a case pattern * also matches /.
           #
           # A patch set (fetched by repo-url) can't exercise any of .github:
           # its run is GerritHub's dispatch of main's gerrit-verify.yml, which
@@ -112,10 +111,9 @@ jobs:
           # files above are.
           ignored() {
             case "$1" in
-              docs/* | *.md | LICENSE | .gitignore | .claude/* | .agents/* | .jouet/* | \
+              docs/* | *.md | LICENSE | .gitignore | .claude/* | .jouet/* | \
                 fuzz/* | .github/workflows/fuzz.yml | \
-                .github/workflows/gerrit-verify.yml | .github/review/* | \
-                mise.review.toml) return 0 ;;
+                .github/workflows/gerrit-verify.yml) return 0 ;;
               .github/*) [ -n "$REPO_URL" ] ;;
               *) return 1 ;;
             esac

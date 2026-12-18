@@ -1,6 +1,6 @@
 ---
 name: gerrit-review
-description: Review one Gerrit patch set of a Vali change, given its commit, and answer with a verdict, a Code-Review vote and inline comments. Use when asked to review a Vali change or patch set, as the gerrit-verify workflow's review job does.
+description: Review one Gerrit patch set of a Vali change, given its commit, and answer with a verdict, a Code-Review vote and inline comments. Use when asked to review a Vali change or patch set, as the vali-review workflow does.
 argument-hint: CHANGE,PATCHSET [REV]
 ---
 
@@ -400,7 +400,7 @@ Build your answer with `review.sh`, one command at a time, from the
 repository root. **Never write the answer's JSON yourself:** the script
 checks each piece as you add it and says plainly what's wrong, so fix that
 and run it again. **Leave `.review/` alone when you finish:** it holds your
-answer, and the review job collects it from there after you stop, so
+answer, and whoever asked for the review reads it from there, so
 deleting or moving it, as tidying up, throws the review away. Give every
 message on stdin, with a quoted heredoc, so nothing in it needs escaping:
 
