@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "de112c27_99b29c7f",
+        "filename": "crates/vali-runtime/src/continuations.rs",
+        "patchSetId": 1
+      },
+      "lineNbr": 342,
+      "author": {
+        "id": 1040172
+      },
+      "writtenOn": "2026-12-18T17:14:40Z",
+      "side": 1,
+      "message": "Confirmed by probe: nothing sets the id back. After a call that spawned futures, the next call still runs with task id 1, so a continuation it captures fails with \"cannot be invoked in future task 1\". That breaks ADR 0026 #25.\n\nFix: reset `task.id` to 0 in `start_run`/`finish_run` (`vm.rs`), so each call starts as its own task.",
+      "revId": "fbb6223d9f6974c650ab4b5e37f3be39e950e009",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    }
+  ]
+}
