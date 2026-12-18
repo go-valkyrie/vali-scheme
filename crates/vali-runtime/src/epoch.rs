@@ -55,9 +55,18 @@ impl<S: Strategy> Cx<S> {
         }
         for parked in self.parked.iter().flatten() {
             if let Some(pending) = parked.task.pending {
+                use crate::task::Delivery;
                 // SAFETY: a paused run stops at a safepoint, between two
-                // instructions of a bytecode function.
-                roots.extend(unsafe { self.frame_roots(pending.fp) });
+                // instructions of a bytecode function, or at an async
+                // bridge: in a tail-called one's frame, which links to its
+                // callers and keeps the bridge in slot 0 (`frame_slots`);
+                // or in the entry frame, which holds nothing live.
+                unsafe {
+                    match pending.delivery {
+                        Some(Delivery::Entry) => {}
+                        _ => roots.extend(self.frame_roots(pending.fp)),
+                    }
+                }
             }
             roots.extend(Self::task_control_values(&parked.task).filter(|v| v.is_pointer()));
         }
@@ -118,17 +127,20 @@ impl<S: Strategy> Cx<S> {
         roots
     }
 
-    /// How many slots the frame at `fp` has.
+    /// How many slots the frame at `fp` has: a bytecode function's, or,
+    /// for the frame of a tail-called bridge a parked run waits in, its
+    /// closure's, which the return that delivers the result needs.
     ///
     /// # Safety
     ///
-    /// `fp` must be a bytecode function's frame.
+    /// `fp` must be a bytecode function's frame or a bridge's.
     unsafe fn frame_slots(&self, fp: *mut u64) -> usize {
         // SAFETY: passed on to the caller.
         let closure = unsafe { Value::from_raw(*fp.sub(1)) };
         // SAFETY: as above.
         match unsafe { self.procedure_code(closure) }.map(|c| c.kind()) {
             Ok(Kind::Bytecode { slots, .. }) => usize::from(*slots),
+            Ok(Kind::Bridge(_)) => 1,
             _ => 0,
         }
     }

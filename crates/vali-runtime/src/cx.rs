@@ -90,6 +90,26 @@ pub struct Cx<S: Strategy> {
     pub(crate) max_stack_words: usize,
     /// Whether Scheme code is running, which forbids re-entering it.
     pub(crate) running: bool,
+    /// Whether the run may pause at an async bridge: one a
+    /// [`Call`](crate::Call) drives. Elsewhere, as in `Cx::call` or while
+    /// expanding, an async bridge raises instead (ADR 0026 #17).
+    pub(crate) awaitable: bool,
+    /// The future an async bridge deferred its answer to, during its call
+    /// (`Context::defer`), and whether it deferred more than once.
+    pub(crate) deferred: Option<crate::task::Deferred>,
+    pub(crate) deferred_twice: bool,
+    /// The future the run pauses to wait on, named for its bridge, set as
+    /// the bridge returns (`call_native`).
+    pub(crate) awaiting: Option<crate::task::Awaiting>,
+    /// The result of the future a resumed run waited on, delivered as the
+    /// run resumes (`Delivery`).
+    pub(crate) delivered: Option<Result<crate::value::Value, crate::Error>>,
+    /// The isolate this context is in, if it is in one: what a bridge's
+    /// `Callable` parameter calls through.
+    pub(crate) drive: Option<std::sync::Weak<dyn crate::call::Drive>>,
+    /// The account of the call running, which a bridge's `CallContext`
+    /// continues (ADR 0026 #15).
+    pub(crate) account: Option<std::sync::Arc<crate::call::Account>>,
     /// Why the isolate refuses to run: a core primitive panicked, and may
     /// have left the heap half-updated.
     pub(crate) poisoned: Option<String>,
@@ -228,6 +248,13 @@ impl<S: Strategy> Cx<S> {
             abandoned: Default::default(),
             library_names: HashMap::new(),
             interfaces: HashMap::new(),
+            awaitable: false,
+            deferred: None,
+            deferred_twice: false,
+            awaiting: None,
+            delivered: None,
+            drive: None,
+            account: None,
             pool: Default::default(),
             symbols: HashMap::new(),
             keywords: HashMap::new(),

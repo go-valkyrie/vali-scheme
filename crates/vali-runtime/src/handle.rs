@@ -62,6 +62,10 @@ pub enum Error {
     /// The host asked for a fuel limit on an isolate that does not count
     /// fuel: one made without `HeapConfig::metered` (ADR 0026 #8).
     NotMetered,
+    /// A call made with [`call_in`](crate::Callable::call_in) was driven
+    /// after the call whose context it continues had returned, failed or
+    /// been dropped (ADR 0026 #15).
+    CallClosed,
     /// A core primitive panicked, so the isolate may hold a half-updated
     /// object: it is poisoned, and refuses every later call. The host
     /// should drop it. Scheme code cannot catch this, and no Scheme code
@@ -256,6 +260,7 @@ impl Error {
             | Error::OutOfFuel { .. }
             | Error::Reentered
             | Error::NotMetered
+            | Error::CallClosed
             | Error::Poisoned(_) => false,
             _ => true,
         }
@@ -278,6 +283,9 @@ impl fmt::Display for Error {
             Error::OutOfFuel { used } => write!(
                 f,
                 "out of fuel: the run used more than its limit ({used} units)"
+            ),
+            Error::CallClosed => f.write_str(
+                "the call this one continues has returned, so this one cannot run",
             ),
             Error::Reentered => {
                 f.write_str("the isolate was entered again on the thread already inside it")

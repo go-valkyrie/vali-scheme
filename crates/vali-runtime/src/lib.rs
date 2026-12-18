@@ -12,6 +12,7 @@
 //!   [`Runtime`]; every call into Scheme from it is a [`Call`], a future
 //!   (ADR 0026).
 
+mod answer;
 mod asan;
 mod bitwise;
 pub mod bridge;
@@ -53,7 +54,7 @@ mod value;
 mod vm;
 
 pub use bridge::{NativeFunction, NativeLibrary, Obj};
-pub use call::{Call, CallOptions, Callable, IntoArgs, SchemeFn, Stopped};
+pub use call::{Call, CallContext, CallOptions, Callable, IntoArgs, SchemeFn, Stopped};
 pub use code::{Code, ModuleId, NativeFn};
 pub use counters::Counters;
 pub use counting::{

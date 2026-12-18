@@ -13,8 +13,9 @@ use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 
 use crate::bridge::{Context as Scheme, FromScheme, IntoScheme};
 use crate::handle::{Error, Handle};
@@ -79,17 +80,189 @@ pub(crate) enum CallArgs {
 
 /// What a call has left to do: start, resume, or nothing.
 pub(crate) enum Step {
-    Start { procedure: Handle, args: CallArgs },
+    Start {
+        procedure: Handle,
+        args: CallArgs,
+    },
     Resume(Paused),
+    /// Fail at the first poll: a call that could not be made.
+    Fail(Error),
+}
+
+/// The account a chain of calls shares: a call the host makes, and those
+/// made in its context with `call_in` (ADR 0026 #9 and #15). Its fuel and
+/// poll budget are the root call's options, and what each call in the
+/// chain spends counts against them.
+pub(crate) struct Account {
+    used: AtomicU64,
+    /// The fuel limit, `u64::MAX` for none.
+    fuel: AtomicU64,
+    /// The poll budget, `u64::MAX` for none.
+    poll_budget: AtomicU64,
+    /// Set once the root call has completed or been dropped: the calls in
+    /// its context fail with `CallClosed` from then on.
+    closed: AtomicBool,
+    /// Whether a call in the chain is waiting for fuel, and the wakers of
+    /// those that are, woken as the root call is driven again.
+    starving: AtomicBool,
+    starved: Mutex<Vec<Waker>>,
+    /// The fuel the chain had used when the root call's poll began: every
+    /// run the poll drives measures the poll budget from it, so a poll
+    /// spends one budget however many runs it drives (ADR 0026 #12).
+    poll_start: AtomicU64,
+    /// The thread polling the root call, as `isolate::thread_token`
+    /// numbers it, or zero between polls: a run driven anywhere else
+    /// measures the budget from its own start.
+    polling: AtomicU64,
+    /// The root call's waker, from its last poll: a call in the chain
+    /// that waits for fuel wakes it, so the host learns of it however the
+    /// waiting call is driven.
+    root: Mutex<Option<Waker>>,
+    /// Whether the root call stopped for fuel because a call in the chain
+    /// waited for it: its next poll lets the waiting calls try again.
+    handed: AtomicBool,
+}
+
+impl Account {
+    fn new(options: CallOptions) -> Arc<Account> {
+        let account = Arc::new(Account {
+            used: AtomicU64::new(0),
+            fuel: AtomicU64::new(u64::MAX),
+            poll_budget: AtomicU64::new(u64::MAX),
+            closed: AtomicBool::new(false),
+            starving: AtomicBool::new(false),
+            starved: Mutex::new(Vec::new()),
+            poll_start: AtomicU64::new(0),
+            polling: AtomicU64::new(0),
+            root: Mutex::new(None),
+            handed: AtomicBool::new(false),
+        });
+        account.set_options(options);
+        account
+    }
+
+    pub(crate) fn options(&self) -> CallOptions {
+        let some = |n: u64| (n != u64::MAX).then_some(n);
+        CallOptions {
+            fuel: some(self.fuel.load(Ordering::Relaxed)),
+            poll_budget: some(self.poll_budget.load(Ordering::Relaxed)),
+        }
+    }
+
+    fn set_options(&self, options: CallOptions) {
+        let store =
+            |to: &AtomicU64, n: Option<u64>| to.store(n.unwrap_or(u64::MAX), Ordering::Relaxed);
+        store(&self.fuel, options.fuel);
+        store(&self.poll_budget, options.poll_budget);
+    }
+
+    /// The fuel the chain has used, metered or not.
+    pub(crate) fn used(&self) -> u64 {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn spend(&self, fuel: u64) {
+        self.used.fetch_add(fuel, Ordering::Relaxed);
+    }
+
+    fn add_fuel(&self, fuel: u64) {
+        let _ = self
+            .fuel
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |limit| {
+                (limit != u64::MAX).then(|| limit.saturating_add(fuel).min(u64::MAX - 1))
+            });
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Closes the account, and wakes the calls waiting on it, to fail.
+    fn close(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            self.feed();
+        }
+    }
+
+    /// Notes that a call in the chain waits for fuel, to be woken by `feed`.
+    pub(crate) fn starve(&self, waker: &Waker) {
+        self.starved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(waker.clone());
+        self.starving.store(true, Ordering::Release);
+        let root = self.root.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(root) = root {
+            root.wake();
+        }
+    }
+
+    /// Notes that the root call's poll begins on the thread `thread`,
+    /// woken by `waker`: the poll budget starts over.
+    pub(crate) fn begin_poll(&self, waker: &Waker, thread: u64) {
+        self.poll_start.store(self.used(), Ordering::Relaxed);
+        self.polling.store(thread, Ordering::Release);
+        *self.root.lock().unwrap_or_else(|e| e.into_inner()) = Some(waker.clone());
+    }
+
+    /// Notes that the root call's poll has returned.
+    pub(crate) fn end_poll(&self) {
+        self.polling.store(0, Ordering::Release);
+    }
+
+    /// What is left of the root call's poll budget, `budget` in all, for
+    /// a run driven on the thread `thread`: `None` if that is not inside
+    /// the root's poll, so the run has a budget of its own.
+    pub(crate) fn poll_left(&self, budget: u64, thread: u64) -> Option<u64> {
+        if self.polling.load(Ordering::Acquire) != thread {
+            return None;
+        }
+        let spent = self
+            .used()
+            .saturating_sub(self.poll_start.load(Ordering::Relaxed));
+        Some(budget.saturating_sub(spent))
+    }
+
+    /// Whether the root call should stop for fuel now: a call in the chain
+    /// waits for it, and the root has not stopped for that already. If it
+    /// has, the host has driven it again, so the waiting calls try again.
+    pub(crate) fn stop_for_starving(&self) -> bool {
+        if !self.starving() {
+            return false;
+        }
+        if self.handed.swap(false, Ordering::AcqRel) {
+            self.feed();
+            return false;
+        }
+        self.handed.store(true, Ordering::Release);
+        true
+    }
+
+    /// Whether a call in the chain waits for fuel.
+    pub(crate) fn starving(&self) -> bool {
+        self.starving.load(Ordering::Acquire)
+    }
+
+    /// Wakes the calls waiting for fuel: the root call is driven again,
+    /// refuelled or not.
+    pub(crate) fn feed(&self) {
+        self.starving.store(false, Ordering::Release);
+        let wakers = std::mem::take(&mut *self.starved.lock().unwrap_or_else(|e| e.into_inner()));
+        for waker in wakers {
+            waker.wake();
+        }
+    }
 }
 
 /// A call's run and its account.
 pub(crate) struct CallState {
     /// `None` once the call has completed, or while a poll runs it.
     step: Option<Step>,
-    pub(crate) options: CallOptions,
-    /// The fuel the call has used, metered or not.
-    pub(crate) used: u64,
+    pub(crate) account: Arc<Account>,
+    /// Whether the call continues another's, made with `call_in`: out of
+    /// fuel, it waits for the root call to be refuelled, instead of
+    /// completing.
+    pub(crate) nested: bool,
 }
 
 impl CallState {
@@ -100,10 +273,67 @@ impl CallState {
             .expect("a call is polled after it completed")
     }
 
+    /// The step to run, borrowed.
+    pub(crate) fn step_mut(&mut self) -> Option<&mut Step> {
+        self.step.as_mut()
+    }
+
     /// Keeps the paused run for the next poll.
     pub(crate) fn park(&mut self, paused: Paused) {
         self.step = Some(Step::Resume(paused));
     }
+}
+
+/// The call a bridge runs in, which calls the bridge makes into Scheme
+/// continue with [`Callable::call_in`] and [`SchemeFn::call_in`]: they
+/// charge its account, fuel and poll budget, so a callback cannot escape
+/// the call's limit (ADR 0026 #15). A bridge gets it as a parameter, which
+/// takes no argument.
+///
+/// Once the call has returned, failed or been dropped, the calls made in
+/// its context fail with [`Error::CallClosed`]: never run without limit.
+#[derive(Clone)]
+pub struct CallContext {
+    pub(crate) drive: Arc<dyn Drive>,
+    pub(crate) account: Arc<Account>,
+}
+
+impl fmt::Debug for CallContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallContext")
+            .field("options", &self.account.options())
+            .field("closed", &self.account.is_closed())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CallContext {
+    /// Whether the call has completed, so calls in its context fail.
+    pub fn is_closed(&self) -> bool {
+        self.account.is_closed()
+    }
+
+    /// The fuel the call has used so far, the calls made in its context
+    /// included; `None` in an isolate that is not metered.
+    pub fn fuel_used(&self) -> Option<u64> {
+        self.drive.metered().then(|| self.account.used())
+    }
+}
+
+/// The isolate a bridge runs in, as its [`Callable`] parameters capture it.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct DriveRef(pub(crate) Arc<dyn Drive>);
+
+impl fmt::Debug for DriveRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DriveRef")
+    }
+}
+
+/// Whether two drives are one isolate's.
+fn same_drive(a: &Arc<dyn Drive>, b: &Arc<dyn Drive>) -> bool {
+    std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
 }
 
 /// A Scheme procedure prepared to be called, with the options its calls
@@ -200,25 +430,63 @@ impl<R: Runtime> Callable<R> {
         )
     }
 
+    /// A call of the procedure with `args` in the context of the call a
+    /// bridge runs in, charging its account (ADR 0026 #15): what an async
+    /// bridge awaits to call back into Scheme. Out of fuel, it waits for
+    /// that call to be refuelled, which the host sees as that call
+    /// stopping. It fails with [`Error::CallClosed`] once that call has
+    /// completed, and with an error if `context` is another isolate's.
+    pub fn call_in(
+        &self,
+        context: &CallContext,
+        args: impl IntoIterator<Item = Handle>,
+    ) -> Call<R> {
+        self.start_in(
+            context,
+            CallArgs::Handles(args.into_iter().collect()),
+            as_handle,
+        )
+    }
+
     fn start<T>(
         &self,
         args: CallArgs,
         options: CallOptions,
         result: fn(&mut dyn Scheme, &Handle) -> Result<T, Error>,
     ) -> Call<R, T> {
-        Call {
-            drive: Arc::clone(&self.drive),
-            run: CallState {
-                step: Some(Step::Start {
-                    procedure: self.procedure.clone(),
-                    args,
-                }),
-                options,
-                used: 0,
-            },
-            result,
-            runtime: PhantomData,
-        }
+        let run = CallState {
+            step: Some(Step::Start {
+                procedure: self.procedure.clone(),
+                args,
+            }),
+            account: Account::new(options),
+            nested: false,
+        };
+        Call::new(&self.drive, run, result, true)
+    }
+
+    fn start_in<T>(
+        &self,
+        context: &CallContext,
+        args: CallArgs,
+        result: fn(&mut dyn Scheme, &Handle) -> Result<T, Error>,
+    ) -> Call<R, T> {
+        let step = if same_drive(&self.drive, &context.drive) {
+            Step::Start {
+                procedure: self.procedure.clone(),
+                args,
+            }
+        } else {
+            Step::Fail(Error::scheme(
+                "call_in: the call context belongs to another isolate",
+            ))
+        };
+        let run = CallState {
+            step: Some(step),
+            account: Arc::clone(&context.account),
+            nested: true,
+        };
+        Call::new(&self.drive, run, result, false)
     }
 }
 
@@ -328,6 +596,14 @@ impl<Args: IntoArgs, Ret: FromScheme, R: Runtime> SchemeFn<Args, Ret, R> {
         self.callable
             .start(CallArgs::Rust(convert), options, converted::<Ret>)
     }
+
+    /// A call with `args` in the context of the call a bridge runs in, as
+    /// [`Callable::call_in`] makes one.
+    pub fn call_in(&self, context: &CallContext, args: Args) -> Call<R, Ret> {
+        let convert: Convert = Box::new(move |cx| args.into_args(cx));
+        self.callable
+            .start_in(context, CallArgs::Rust(convert), converted::<Ret>)
+    }
 }
 
 /// A call into Scheme: a future that runs it when driven (ADR 0026 #6),
@@ -345,43 +621,69 @@ pub struct Call<R: Runtime = Smol, T = Handle> {
     drive: Arc<dyn Drive>,
     run: CallState,
     result: fn(&mut dyn Scheme, &Handle) -> Result<T, Error>,
+    /// Whether dropping or completing this closes the account: a root
+    /// call's, until it hands its run on.
+    owns: bool,
     runtime: PhantomData<fn() -> R>,
+}
+
+impl<R: Runtime, T> Drop for Call<R, T> {
+    fn drop(&mut self) {
+        if self.owns {
+            self.run.account.close();
+        }
+    }
 }
 
 impl<R: Runtime, T> fmt::Debug for Call<R, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Call")
-            .field("options", &self.run.options)
-            .field("used", &self.run.used)
+            .field("options", &self.run.account.options())
+            .field("used", &self.run.account.used())
             .finish_non_exhaustive()
     }
 }
 
 impl<R: Runtime, T> Call<R, T> {
+    fn new(
+        drive: &Arc<dyn Drive>,
+        run: CallState,
+        result: fn(&mut dyn Scheme, &Handle) -> Result<T, Error>,
+        owns: bool,
+    ) -> Call<R, T> {
+        Call {
+            drive: Arc::clone(drive),
+            run,
+            result,
+            owns,
+            runtime: PhantomData,
+        }
+    }
+
     /// The fuel the call has used so far, in all its polls; `None` in an
     /// isolate that is not metered.
     pub fn fuel_used(&self) -> Option<u64> {
-        self.drive.metered().then_some(self.run.used)
+        self.drive.metered().then(|| self.run.account.used())
     }
 
     /// Raises the call's fuel limit by `fuel`, if it has one: what a host
     /// does to a call handed back in [`Stopped::OutOfFuel`] before driving
     /// it again.
     pub fn add_fuel(&mut self, fuel: u64) {
-        if let Some(limit) = &mut self.run.options.fuel {
-            *limit = limit.saturating_add(fuel);
-        }
+        self.run.account.add_fuel(fuel);
     }
 
-    /// The options the call runs under.
+    /// The options the call runs under: for a call made with `call_in`,
+    /// those of the call it continues.
     pub fn options(&self) -> CallOptions {
-        self.run.options
+        self.run.account.options()
     }
 
     /// Sets the options the call runs under from its next poll on. A fuel
-    /// limit counts all the fuel the call has used, before too.
+    /// limit counts all the fuel the call has used, before too. For a call
+    /// made with `call_in`, they are the call's it continues.
     pub fn set_options(&mut self, options: CallOptions) {
-        self.run.options = options;
+        self.run.account.set_options(options);
     }
 }
 
@@ -405,24 +707,28 @@ impl<R: Runtime, T> Future for Call<R, T> {
         match polled {
             Ok(()) => {
                 this.run.step = None;
+                if this.owns {
+                    this.run.account.close();
+                }
                 Poll::Ready(Ok(value.expect("a returned call has a result")))
             }
             Err(Stop::Failed(e)) => {
                 this.run.step = None;
+                if this.owns {
+                    this.run.account.close();
+                }
                 Poll::Ready(Err(Stopped::Failed(e)))
             }
             Err(Stop::OutOfFuel) => {
-                // The run goes to a new call; this one is complete.
-                let handed = Call {
-                    drive: Arc::clone(&this.drive),
-                    run: CallState {
-                        step: this.run.step.take(),
-                        options: this.run.options,
-                        used: this.run.used,
-                    },
-                    result: this.result,
-                    runtime: PhantomData,
+                // The run goes to a new call, with the account; this one is
+                // complete.
+                let run = CallState {
+                    step: this.run.step.take(),
+                    account: Arc::clone(&this.run.account),
+                    nested: this.run.nested,
                 };
+                let handed = Call::new(&this.drive, run, this.result, this.owns);
+                this.owns = false;
                 Poll::Ready(Err(Stopped::OutOfFuel(handed)))
             }
         }
@@ -469,7 +775,7 @@ impl<R: Runtime, T> From<Stopped<R, T>> for Error {
     fn from(stopped: Stopped<R, T>) -> Error {
         match stopped {
             Stopped::OutOfFuel(call) => Error::OutOfFuel {
-                used: call.run.used,
+                used: call.run.account.used(),
             },
             Stopped::Failed(e) => e,
         }
