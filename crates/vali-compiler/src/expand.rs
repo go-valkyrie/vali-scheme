@@ -638,6 +638,37 @@ impl Expander {
         self.units.iter().position(|u| u.identity == identity)
     }
 
+    /// What the library `identity` exports, by external name, for the
+    /// isolate: renames and re-exports resolved to the variable or
+    /// primitive they are (`Cx::set_interface`, ADR 0026 #5).
+    pub(crate) fn exported_interface(
+        &self,
+        identity: &str,
+    ) -> Vec<(String, vali_runtime::Exported)> {
+        use vali_runtime::Exported;
+        let Some(unit) = self.unit_of(identity) else {
+            return Vec::new();
+        };
+        self.units[unit]
+            .interface
+            .iter()
+            .filter_map(|(external, binding)| {
+                let exported = match binding {
+                    Binding::Variable(owner, name) => Exported::Variable {
+                        library: self.units[*owner].identity.as_str().into(),
+                        name: name.as_str().into(),
+                    },
+                    Binding::Primitive(name) => Exported::Primitive(name.as_str().into()),
+                    Binding::Core(_) | Binding::Macro(_) => Exported::Syntax,
+                    Binding::Local(_) | Binding::Global(_) | Binding::PatternVar(..) => {
+                        return None;
+                    }
+                };
+                Some((external.clone(), exported))
+            })
+            .collect()
+    }
+
     /// Whether the library `name` is compiled, under that name.
     pub(crate) fn has_library(&self, name: &LibraryName) -> bool {
         self.by_name.contains_key(name)

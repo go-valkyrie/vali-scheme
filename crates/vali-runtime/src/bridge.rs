@@ -555,6 +555,16 @@ unsafe impl IntoScheme for Handle {
     }
 }
 
+/// Any value, ignored: the result of a Scheme procedure called for what
+/// it does (`SchemeFn<Args, ()>`).
+impl FromScheme for () {
+    const EXPECTED: &'static str = "any value";
+
+    unsafe fn from_scheme(_cx: &mut dyn Context, _v: Value) -> Option<()> {
+        Some(())
+    }
+}
+
 // SAFETY: it returns an immediate, or a value `cx` makes in the call.
 unsafe impl IntoScheme for () {
     fn into_scheme(self, _cx: &mut dyn Context) -> Result<Value, Error> {

@@ -115,6 +115,14 @@ impl std::error::Error for CompileError {}
 pub struct Program {
     /// Each library, with its identity.
     pub libraries: Vec<(Identity, Converted)>,
+    /// The identity of each library by each name the program and its
+    /// libraries imported it under, which [`load`] gives the isolate, so a
+    /// host can name a library as its source does (ADR 0026 #5).
+    pub library_names: Vec<(LibraryName, Identity)>,
+    /// What each library exports, by external name, which [`load`] gives
+    /// the isolate, so a host calls exports by the names libraries give
+    /// them.
+    pub interfaces: Vec<(Identity, Vec<(String, vali_runtime::Exported)>)>,
     /// The program's body.
     pub body: Module,
     /// What syntax objects at run time need, if the program or a library
@@ -437,6 +445,11 @@ fn build(
     let mut expander = expand::Expander::new()?;
     expander.sources = sources;
     let caching = cache.map(|cache| (cache, &cacheable[..]));
+    let library_names = graph
+        .by_name
+        .iter()
+        .map(|(name, &i)| (name.clone(), graph.libraries[i].identity.clone()))
+        .collect();
     match expand_all(
         &mut expander,
         program,
@@ -499,11 +512,22 @@ fn build(
                     let _ = cache.prune();
                 }
             }
+            let interfaces = libraries
+                .iter()
+                .map(|(identity, _)| {
+                    (
+                        identity.clone(),
+                        expander.exported_interface(identity.as_str()),
+                    )
+                })
+                .collect();
             let syntax = (uses_syntax(&body) || libraries.iter().any(|(_, m)| uses_syntax(m)))
                 .then(|| SyntaxData(expander.syntax_data()));
             let evaluator = names_eval.then(|| Evaluator(Box::new(eval::Evaluator::new(expander))));
             Ok(Program {
                 libraries,
+                library_names,
+                interfaces,
                 body,
                 syntax,
                 natives,
@@ -692,6 +716,12 @@ fn load_inner<S: vali_runtime::Strategy>(
     }
     for (identity, library) in program.natives {
         cx.register_native_library(identity.as_str(), library);
+    }
+    for (name, identity) in &program.library_names {
+        cx.name_library(&name.parts(), identity.as_str());
+    }
+    for (identity, exports) in program.interfaces {
+        cx.set_interface(identity.as_str(), exports);
     }
     for (identity, module) in program.libraries {
         // A library the isolate has must be the one this was compiled
