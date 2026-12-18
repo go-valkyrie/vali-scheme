@@ -170,6 +170,7 @@ pub(crate) const EVAL_PROCEDURES: &[&str] = &[
     "%eval-plan",
     "%eval-prepare",
     "%interaction-environment",
+    "%program-prepare",
 ];
 
 /// The identity `(vali eval fetch)` is registered under.
@@ -179,7 +180,11 @@ pub(crate) const FETCH_IDENTITY: &str = "vali:vali/eval/fetch";
 pub fn fetch_library() -> Arc<NativeLibrary> {
     static LIBRARY: OnceLock<Arc<NativeLibrary>> = OnceLock::new();
     Arc::clone(LIBRARY.get_or_init(|| {
-        Arc::new(NativeLibrary::new(&["vali", "eval", "fetch"]).function("%eval-fetch", fetch))
+        Arc::new(
+            NativeLibrary::new(&["vali", "eval", "fetch"])
+                .function("%eval-fetch", fetch)
+                .function("%program-wait", crate::run::program_wait),
+        )
     }))
 }
 

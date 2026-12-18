@@ -290,3 +290,182 @@ fn the_repl_uses_the_engine() {
     assert_eq!(shown, ["4"]);
     assert_eq!(out.text(), "3");
 }
+
+/// `(host later)`: `later` answers its argument after one pending poll,
+/// and `ok?` says whether the host has set `OK`.
+fn later_library(ok: std::sync::Arc<std::sync::atomic::AtomicBool>) -> NativeLibrary {
+    NativeLibrary::new(&["host", "later"])
+        .function("later", |x: i64| {
+            vali::bridge::Answer::later(async move {
+                let mut yielded = false;
+                std::future::poll_fn(|task| {
+                    if yielded {
+                        std::task::Poll::Ready(x)
+                    } else {
+                        yielded = true;
+                        task.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                })
+                .await
+            })
+        })
+        .function("ok?", move || ok.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// `(app slow)`: a library whose body awaits a bridge and spins, so it
+/// can pause, and fails unless the host says it may go on.
+const SLOW: &str = "
+(define-library (app slow)
+  (import (scheme base) (host later))
+  (export value)
+  (begin
+    (define value (later 21))
+    (let loop ((i 0)) (if (< i 20000) (loop (+ i 1))))
+    (unless (ok?) (error \"not yet\"))))";
+
+/// A library's body runs in the program's call: it may await an async
+/// bridge, it spends the call's fuel, and one that fails is not kept, so
+/// the next program loads it afresh (ADR 0028 #6).
+#[test]
+fn library_bodies_run_in_the_call() {
+    let ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let engine = Engine::builder()
+        .loader(
+            Libraries::new()
+                .native(later_library(ok.clone()))
+                .scheme("(app slow)", SLOW),
+        )
+        .metered()
+        .build();
+    let isolate = engine.isolate().unwrap();
+    let source = "(import (scheme base) (app slow)) (* value 2)";
+
+    // It fails: nothing of it is kept.
+    let error = pollster::block_on(isolate.run(engine.compile(source).unwrap()).unwrap())
+        .map(|_| ())
+        .unwrap_err();
+    assert!(error.to_string().contains("not yet"), "{error}");
+
+    // Allowed to go on, it is loaded and run again, out of fuel on the way.
+    ok.store(true, std::sync::atomic::Ordering::SeqCst);
+    let options = CallOptions {
+        fuel: Some(5_000),
+        ..CallOptions::default()
+    };
+    let mut call = isolate
+        .run_with(engine.compile(source).unwrap(), options)
+        .unwrap();
+    let mut refuels = 0;
+    let value = loop {
+        match pollster::block_on(call) {
+            Ok(value) => break value,
+            Err(Stopped::OutOfFuel(mut more)) => {
+                refuels += 1;
+                more.add_fuel(5_000);
+                call = more;
+            }
+            Err(Stopped::Failed(e)) => panic!("{e}"),
+        }
+    };
+    assert!(refuels >= 2, "{refuels}");
+    assert_eq!(isolate.with(|cx| cx.write_string(&value)).unwrap(), "42");
+}
+
+/// `(host gate)`: `wait` answers once the host opens the gate.
+fn gate_library(open: std::sync::Arc<std::sync::atomic::AtomicBool>) -> NativeLibrary {
+    NativeLibrary::new(&["host", "gate"]).function("wait", move || {
+        let open = open.clone();
+        vali::bridge::Answer::later(std::future::poll_fn(move |task| {
+            if open.load(std::sync::atomic::Ordering::SeqCst) {
+                std::task::Poll::Ready(())
+            } else {
+                task.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }
+        }))
+    })
+}
+
+/// `(app half)`: a library whose body waits at the gate between setting
+/// `g` to 0 and to 1.
+const HALF: &str = "
+(define-library (app half)
+  (import (scheme base) (host gate))
+  (export f)
+  (begin
+    (define g 0)
+    (define (f) (list 'g g))
+    (wait)
+    (set! g 1)))";
+
+/// An engine serving `(app half)`, an isolate, and the gate.
+fn half() -> (
+    Engine,
+    vali::Isolate,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let engine = Engine::builder()
+        .loader(
+            Libraries::new()
+                .native(gate_library(open.clone()))
+                .scheme("(app half)", HALF),
+        )
+        .build();
+    let isolate = engine.isolate().unwrap();
+    (engine, isolate, open)
+}
+
+fn poll_once<F: std::future::Future + Unpin>(future: &mut F) -> std::task::Poll<F::Output> {
+    std::pin::Pin::new(future).poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+}
+
+/// The host cannot reach a library a paused run is still instantiating:
+/// its exports would show what the body has set so far (ADR 0026 #29).
+#[test]
+fn a_half_built_library_is_out_of_the_hosts_reach() {
+    let (engine, isolate, _) = half();
+    let source = "(import (scheme base) (app half)) (f)";
+    let mut run = isolate.run(engine.compile(source).unwrap()).unwrap();
+    assert!(poll_once(&mut run).is_pending());
+    let error = isolate
+        .function::<(), vali::Handle>("(app half)", "f")
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("library (app half) is still being instantiated"),
+        "{error}"
+    );
+    // Dropped, the run abandons the library, which is then not loaded.
+    drop(run);
+    let error = isolate
+        .function::<(), vali::Handle>("(app half)", "f")
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("no library (app half) is loaded"),
+        "{error}"
+    );
+}
+
+/// A run that needs a library another run is instantiating waits for it,
+/// then links to it: two first runs on a fresh isolate do not race.
+#[test]
+fn a_run_waits_for_a_library_another_run_instantiates() {
+    let (engine, isolate, open) = half();
+    let source = "(import (scheme base) (app half)) (f)";
+    let mut first = isolate.run(engine.compile(source).unwrap()).unwrap();
+    assert!(poll_once(&mut first).is_pending());
+    let mut second = isolate.run(engine.compile(source).unwrap()).unwrap();
+    assert!(poll_once(&mut second).is_pending());
+    open.store(true, std::sync::atomic::Ordering::SeqCst);
+    for run in [first, second] {
+        let value = pollster::block_on(run).unwrap();
+        assert_eq!(isolate.with(|cx| cx.write_string(&value)).unwrap(), "(g 1)");
+    }
+}

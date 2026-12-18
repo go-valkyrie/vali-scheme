@@ -6,7 +6,8 @@ use std::sync::Arc;
 use vali_compiler::{Cache, Chain, Identity, LibraryName, Loader, Program};
 use vali_runtime::bridge::FromScheme;
 use vali_runtime::{
-    Call, Callable, DefaultStrategy, Error, HeapConfig, IntoArgs, Runtime, SchemeFn, Smol, Strategy,
+    Call, CallOptions, Callable, DefaultStrategy, Error, HeapConfig, IntoArgs, Runtime, SchemeFn,
+    Smol, Strategy,
 };
 
 /// What compiling needs, shared by the isolates made from it: the loaders
@@ -374,22 +375,33 @@ impl<S: Strategy, R: Runtime> std::ops::Deref for Isolate<S, R> {
 }
 
 impl<S: Strategy, R: Runtime> Isolate<S, R> {
-    /// Loads `program` and gives the call that runs its body, as every
-    /// way into Scheme is (ADR 0026 #4). The libraries it needs that the
-    /// isolate has not loaded are loaded and their bodies run first, as
-    /// this returns.
+    /// The call that runs `program`, as every way into Scheme is a call
+    /// (ADR 0026 #4, ADR 0028 #6): the bodies of the libraries it needs
+    /// that the isolate has not loaded, in order, then its own body, so all
+    /// of them are metered and may pause and await. A library whose body
+    /// does not return, as the call fails or is dropped, is not kept: a
+    /// later program loads it afresh. A library another call is
+    /// instantiating is waited for, then linked to or loaded afresh, as
+    /// `eval` waits (ADR 0026 #29), so concurrent first runs do not race.
     pub fn run(&self, program: Program) -> Result<Call<R>, Error> {
+        self.run_with(program, CallOptions::default())
+    }
+
+    /// As [`Isolate::run`], with `options`: a fuel limit, say, which the
+    /// libraries' bodies spend from too.
+    pub fn run_with(&self, program: Program, options: CallOptions) -> Result<Call<R>, Error> {
         let loader: Arc<dyn Loader + Send + Sync> = self.loader.clone();
-        let body = self.isolate.with(|cx| {
-            let id = vali_compiler::load_with(cx, program, loader)?;
-            cx.module_body(id)
-        })?;
-        Ok(self.isolate.callable(&body).call([]))
+        let (runner, pending) = self
+            .isolate
+            .with(|cx| vali_compiler::prepare_run(cx, program, loader))?;
+        Ok(self.isolate.callable(&runner).call_with([pending], options))
     }
 
     /// The procedure `library` exports as `name`, with Rust types for its
     /// arguments, a tuple, and its result. `library` is `"(app main)"` or
-    /// `&["app", "main"]`.
+    /// `&["app", "main"]`. A library a paused run is still instantiating
+    /// is refused, as one not loaded is: its exports may not hold what its
+    /// body will set.
     pub fn function<Args: IntoArgs, Ret: FromScheme>(
         &self,
         library: impl LibraryRef,
