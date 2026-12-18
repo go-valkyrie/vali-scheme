@@ -24,6 +24,7 @@
 mod binding;
 mod datum;
 mod debug;
+mod diagnostic;
 mod ident;
 mod kind;
 mod lexer;
@@ -41,6 +42,7 @@ mod walk;
 
 pub use binding::{AlreadyBound, BindingTable, Phase, Phases, Resolution};
 pub use datum::{Datum, DatumKind, PlainBuilder, symbol_reads_plain};
+pub use diagnostic::Diagnostic;
 pub use ident::is_identifier;
 pub use kind::SyntaxKind;
 pub use lexer::{LexError, LexErrorKind, Lexed, Token, lex};

@@ -48,7 +48,7 @@ Hosts depend on the `vali` crate, which re-exports what they need. Paths marked 
 | `vali::ports` | The console and the port types bridges take and return |
 | `vali::cap` (not yet) | Capabilities: file, network, environment, clock, randomness |
 | `vali::policy` (not yet) | Import policies and resource limits |
-| `vali::diag` | `Span`, `SourceId`, `Sources` (ADR 0014); `Diagnostic` not yet |
+| `vali::diag` | `Span`, `SourceId`, `Sources` (ADR 0014); `Diagnostic`, why source text does not compile, which `Error::Compile` carries (ADR 0028 #4) |
 | `vali::strategy` | The `Strategy` trait and the provided strategies |
 | `vali::serde` (Cargo feature, not yet) | Data-format conversion, with the number policy (ADR 0007) |
 

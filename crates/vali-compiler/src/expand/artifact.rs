@@ -38,7 +38,7 @@ use vali_dist::{DecodeError, Reader, Writer};
 use vali_syntax::{Effect, NewNode, Node, Sources, TextRange, TextSize};
 
 use super::{Binding, CORE, Clause, ContextState, Macro, MacroId, Procedure, Transformer};
-use crate::CompileError;
+use crate::Diagnostic;
 use crate::pattern::{Pattern, Repeat, Template};
 use crate::phase::Compiled;
 use vali_syntax::{
@@ -630,7 +630,7 @@ pub(super) fn decode(
     bytes: &[u8],
     resolve: &dyn Fn(&str) -> Option<usize>,
     sources: &mut Sources,
-) -> std::result::Result<ContextState, CompileError> {
+) -> std::result::Result<ContextState, Diagnostic> {
     let mut d = Decoder {
         r: Reader::new(bytes),
         context: ScopeContext::new(),
@@ -645,7 +645,7 @@ pub(super) fn decode(
         depth: 0,
         facts: Facts::default(),
     };
-    d.state().map_err(|e| CompileError {
+    d.state().map_err(|e| Diagnostic {
         message: format!("a syntax export: {e}"),
         span: None,
         location: None,
@@ -1341,7 +1341,7 @@ pub(super) fn encode_library(record: &LibraryRecord, identities: &[String]) -> R
 pub(super) fn decode_library(
     bytes: &[u8],
     resolve: &dyn Fn(&str) -> Option<usize>,
-) -> std::result::Result<LibraryRecord, CompileError> {
+) -> std::result::Result<LibraryRecord, Diagnostic> {
     let mut sources = Sources::new();
     let mut d = Decoder {
         r: Reader::new(bytes),
@@ -1391,7 +1391,7 @@ pub(super) fn decode_library(
             published,
         })
     })();
-    record.map_err(|e: DecodeError| CompileError {
+    record.map_err(|e: DecodeError| Diagnostic {
         message: format!("a library record: {e}"),
         span: None,
         location: None,
