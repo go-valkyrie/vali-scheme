@@ -163,6 +163,24 @@
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     },
     {
+      "unresolved": false,
+      "key": {
+        "uuid": "cb413dbe_47f38467",
+        "filename": ".claude/skills/gerrit-review/scripts/review.sh",
+        "patchSetId": 1
+      },
+      "lineNbr": 0,
+      "author": {
+        "id": 1004381
+      },
+      "writtenOn": "2026-12-18T01:11:47Z",
+      "side": 1,
+      "message": "Done in patch set 4: the disagreement cases now differ from the vote on the verdict alone (0 under 1, -1 under 0, +1 under -1), and disabling any rule in check, one at a time, fails at least one case. `bin/mise run test-review` runs the test, and SKILL.md says to run it after editing the check (CI doesn\u0027t).",
+      "parentUuid": "60093443_cb53886c",
+      "revId": "af4a2318e7e97364a12052f0f99cd8cd576bc31b",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
       "unresolved": true,
       "key": {
         "uuid": "9e13c82f_956a9878",
@@ -253,6 +271,24 @@
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     },
     {
+      "unresolved": false,
+      "key": {
+        "uuid": "44d9203d_4f481949",
+        "filename": ".claude/skills/gerrit-review/scripts/review.sh",
+        "patchSetId": 1
+      },
+      "lineNbr": 206,
+      "author": {
+        "id": 1004381
+      },
+      "writtenOn": "2026-12-18T01:11:47Z",
+      "side": 1,
+      "message": "Done in patch set 4: a -1 needs a Blocking section and Checked needs at least one bullet, each with cases.",
+      "parentUuid": "cee4d8cc_e5bb760a",
+      "revId": "af4a2318e7e97364a12052f0f99cd8cd576bc31b",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
       "unresolved": true,
       "key": {
         "uuid": "c81a9d9e_3f487261",
@@ -339,6 +375,24 @@
       "side": 1,
       "message": "Patch set 3 trims and matches per line, but the check still lets through Markdown that shows as a hidden section, a second verdict or a heading. This is blocking.\n\nUnder vote 1 each of these passes `review.sh check`: `**Code-Review +1:** Ready.\\r\\r**Blocking**\\r- x.` (a lone CR is a line ending in CommonMark, but the check splits on `\\n` only, so the Blocking section is invisible to it; a lone-CR second verdict passes the same way); `__Blocking__` and `__Evil__`; `***Blocking***`; a U+200B or BOM before `**Blocking**` or a second `**Code-Review -1:**`; and a setext heading (`Blocking` over `-----`). These break the claims in the commit message and SKILL.md: whitespace can\u0027t hide a section or verdict, only the defined sections, no Markdown headings.\n\nFix: split with `splits(\"\\r\\n|\\r|\\n\")`, strip `\\p{Cf}` along with whitespace, treat `__X__` and `***X***` like `**X**`, refuse a line of only `-` or `\u003d` after a non-blank line, and add a case for each to tests/check.sh.\n\nSmaller, not blocking: the heading, section and verdict tests also run inside fenced code, so a fenced `# retry` or `**Summary**` is refused as a heading or an unknown section, and a `**Code-Reviewers**` line counts as a verdict. Skip lines between fences and match `^\\*\\*Code-Review [-+]?[01]:`.",
       "parentUuid": "8d66886c_c91dc526",
+      "revId": "af4a2318e7e97364a12052f0f99cd8cd576bc31b",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "e0620618_ba94f64b",
+        "filename": ".claude/skills/gerrit-review/scripts/review.sh",
+        "patchSetId": 1
+      },
+      "lineNbr": 208,
+      "author": {
+        "id": 1004381
+      },
+      "writtenOn": "2026-12-18T01:11:47Z",
+      "side": 1,
+      "message": "Done in patch set 4: check splits on `\\r\\n|\\r|\\n`, trims whitespace and `\\p{Cf}`, reads `__X__` and `***X***` as bold, refuses setext headings, skips fenced code, and only `**Code-Review [-+]?N` counts as a verdict; tests/check.sh has a case for each bypass you listed.",
+      "parentUuid": "39f5d999_5f0e7ad5",
       "revId": "af4a2318e7e97364a12052f0f99cd8cd576bc31b",
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     },
