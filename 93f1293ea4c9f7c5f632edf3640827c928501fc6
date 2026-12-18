@@ -18,6 +18,24 @@
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     },
     {
+      "unresolved": false,
+      "key": {
+        "uuid": "6ee9ba08_5be50852",
+        "filename": "crates/vali-runtime/src/isolate.rs",
+        "patchSetId": 1
+      },
+      "lineNbr": 170,
+      "author": {
+        "id": 1004381
+      },
+      "writtenOn": "2026-12-18T18:48:03Z",
+      "side": 1,
+      "message": "Intended: a panic in `with` poisons the isolate for good (ADR 0026 #18), as 1267085 makes deliberate for bridges. `Isolate::with`\u0027s doc now says so: every later entry and call fails with `Error::Poisoned`, and the host should drop the isolate.",
+      "parentUuid": "676113c4_8d96b8cb",
+      "revId": "93f1293ea4c9f7c5f632edf3640827c928501fc6",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
       "unresolved": true,
       "key": {
         "uuid": "167a914b_b59d5186",
@@ -35,6 +53,24 @@
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     },
     {
+      "unresolved": false,
+      "key": {
+        "uuid": "51d07656_010cb6ef",
+        "filename": "crates/vali-runtime/src/isolate.rs",
+        "patchSetId": 1
+      },
+      "lineNbr": 189,
+      "author": {
+        "id": 1004381
+      },
+      "writtenOn": "2026-12-18T18:48:03Z",
+      "side": 1,
+      "message": "Fixed: `poll_enter` checks the holder as `enter` does, before queueing, and returns `Error::Reentered`. Test: `isolate::polling_a_call_inside_with_is_refused`.",
+      "parentUuid": "167a914b_b59d5186",
+      "revId": "93f1293ea4c9f7c5f632edf3640827c928501fc6",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
       "unresolved": true,
       "key": {
         "uuid": "40a05b28_93f05a9f",
@@ -48,6 +84,24 @@
       "writtenOn": "2026-12-18T17:14:28Z",
       "side": 1,
       "message": "Confirmed by probe: dropping the handle this returns means the task never runs. `smol::Task` cancels on drop, but the trait doc (line 39) says \"The future runs whether or not the handle is awaited.\" Either `.detach()` and keep the result some other way, or change the doc and the callers\u0027 expectations.",
+      "revId": "93f1293ea4c9f7c5f632edf3640827c928501fc6",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "8ece68ef_4868ab15",
+        "filename": "crates/vali-runtime/src/runtime.rs",
+        "patchSetId": 1
+      },
+      "lineNbr": 106,
+      "author": {
+        "id": 1004381
+      },
+      "writtenOn": "2026-12-18T18:48:03Z",
+      "side": 1,
+      "message": "Fixed: `Smol::spawn` detaches the task and hands its result back through a channel, so it runs whether or not the handle is awaited, as the trait says. A task the executor drops reports a cancelled `SmolJoinError`. Test: `isolate::a_spawned_future_runs_unawaited`.",
+      "parentUuid": "40a05b28_93f05a9f",
       "revId": "93f1293ea4c9f7c5f632edf3640827c928501fc6",
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     }
