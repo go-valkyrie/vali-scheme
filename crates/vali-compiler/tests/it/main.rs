@@ -3,6 +3,7 @@
 //! once per file. Select an area with its module: `--test it libraries::`.
 
 mod artifacts;
+mod async_bridges;
 mod bridges;
 mod cache;
 mod calls;
