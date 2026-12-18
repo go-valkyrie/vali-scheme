@@ -42,12 +42,20 @@ impl Loader for Later {
 
 /// An isolate, metered, with `definitions` loaded, and its procedure `go`.
 fn load<S: Strategy>(definitions: &str) -> (Isolate<S>, Handle, vali_runtime::ModuleId) {
+    load_with(definitions, true)
+}
+
+/// An isolate, metered or not, with `definitions` loaded, and `go`.
+fn load_with<S: Strategy>(
+    definitions: &str,
+    metered: bool,
+) -> (Isolate<S>, Handle, vali_runtime::ModuleId) {
     let source =
         format!("(import (scheme base) (scheme write) (vali async) (test later))\n{definitions}");
     let program = compile_program(&source, &Identity::new("futures"), &Later)
         .unwrap_or_else(|e| panic!("{}", e.message));
     let isolate = Isolate::<S>::new(&HeapConfig {
-        metered: true,
+        metered,
         ..HeapConfig::default()
     });
     let (go, id) = isolate
@@ -456,4 +464,67 @@ fn spawned_tasks_spend_the_calls_fuel() {
     };
     assert!(stops >= 5, "{stops}");
     assert_eq!(isolate.with(|cx| cx.write_string(&value)).unwrap(), "6000");
+}
+
+/// Busy tasks that never pause take turns all the same, each for its slice
+/// (ADR 0027 #5); with the slice turned off, each runs to its end.
+#[test]
+fn busy_tasks_take_turns() {
+    let (isolate, go, _) = load::<PreciseHeadered>(
+        "(define log '())
+         (define (worker name)
+           (lambda ()
+             (let loop ((i 0))
+               (when (< i 20000)
+                 (if (= 0 (remainder i 5000)) (set! log (cons name log)))
+                 (loop (+ i 1))))))
+         (define (go)
+           (set! log '())
+           (let* ((a (spawn (worker 'a))) (b (spawn (worker 'b))))
+             (await-all a b)
+             (reverse log)))",
+    );
+    let log = |slice| {
+        let options = CallOptions {
+            slice,
+            ..CallOptions::default()
+        };
+        let value = pollster::block_on(isolate.callable(&go).call_with([], options)).unwrap();
+        isolate.with(|cx| cx.write_string(&value)).unwrap()
+    };
+    assert_eq!(log(None), "(a b a b a b a b)");
+    assert_eq!(log(Some(u64::MAX)), "(a a a a b b b b)");
+}
+
+/// The call's own task is preempted too, so a task it spawned progresses
+/// while it is busy.
+#[test]
+fn the_calls_own_task_is_preempted() {
+    let answer = run("(define seen #f)
+         (define (go)
+           (let ((f (spawn (lambda () (set! seen #t)))))
+             (let loop ((i 0)) (if (and (not seen) (< i 1000000)) (loop (+ i 1)) i))))");
+    let turns: u64 = answer.unwrap().parse().unwrap();
+    assert!(turns < 10_000, "{turns}");
+}
+
+/// In an isolate that is not metered, a run that counts no fuel pauses
+/// once at `spawn`, and counts from then on, so it is preempted all the
+/// same.
+#[test]
+fn preemption_needs_no_metering() {
+    let (isolate, go, _) = load_with::<PreciseHeadered>(
+        "(define seen #f)
+         (define (go)
+           (let ((f (spawn (lambda () (set! seen #t)))))
+             (let loop ((i 0)) (if (and (not seen) (< i 1000000)) (loop (+ i 1)) i))))",
+        false,
+    );
+    let value = pollster::block_on(isolate.callable(&go).call([])).unwrap();
+    let turns: u64 = isolate
+        .with(|cx| cx.write_string(&value))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(turns < 10_000, "{turns}");
 }

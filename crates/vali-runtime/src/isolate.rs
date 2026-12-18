@@ -418,9 +418,10 @@ impl<S: Strategy> Shared<S> {
         if options.fuel.is_some() && !cx.limits.metered {
             return Poll::Ready(Some(Err(Stop::Failed(Error::NotMetered))));
         }
-        // One deadline, the soonest of the call's limit and the end of the
-        // poll budget, each a value of the fuel counter; the isolate's cap
-        // is the VM's own (ADR 0026 #12).
+        // One deadline, the soonest of the call's limit, the end of the
+        // poll budget and the end of the task's slice, each a value of the
+        // fuel counter; the isolate's cap is the VM's own (ADR 0026 #12,
+        // ADR 0027 #5).
         let base = cx.fuel_counter();
         let limit = options
             .fuel
@@ -428,10 +429,8 @@ impl<S: Strategy> Shared<S> {
         let budget = options
             .poll_budget
             .map(|budget| base.saturating_add(budget));
-        let deadline = match (limit, budget) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        let slice = account.slice().map(|slice| base.saturating_add(slice));
+        let deadline = [limit, budget, slice].into_iter().flatten().min();
         cx.set_run_deadline(deadline);
         // A bridge's `CallContext` continues this call's account.
         cx.account = Some(Arc::clone(&account));
@@ -478,8 +477,8 @@ impl<S: Strategy> Shared<S> {
                 } else if out_of_fuel {
                     Err(Stop::OutOfFuel)
                 } else {
-                    // The poll budget is spent: yield, and go on when the
-                    // executor polls again.
+                    // The poll budget or the slice is spent: yield, and go
+                    // on when the executor, or the root call, polls again.
                     drop(cx);
                     task.waker().wake_by_ref();
                     return Poll::Pending;

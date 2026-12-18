@@ -13,7 +13,7 @@ use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
@@ -41,7 +41,15 @@ pub struct CallOptions {
     /// await (ADR 0026 #12). It counts in an unmetered isolate too, for the
     /// call's own polls.
     pub poll_budget: Option<u64>,
+    /// How much fuel a task may spend before another of the call's tasks
+    /// runs, while the call has tasks `spawn` started, or `None`, the
+    /// default of [`DEFAULT_SLICE`] (ADR 0027 #5). It counts in an
+    /// unmetered isolate too; `Some(u64::MAX)` turns preemption off.
+    pub slice: Option<u64>,
 }
+
+/// A task's slice when [`CallOptions::slice`] is `None`: about 20 µs.
+pub const DEFAULT_SLICE: u64 = 1024;
 
 /// Converts a returned value to a call's result, under the isolate's lock.
 pub(crate) type Finish<'a> = &'a mut dyn FnMut(&mut dyn Scheme, &Handle) -> Result<(), Error>;
@@ -99,6 +107,10 @@ pub(crate) struct Account {
     fuel: AtomicU64,
     /// The poll budget, `u64::MAX` for none.
     poll_budget: AtomicU64,
+    /// The slice, `u64::MAX` for none.
+    slice: AtomicU64,
+    /// How many tasks `spawn` started in the chain have not ended.
+    live: AtomicUsize,
     /// Set once the root call has completed or been dropped: the calls in
     /// its context fail with `CallClosed` from then on.
     closed: AtomicBool,
@@ -118,6 +130,8 @@ impl Account {
             used: AtomicU64::new(0),
             fuel: AtomicU64::new(u64::MAX),
             poll_budget: AtomicU64::new(u64::MAX),
+            slice: AtomicU64::new(DEFAULT_SLICE),
+            live: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             starving: AtomicBool::new(false),
             starved: Mutex::new(Vec::new()),
@@ -132,6 +146,7 @@ impl Account {
         CallOptions {
             fuel: some(self.fuel.load(Ordering::Relaxed)),
             poll_budget: some(self.poll_budget.load(Ordering::Relaxed)),
+            slice: Some(self.slice.load(Ordering::Relaxed)).filter(|&n| n != DEFAULT_SLICE),
         }
     }
 
@@ -140,6 +155,28 @@ impl Account {
             |to: &AtomicU64, n: Option<u64>| to.store(n.unwrap_or(u64::MAX), Ordering::Relaxed);
         store(&self.fuel, options.fuel);
         store(&self.poll_budget, options.poll_budget);
+        self.slice
+            .store(options.slice.unwrap_or(DEFAULT_SLICE), Ordering::Relaxed);
+    }
+
+    /// The fuel a task may spend before another runs: the slice, while the
+    /// chain has spawned tasks that have not ended.
+    pub(crate) fn slice(&self) -> Option<u64> {
+        (self.live.load(Ordering::Acquire) > 0).then(|| self.slice.load(Ordering::Relaxed))
+    }
+
+    /// The slice, whether or not the chain has spawned tasks.
+    pub(crate) fn slice_fuel(&self) -> u64 {
+        self.slice.load(Ordering::Relaxed)
+    }
+
+    /// Counts tasks spawned, positive, or ended, negative.
+    pub(crate) fn count_tasks(&self, by: isize) {
+        if by >= 0 {
+            self.live.fetch_add(by as usize, Ordering::AcqRel);
+        } else {
+            self.live.fetch_sub(by.unsigned_abs(), Ordering::AcqRel);
+        }
     }
 
     /// The fuel the chain has used, metered or not.
@@ -170,6 +207,7 @@ impl Account {
             self.feed();
         }
         let spawned = std::mem::take(&mut *self.spawned());
+        self.count_tasks(-(spawned.len() as isize));
         for task in spawned {
             task.cancel();
         }

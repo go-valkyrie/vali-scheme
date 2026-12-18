@@ -436,9 +436,14 @@ impl Drop for Driving {
 /// as a call in this one's context running `runner`, for the root call to
 /// run as its own run waits (ADR 0027 #1 and #2). It runs whether or not
 /// anything awaits it, until it settles or the call ends.
-fn spawn(context: CallContext, cell: CellRef, runner: Handle) -> Result<i64, Error> {
+fn spawn(
+    preempt: Preempt,
+    context: CallContext,
+    cell: CellRef,
+    runner: Handle,
+) -> Result<Answer<i64>, Error> {
     if !owned(&cell.0, &context) {
-        return Ok(FOREIGN);
+        return Ok(Answer::Now(FOREIGN));
     }
     {
         let mut state = cell.0.lock();
@@ -448,6 +453,7 @@ fn spawn(context: CallContext, cell: CellRef, runner: Handle) -> Result<i64, Err
         state.status = Status::Running;
     }
     let call = Callable::<Inline>::new(Arc::clone(&context.drive), runner).call_in(&context, []);
+    context.account.count_tasks(1);
     context.account.spawned().push(Spawned {
         cell: cell.0,
         call: Some(call),
@@ -456,7 +462,29 @@ fn spawn(context: CallContext, cell: CellRef, runner: Handle) -> Result<i64, Err
             root: Mutex::new(None),
         }),
     });
-    Ok(0)
+    Ok(if preempt.0 {
+        Answer::Now(0)
+    } else {
+        // The running task does not count fuel, so pauses once: its next
+        // poll counts, with a slice.
+        Answer::later(async {
+            YieldOnce(false).await;
+            0
+        })
+    })
+}
+
+/// Whether the running task's slice now ends within the call's slice:
+/// `false` if its run does not count fuel.
+struct Preempt(bool);
+
+impl Param for Preempt {
+    const KIND: ParamKind = ParamKind::Context;
+
+    unsafe fn take(cx: &mut dyn Context, _: &[Value], _: &mut usize) -> Result<Self, BadArg> {
+        let slice = cx.call_context().map(|c| c.account.slice_fuel());
+        Ok(Preempt(slice.is_some_and(|slice| cx.preempt_within(slice))))
+    }
 }
 
 /// A task `spawn` started: its future's cell, its call, and the waker that
@@ -517,6 +545,7 @@ pub(crate) fn poll_spawned(account: &Account, task: &mut TaskContext<'_>) -> Res
             let mut state = spawned.cell.lock();
             if state.cancel {
                 drop(state);
+                account.count_tasks(-1);
                 spawned.cancel();
                 continue;
             }
@@ -531,10 +560,12 @@ pub(crate) fn poll_spawned(account: &Account, task: &mut TaskContext<'_>) -> Res
             Poll::Pending => kept.push(spawned),
             Poll::Ready(Ok(_)) => {
                 spawned.call = None;
+                account.count_tasks(-1);
                 spawned.cell.settle(Status::Settled);
             }
             Poll::Ready(Err(stopped)) => {
                 spawned.call = None;
+                account.count_tasks(-1);
                 let error = match stopped {
                     Stopped::Failed(e) => e,
                     stopped => Error::from(stopped),
