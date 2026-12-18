@@ -426,6 +426,15 @@ impl Expander {
         self.last_lowered = None;
     }
 
+    /// Drops a library that failed to compile since `mark`, and its names,
+    /// so it compiles afresh next time: as `eval` does when expansion
+    /// stopped for an answer its fetch did not have. Nothing imports it,
+    /// since it never compiled, and nothing compiled after it.
+    pub(crate) fn forget_failed_library(&mut self, mark: Mark) {
+        self.by_name.retain(|_, unit| *unit < mark.units);
+        self.forget(mark);
+    }
+
     /// Drops the local variables of the REPL input that was just compiled
     /// from the interaction environment's table: the `Local` and
     /// `PatternVar` entries, whose variables are about to go (`forget`).
