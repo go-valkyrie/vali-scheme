@@ -1,5 +1,9 @@
 ;;; (vali async): futures, run when awaited (ADR 0026 #24 to #26).
 ;;;
+;;; (spawn thunk) makes a future and starts it at once (ADR 0027): the
+;;; call runs it while its own task waits, and cancels it, if it has not
+;;; settled, when its own task ends; an exit in it ends the call.
+;;;
 ;;; (future thunk) starts nothing: like a Rust future, it runs only while
 ;;; something awaits it, in a task of its own, with its own stack, driven
 ;;; inside the awaiting task's poll. It starts with the parameterization
@@ -18,7 +22,7 @@
           (only (vali primitive) %parameterization %set-parameterization!
                 %become-future-task!)
           (vali async primitives))
-  (export future future? await await-all await-any future-cancel
+  (export future spawn future? await await-all await-any future-cancel
           future-done? yield)
   (begin
     (define-record-type <future>
@@ -37,6 +41,14 @@
       (if (not (procedure? thunk))
           (error "future: expected a procedure" thunk))
       (make-future (%make-future-cell) thunk (%parameterization) #f))
+
+    ;; (spawn thunk) starts the future at once, in a task the call runs
+    ;; while its own task waits, whether or not anything awaits it; the
+    ;; call cancels it when its own task ends (ADR 0027 #1 to #3).
+    (define (spawn thunk)
+      (let ((f (future thunk)))
+        (refuse "spawn" (%spawn (future-cell f) (runner f)))
+        f))
 
     ;; What the future's task runs: its thunk, under the parameterization
     ;; it was made with, keeping what it returns or raises.
@@ -69,6 +81,8 @@
                                     ": awaiting this future would wait on itself")))
         ((-4) (error (string-append who
                                     ": this future belongs to another call")))
+        ((-5) (error (string-append who
+                                    ": a synchronous call runs no futures: make the call through a Call")))
         (else code)))
 
     ;; Runs or waits on fs, all of them, or with any? the first to settle,
