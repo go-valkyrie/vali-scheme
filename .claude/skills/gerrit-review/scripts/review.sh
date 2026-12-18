@@ -212,7 +212,7 @@ case "$cmd" in
     shape=$(node "$here/shape.mjs" "$file") || die "couldn't read the summary's Markdown (shape.mjs failed)"
     [ -z "$shape" ] || die "the summary doesn't follow the review format: $shape"
     echo "The answer is complete: vote $(jq '.codeReview' "$file"), $(jq '.comments | length' "$file") comments."
-    echo "Nothing more to do: there is no submit step. This file is the answer as it is."
+    echo "This file is the answer as it is. Post it with post.sh only if whoever asked for the review told you to."
     ;;
 
   "" | -h | --help | help)
