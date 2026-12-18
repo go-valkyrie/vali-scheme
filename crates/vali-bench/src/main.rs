@@ -8,6 +8,10 @@
 //!   feature, runs each once and writes the runtime's exact counts to
 //!   `DIR/counts.tsv`: they do not change from run to run, so a change in
 //!   them is the program's, not the machine's.
+//! - `vali-bench calibrate [PRIMITIVE...]` measures the cost table
+//!   (ADR 0026 #8): how long a unit of fuel takes in the benchmarks, run
+//!   metered, and how long each extra unit a primitive charges on a large
+//!   input takes against that, 1 when calibrated (`calibrate`).
 //! - `vali-bench compare OLD NEW` prints both side by side: counts with
 //!   their exact change, times flagged only when each median lies outside
 //!   the other's range of runs.
@@ -332,18 +336,22 @@ fn compare(old: &Path, new: &Path) -> Result<(), String> {
     Ok(())
 }
 
+mod calibrate;
+
 fn main() -> ExitCode {
     vali_stdlib::install();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.split_first() {
         Some((command, rest)) if command == "time" => time_all(rest),
         Some((command, rest)) if command == "count" => count_all(rest),
+        Some((command, rest)) if command == "calibrate" => calibrate::calibrate(rest),
         Some((command, [old, new])) if command == "compare" => {
             compare(Path::new(old), Path::new(new))
         }
         _ => Err(
             "usage: vali-bench time [--runs N] [--all-strategies] [--out DIR] [NAME...]\n\
                   \x20      vali-bench count [--out DIR] [NAME...]\n\
+                  \x20      vali-bench calibrate [PRIMITIVE...]\n\
                   \x20      vali-bench compare OLD-DIR NEW-DIR"
                 .to_owned(),
         ),

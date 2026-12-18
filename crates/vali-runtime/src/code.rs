@@ -48,6 +48,9 @@ pub struct Code<S: Strategy> {
     /// frames: a point in its marker stub, which debuggers name after it
     /// (ADR 0004 #6).
     pub(crate) stub: u64,
+    /// For a primitive whose work grows with its arguments, what it costs
+    /// beyond the base unit (`costs`).
+    pub(crate) cost: Option<crate::costs::CostFn<S>>,
 }
 
 pub(crate) enum Kind<S: Strategy> {
@@ -129,6 +132,7 @@ impl<S: Strategy> Code<S> {
             kind: UnsafeCell::new(kind),
             calls: AtomicU32::new(0),
             stub: crate::trampoline::resume(),
+            cost: None,
         }
     }
 
@@ -488,6 +492,7 @@ impl<S: Strategy> Loaded<S> {
                         stub: stubs
                             .as_ref()
                             .map_or_else(crate::trampoline::resume, |s| s.resume(i)),
+                        cost: None,
                     }
                 })
                 .collect();

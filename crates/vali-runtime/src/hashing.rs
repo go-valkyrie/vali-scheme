@@ -40,7 +40,7 @@ use crate::value::Value;
 use crate::vm::wrong_type;
 
 /// How many objects `equal-hash` looks at in one structure.
-const NODE_BUDGET: usize = 128;
+pub(crate) const NODE_BUDGET: usize = 128;
 
 /// Hashes are 60 bits, so they are always non-negative fixnums.
 const MASK: u64 = (1 << 60) - 1;
