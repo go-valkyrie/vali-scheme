@@ -166,11 +166,11 @@ fn errors_name_the_procedure_and_argument() {
     assert!(
         error("(both (make-counter 1) 2)").contains("both: argument 2: expected counter, got 2")
     );
-    // A panic is an error, and the isolate goes on.
-    assert!(error("(boom)").contains("boom: panicked: kaboom"));
-    assert_eq!(
-        run("(guard (e (#t (counter-value (make-counter 7)))) (boom))").as_deref(),
-        Ok("7")
+    // A panic poisons the isolate: no guard sees it (ADR 0026 #18).
+    assert!(error("(boom)").contains("the isolate is poisoned: boom: panicked: kaboom"));
+    assert!(
+        error("(guard (e (#t (counter-value (make-counter 7)))) (boom))")
+            .contains("the isolate is poisoned: boom: panicked: kaboom")
     );
 }
 
@@ -309,6 +309,7 @@ impl Greeter {
 
     #[scheme(expansion_safe, version = 2)]
     fn shout(text: &str) -> String {
+        assert!(text != "panic", "shout panicked");
         text.to_uppercase()
     }
 
@@ -361,14 +362,15 @@ fn the_macros_write_the_bridges() {
     );
     let error = run("(define g (make-greeter \"x\")) (helper g)").unwrap_err();
     assert!(error.contains("helper"), "{error}");
-    // A panic converting an argument after the receiver is borrowed releases
-    // the borrow: the greeter is usable afterwards.
-    assert_eq!(
-        run("(define g (make-greeter \"ab\"))
+    // A panic converting an argument, after the receiver is borrowed,
+    // poisons the isolate as any panic in a bridge does (ADR 0026 #18).
+    let error = run("(define g (make-greeter \"ab\"))
              (guard (e (#t #f)) (greeter-repeat! g #f))
              (greeter-repeat! g 2)")
-        .as_deref(),
-        Ok("4")
+    .unwrap_err();
+    assert!(
+        error.contains("the isolate is poisoned: greeter-repeat!: panicked: touchy about #f"),
+        "{error}"
     );
 }
 
@@ -388,6 +390,46 @@ impl Loader for Greeters {
             )
         }))
     }
+}
+
+/// A bridge that panics while `eval` expands a macro poisons the isolate
+/// `eval` runs in: no `guard` sees it, and the call's poll unwinds with it
+/// (ADR 0026 #18).
+#[test]
+fn a_panic_in_a_macro_eval_expands_poisons_the_isolate() {
+    let program = vali_compiler::compile_program(
+        "(import (scheme base) (scheme eval) (test greeters))
+         (define (expand text)
+           (guard (e (#t 'caught))
+             (eval (list 'let-syntax
+                         (list (list 'm (list 'lambda '(stx) (list 'shout text) '(syntax 1))))
+                         '(m))
+                   (environment '(scheme base) '(test greeters)))))",
+        &Identity::new("main"),
+        &Greeters,
+    )
+    .unwrap();
+    let isolate = vali_runtime::Isolate::<PreciseHeadered>::new(&HeapConfig::default());
+    let expand = isolate
+        .with(|cx| {
+            cx.install_primitives()?;
+            let id = vali_compiler::load(cx, program)?;
+            cx.run(id)?;
+            Ok(cx.variable(id, "expand").unwrap())
+        })
+        .unwrap();
+    let expand = |text: &str| {
+        let text = isolate.with(|cx| cx.string(text)).unwrap();
+        pollster::block_on(isolate.callable(&expand).call([text]))
+    };
+    assert_eq!(expand("ok").unwrap().as_fixnum(), Some(1));
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| expand("panic")))
+        .expect_err("the call unwinds");
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"shout panicked"));
+    assert_eq!(
+        isolate.with(|_| Ok(())).unwrap_err(),
+        Error::Poisoned("shout: panicked: shout panicked".into())
+    );
 }
 
 #[test]

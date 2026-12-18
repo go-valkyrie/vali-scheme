@@ -137,6 +137,11 @@ impl Paused {
         std::task::Poll::Ready(())
     }
 
+    /// The bridge whose future the run waits on, if it waits on one.
+    pub(crate) fn bridge(&self) -> Option<&str> {
+        self.awaiting.as_ref().map(|a| &*a.bridge)
+    }
+
     /// Whether the run waits on a future that has not resolved.
     pub(crate) fn waiting(&self) -> bool {
         self.awaiting.as_ref().is_some_and(|a| a.future.is_some())
@@ -202,4 +207,18 @@ pub enum Run {
     Returned(crate::Handle),
     /// It paused, out of fuel or waiting on an async bridge's future.
     Paused(Paused),
+}
+
+/// A panic that poisoned an isolate ([`Cx::take_panic`](crate::Cx::take_panic)).
+#[doc(hidden)]
+pub struct Panic {
+    /// The bridge or primitive that panicked, and what it said.
+    pub(crate) what: String,
+    pub(crate) payload: Box<dyn std::any::Any + Send>,
+}
+
+impl std::fmt::Debug for Panic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Panic").field("what", &self.what).finish()
+    }
 }

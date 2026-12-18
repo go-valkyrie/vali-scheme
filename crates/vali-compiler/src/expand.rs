@@ -608,6 +608,14 @@ impl Expander {
         }
     }
 
+    /// The panic of a bridge a macro called, if one ended the last unit's
+    /// expansion: it poisoned the isolate the macro ran in.
+    pub(crate) fn take_panic(&mut self) -> Option<vali_runtime::Panic> {
+        self.phases
+            .iter_mut()
+            .find_map(|phase| phase.cx.take_panic())
+    }
+
     pub(crate) fn add_native(
         &mut self,
         identity: &str,

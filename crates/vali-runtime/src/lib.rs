@@ -74,7 +74,7 @@ pub use runtime::Tokio;
 pub use runtime::{Runtime, Smol};
 pub use rust_objects::RustObject;
 pub use strategy::{Allocate, References, Space, Strategy};
-pub use task::{Paused, Run};
+pub use task::{Panic, Paused, Run};
 pub use vali_macros::{bridge, object};
 pub use value::Value;
 pub use vm::Exported;

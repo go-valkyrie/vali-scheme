@@ -81,6 +81,13 @@ fn library() -> NativeLibrary {
                 });
             },
         )
+        .function("boom", || -> i64 { panic!("kaboom") })
+        .function("panic-later", || {
+            Answer::<i64>::later(async {
+                yield_once().await;
+                panic!("later kaboom")
+            })
+        })
         .function("keep-context", |context: CallContext| {
             *KEPT.lock().unwrap() = Some(context);
         })
@@ -138,6 +145,8 @@ const PROGRAM: &str = r#"(import (scheme base) (scheme write) (test async))
 (define (ready-laters n acc)
   (if (= n 0) acc (ready-laters (- n 1) (+ acc (maybe-later #f 1)))))
 (define (spin-elsewhere n) (+ 1 (elsewhere spin n)))
+(define (guarded-boom) (guard (e (#t (quote caught))) (+ 1 (boom))))
+(define (guarded-panic-later) (guard (e (#t (quote caught))) (+ 1 (panic-later))))
 "#;
 
 /// An isolate with `PROGRAM` loaded and run, metered.
@@ -725,4 +734,129 @@ fn a_bare_context_links_any_library() {
     let mut cx = Cx::<PreciseHeadered>::new(&HeapConfig::default());
     cx.install_primitives().unwrap();
     vali_compiler::load(&mut cx, program).unwrap();
+}
+
+/// Drives `call`, which must panic, and gives what the panic said.
+fn panics<T: std::fmt::Debug>(call: impl Future<Output = T> + Unpin) -> String {
+    let outcome =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pollster::block_on(call)));
+    let panic = outcome.expect_err("the call panicked");
+    panic
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_default()
+}
+
+/// A bridge's panic poisons the isolate: no `guard` sees it, the `Call`'s
+/// poll unwinds with it, and the isolate refuses everything after, calls
+/// paused before it included (ADR 0026 #18).
+fn a_panic_poisons<S: Strategy>(name: &str, said: &str, bridge: &str) {
+    let (isolate, id) = program::<S>();
+    // A call waiting on a future when the panic comes.
+    let deep = procedure(&isolate, id, "deep");
+    let plus = procedure(&isolate, id, "plus-later");
+    let mut waiting = deep.call([int(3)]);
+    let mut task = Context::from_waker(Waker::noop());
+    assert!(Pin::new(&mut waiting).poll(&mut task).is_pending());
+
+    assert_eq!(panics(procedure(&isolate, id, name).call([])), said);
+    let what = format!("{bridge}: panicked: {said}");
+    assert_eq!(
+        isolate.with(|_| Ok(())).unwrap_err(),
+        Error::Poisoned(what.clone())
+    );
+    let fresh = pollster::block_on(plus.call([int(1)]));
+    assert!(
+        matches!(fresh, Err(Stopped::Failed(Error::Poisoned(ref w))) if *w == what),
+        "{fresh:?}"
+    );
+    let paused = pollster::block_on(waiting);
+    assert!(
+        matches!(paused, Err(Stopped::Failed(Error::Poisoned(_)))),
+        "{paused:?}"
+    );
+}
+
+fn sync_panic<S: Strategy>() {
+    a_panic_poisons::<S>("guarded-boom", "kaboom", "boom");
+}
+
+fn future_panic<S: Strategy>() {
+    a_panic_poisons::<S>("guarded-panic-later", "later kaboom", "panic-later");
+}
+
+#[test]
+fn a_bridge_panic_poisons_the_isolate() {
+    under_every_strategy!(sync_panic);
+}
+
+#[test]
+fn a_panic_in_a_bridge_future_poisons_the_isolate() {
+    under_every_strategy!(future_panic);
+}
+
+/// On Tokio, a spawned call that panics is a `JoinError` that says so, and
+/// the isolate is poisoned (ADR 0026 #18).
+#[test]
+fn a_spawned_call_that_panics_is_a_join_error() {
+    let (isolate, go) = napping::<Tokio>(
+        NativeLibrary::new(&["test", "runtime"])
+            .function("nap", |_ms: u64| -> i64 { panic!("nap time") }),
+    )
+    .unwrap();
+    let tokio = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+    let call = isolate.callable(&go).call([]);
+    let joined = tokio.block_on(async { tokio::spawn(call).await });
+    assert!(joined.unwrap_err().is_panic());
+    assert_eq!(
+        isolate.with(|_| Ok(())).unwrap_err(),
+        Error::Poisoned("nap: panicked: nap time".to_owned())
+    );
+}
+
+/// A panic in a closure passed to `with` poisons the isolate, saying so.
+#[test]
+fn a_panic_in_with_poisons_the_isolate_as_with() {
+    let (isolate, _) = program::<PreciseHeadered>();
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        isolate.with(|_| -> Result<(), Error> { panic!("host bug") })
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(
+        isolate.with(|_| Ok(())).unwrap_err(),
+        Error::Poisoned("a closure passed to `with` panicked: host bug".to_owned())
+    );
+}
+
+/// A value whose conversion panics.
+struct Explosive;
+
+// SAFETY: it never returns a value.
+unsafe impl vali_runtime::bridge::IntoScheme for Explosive {
+    fn into_scheme(
+        self,
+        _: &mut dyn vali_runtime::bridge::Context,
+    ) -> Result<vali_runtime::Value, Error> {
+        panic!("explosive argument")
+    }
+}
+
+/// A panic converting a call's arguments, under the isolate's lock, poisons
+/// it too, and the lock is still entered to say so.
+#[test]
+fn a_panic_under_the_lock_poisons_the_isolate() {
+    let (isolate, id) = program::<PreciseHeadered>();
+    let plus = isolate
+        .with(|cx| Ok(cx.variable(id, "plus-later").expect("defined")))
+        .unwrap();
+    let plus = isolate.function_of::<(Explosive,), i64>(&plus).unwrap();
+    assert_eq!(panics(plus.call((Explosive,))), "explosive argument");
+    assert_eq!(
+        isolate.with(|_| Ok(())).unwrap_err(),
+        Error::Poisoned("a call panicked: explosive argument".to_owned())
+    );
 }

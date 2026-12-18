@@ -184,7 +184,16 @@ fn eval_prepare<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Er
         .map_err(|_| Error::scheme("eval: the isolate's evaluator is not Vali's"))?;
     let mut libraries = Vec::new();
     let thunk = prepare(cx, &mut evaluator, expr, environment, &mut libraries);
+    // A bridge that panicked in a macro poisons this isolate as one called
+    // here does, and no code sees a condition for it (ADR 0026 #18).
+    let panic = match &thunk {
+        Err(_) => evaluator.expander.take_panic(),
+        Ok(_) => None,
+    };
     cx.set_evaluator(Some(evaluator));
+    if let Some(panic) = panic {
+        return Err(cx.poison_with(panic));
+    }
     let prepared = thunk.and_then(|thunk| {
         let mut list = Handle::empty_list();
         for (identity, body) in libraries.iter().rev() {
