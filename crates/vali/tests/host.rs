@@ -4,7 +4,7 @@
 
 use vali::bridge::NativeLibrary;
 use vali::load::{Chain, Directory, Identity, Libraries};
-use vali::{CallOptions, Engine, Stopped};
+use vali::{CallOptions, Engine, Error, Stopped};
 
 #[vali::object]
 struct Counter {
@@ -162,4 +162,107 @@ fn one_error_for_compiling_and_running() {
     assert!(error.to_string().starts_with("program:1:"), "{error}");
     let error = go(&engine, "(import (scheme base)) (car 1)").unwrap_err();
     assert!(matches!(error, vali::Error::Scheme(_)), "{error:?}");
+}
+
+/// A writer that keeps what is written, shared with the test.
+#[derive(Clone, Default)]
+struct Shared(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Shared {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Shared {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+/// Output goes to the writers the engine is given as it is written, so it
+/// is there before the call ends; or, asked for, it waits in the isolate.
+#[test]
+fn output_goes_where_the_engine_says() {
+    let (out, err) = (Shared::default(), Shared::default());
+    let engine = Engine::builder()
+        .output({
+            let out = out.clone();
+            move || out.clone()
+        })
+        .error_output({
+            let err = err.clone();
+            move || err.clone()
+        })
+        .build();
+    let isolate = engine.isolate().unwrap();
+    let program = engine
+        .compile(
+            "(import (scheme base) (scheme write))
+             (display \"hello\")
+             (write-string \"oops\" (current-error-port))
+             (newline)",
+        )
+        .unwrap();
+    pollster::block_on(isolate.run(program).unwrap()).unwrap();
+    assert_eq!(out.text(), "hello\n");
+    assert_eq!(err.text(), "oops");
+    assert_eq!(isolate.with(|cx| Ok(cx.take_output())).unwrap(), "");
+
+    let engine = Engine::builder().buffered_output().build();
+    let isolate = engine.isolate().unwrap();
+    let program = engine
+        .compile("(import (scheme base) (scheme write)) (display 42)")
+        .unwrap();
+    pollster::block_on(isolate.run(program).unwrap()).unwrap();
+    assert_eq!(isolate.with(|cx| Ok(cx.take_output())).unwrap(), "42");
+}
+
+/// A writer that fails, to write or only to flush.
+struct Failing {
+    write: bool,
+}
+
+impl std::io::Write for Failing {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.write {
+            return Err(std::io::Error::other("write failed"));
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::other("flush failed"))
+    }
+}
+
+/// A writer's failure is an error where the code wrote, or flushed.
+#[test]
+fn a_writers_failure_is_a_scheme_error() {
+    for (write, code, message) in [
+        (true, "(write-string \"x\")", "write-string: write failed"),
+        (false, "(write-string \"x\") 1", ""),
+        (
+            false,
+            "(write-string \"x\") (flush-output-port)",
+            "flush-output-port: flush failed",
+        ),
+    ] {
+        let engine = Engine::builder().output(move || Failing { write }).build();
+        let isolate = engine.isolate().unwrap();
+        let program = engine
+            .compile(&format!("(import (scheme base)) {code}"))
+            .unwrap();
+        let said = match pollster::block_on(isolate.run(program).unwrap()).map_err(Error::from) {
+            Ok(_) => String::new(),
+            Err(Error::Scheme(e)) => e.message.clone(),
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!(said, message, "{code}");
+    }
 }
