@@ -1,6 +1,6 @@
 # 0028. The embedding API
 
-- **Status:** Accepted, partly built (#2 to #6)
+- **Status:** Accepted, partly built (#2 to #7)
 - **Date:** 2026-12-18
 - **Related:** 0001 (artifacts and the cache), 0008 (threading model), 0009 (capabilities and loaders), 0014 (diagnostics), 0016 (bridges), 0026 (async integration)
 
@@ -69,6 +69,8 @@ The work goes in this order: the engine and loaders, the error, then output.
 *As built (#2, #3, #5 and #6):* `vali::Engine` and its `Builder`, with `loader`, `shared_loader`, `cache`, `metered`, `heap`, `strategy`, `runtime` and `prebuilt(bool)`, for a host such as the CLI that honours `VALI_NO_PREBUILT`; the prebuilt libraries stay a process-wide choice, the first engine built with them installing them. `Engine::compile` and `compile_as` compile with the engine's loaders and cache; `Engine::isolate` makes a `vali::Isolate`, which derefs to the runtime's, now `vali::raw::Isolate`. `Isolate::run` loads a program and gives the `Call` of its body; the libraries it needs are still loaded and their bodies run as `run` returns, synchronously and unmetered, until loading is split so they can run in the call. `function` and `callable_named` take a `LibraryRef`: `"(app main)"`, parsed with the new `LibraryName::parse`, or its parts. `Libraries`, `Directory` and `Chain` are in `vali-compiler`, re-exported from `vali::load`; `Directory` is the CLI's search path, which the CLI now uses, and its `run` command goes through an engine. The REPL does not yet.
 
 *As built (#4):* `vali_syntax::Diagnostic` holds what `CompileError` did, a message, a span and a location, with `located` and the same `Display`; the compiler returns it, re-exported as `vali_compiler::Diagnostic` and `vali::diag::Diagnostic`. The runtime's `Error` gains `Compile(Box<Diagnostic>)`, boxed as `Scheme` is, and `From<Diagnostic>`, so `Engine::compile` returns `Error`. The lint framework's diagnostics (ADR 0022 #4), with a lint name, a level, several spans and a fix, are this type grown, not another. `eval` still raises what does not compile as a Scheme error with its message, as before.
+
+*As built (#7):* an output port can write through to any `Write`, `Port::output_writer`, which the file port now is, and `flush-output-port` flushes it. `Cx::set_console_output` and `set_console_error` make the console ports such ports. An isolate an engine makes writes to the process's standard output and error by default; `Builder::output` and `error_output` take a function that makes a writer for each isolate, and `buffered_output` keeps the old behaviour, for `Cx::take_output`. Each write reaches its writer under the isolate's lock. The CLI's `run` no longer copies buffered output out after the program ends. An isolate the runtime makes alone still buffers.
 
 ## Consequences
 

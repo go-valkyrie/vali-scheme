@@ -29,14 +29,23 @@ pub struct Port {
     input: bool,
     open: bool,
     data: Data,
-    /// The file an output port from [`Port::output_file`] writes through
+    /// What an output port from [`Port::output_writer`] writes through
     /// to, until it is closed.
-    sink: Option<std::fs::File>,
+    sink: Option<Sink>,
     /// Whether `read` has passed a `#!fold-case` directive, and no
     /// `#!no-fold-case` since: it folds what it reads next (R7RS 2.1).
     fold_case: bool,
     /// Where reading had got to when the readers were last charged.
     billed: usize,
+}
+
+/// What an output port writes through to.
+struct Sink(Box<dyn std::io::Write + Send>);
+
+impl std::fmt::Debug for Sink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sink")
+    }
 }
 
 #[derive(Debug)]
@@ -153,19 +162,26 @@ impl Port {
     /// textual or binary, until it is closed. A host that grants file
     /// access opens the file; the port does no checking of its own.
     pub fn output_file(file: std::fs::File, binary: bool) -> Port {
+        Port::output_writer(file, binary)
+    }
+
+    /// An output port that writes through to `writer` as it is written to,
+    /// textual or binary, until it is closed. Each write reaches `writer`
+    /// under the isolate's lock, so a writer that blocks holds the isolate
+    /// up as long.
+    pub fn output_writer(writer: impl std::io::Write + Send + 'static, binary: bool) -> Port {
         let mut port = if binary {
             Port::output_bytes()
         } else {
             Port::output_string()
         };
-        port.sink = Some(file);
+        port.sink = Some(Sink(Box::new(writer)));
         port
     }
 
-    /// Writes what is gathered through to the file, if the port has one.
+    /// Writes what is gathered through to the sink, if the port has one.
     fn drain(&mut self) -> Outcome<()> {
-        use std::io::Write;
-        let Some(file) = &mut self.sink else {
+        let Some(Sink(file)) = &mut self.sink else {
             return Ok(());
         };
         let written = match &mut self.data {
@@ -388,7 +404,10 @@ impl Port {
 
     fn flush(&mut self) -> Outcome<()> {
         if self.is_output_open() {
-            Ok(())
+            match &mut self.sink {
+                Some(Sink(sink)) => sink.flush().map_err(|e| e.to_string()),
+                None => Ok(()),
+            }
         } else {
             Err("expected an open output port".into())
         }
@@ -511,6 +530,26 @@ impl<S: Strategy> Cx<S> {
     /// took it.
     pub fn take_error_output(&mut self) -> String {
         self.take_console(Console::Error)
+    }
+
+    /// Makes what is written to the console output port, the default
+    /// current output port, go to `writer` as it is written, not wait for
+    /// the host to take it: the process's standard output, say.
+    pub fn set_console_output(
+        &mut self,
+        writer: impl std::io::Write + Send + 'static,
+    ) -> Result<(), Error> {
+        self.console_output = Some(self.object(Port::output_writer(writer, false))?);
+        Ok(())
+    }
+
+    /// As [`Cx::set_console_output`], for the console error port.
+    pub fn set_console_error(
+        &mut self,
+        writer: impl std::io::Write + Send + 'static,
+    ) -> Result<(), Error> {
+        self.console_error = Some(self.object(Port::output_writer(writer, false))?);
+        Ok(())
     }
 
     /// Gives the console input port, the default current input port, `text`
