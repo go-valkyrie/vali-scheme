@@ -4,6 +4,7 @@
 
 mod artifacts;
 mod async_bridges;
+mod async_eval;
 mod bridges;
 mod cache;
 mod calls;
