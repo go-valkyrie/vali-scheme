@@ -222,7 +222,7 @@ impl Expander {
         unit: usize,
         phase: usize,
     ) -> std::result::Result<(), vali_runtime::Error> {
-        let made = |e: CompileError| vali_runtime::Error::scheme(e.message);
+        let made = |e: Diagnostic| vali_runtime::Error::scheme(e.message);
         self.phase_isolate(phase).map_err(made)?;
         if self.phases[phase].units.contains(&unit) {
             return Ok(());
@@ -253,14 +253,14 @@ impl Expander {
     /// syntax procedures and the program's native libraries.
     pub(super) fn phase_isolate(&mut self, phase: usize) -> Result<&mut Cx<DeferredHeadered>> {
         if phase > MAX_PHASE {
-            return Err(CompileError {
+            return Err(Diagnostic {
                 message: format!("a transformer at phase {phase}, above {MAX_PHASE}"),
                 span: None,
                 location: None,
             });
         }
         while self.phases.len() <= phase {
-            let mut cx = phase::instance().map_err(|e| CompileError {
+            let mut cx = phase::instance().map_err(|e| Diagnostic {
                 message: format!("the expander's isolate: {e}"),
                 span: None,
                 location: None,

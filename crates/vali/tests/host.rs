@@ -146,3 +146,20 @@ fn loaders_chain() {
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(result, "(42 memory 10)");
 }
+
+/// Compiling and running fail with one error type, so `?` covers both; a
+/// compile error is `Error::Compile`, located in the source.
+#[test]
+fn one_error_for_compiling_and_running() {
+    fn go(engine: &Engine, source: &str) -> Result<(), vali::Error> {
+        let isolate = engine.isolate()?;
+        pollster::block_on(isolate.run(engine.compile(source)?)?)?;
+        Ok(())
+    }
+    let engine = Engine::new();
+    let error = go(&engine, "(import (scheme base)) (if)").unwrap_err();
+    assert!(matches!(error, vali::Error::Compile(_)), "{error:?}");
+    assert!(error.to_string().starts_with("program:1:"), "{error}");
+    let error = go(&engine, "(import (scheme base)) (car 1)").unwrap_err();
+    assert!(matches!(error, vali::Error::Scheme(_)), "{error:?}");
+}

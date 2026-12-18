@@ -212,7 +212,7 @@ fn decode_source(bytes: &[u8]) -> std::result::Result<Option<Digest>, vali_dist:
 /// a module validates it (`Cx::load_library` and the others), which is the
 /// check that guards the VM, so a second pass only costs time.
 pub(super) fn converted(ir: &vali_dist::Module) -> Result<Module> {
-    vali_bytecode::convert(ir).map_err(|e| CompileError {
+    vali_bytecode::convert(ir).map_err(|e| Diagnostic {
         message: format!("{}: {e}", ir.name),
         span: None,
         location: None,
@@ -231,7 +231,7 @@ fn whole(converted: Converted) -> Module {
 /// time as each is first called, unless `lazy` is false or eager conversion
 /// is asked for. As for [`converted`], loading validates the result.
 pub(super) fn converted_library(ir: &Arc<vali_dist::Module>, lazy: bool) -> Result<Converted> {
-    let failed = |e: vali_bytecode::ConvertError| CompileError {
+    let failed = |e: vali_bytecode::ConvertError| Diagnostic {
         message: format!("{}: {e}", ir.name),
         span: None,
         location: None,
@@ -508,7 +508,7 @@ impl Expander {
         if matches!(self.owner, Some(ContextOwner::Unit(u)) if u == unit) {
             self.finish_context()?;
         }
-        let fail = |message: String| CompileError {
+        let fail = |message: String| Diagnostic {
             message,
             span: None,
             location: None,
@@ -566,7 +566,7 @@ impl Expander {
             interface: u.interface.clone(),
             published: u.published.clone(),
         };
-        artifact::encode_library(&record, &identities).map_err(|message| CompileError {
+        artifact::encode_library(&record, &identities).map_err(|message| Diagnostic {
             message: format!("{}: {message}", u.identity),
             span: None,
             location: None,
@@ -618,7 +618,7 @@ impl Expander {
         own: bool,
         source: Option<Digest>,
     ) -> Result<Converted> {
-        let fail = |message: String| CompileError {
+        let fail = |message: String| Diagnostic {
             message: format!("{identity}: {message}"),
             span: None,
             location: None,

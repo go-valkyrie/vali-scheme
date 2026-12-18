@@ -13,21 +13,21 @@ use vali_syntax::{
     Exposed, Origin, Remap, ScopeContext, Span, Syntax, TooManyScopes, bound_identifier_eq,
 };
 
-use crate::CompileError;
+use crate::Diagnostic;
 use crate::expand::{RED_ZONE, STACK_GROWTH};
 
-type Result<T> = std::result::Result<T, CompileError>;
+type Result<T> = std::result::Result<T, Diagnostic>;
 
-fn error(message: impl Into<String>, span: Span) -> CompileError {
-    CompileError {
+fn error(message: impl Into<String>, span: Span) -> Diagnostic {
+    Diagnostic {
         message: message.into(),
         span: Some(span),
         location: None,
     }
 }
 
-fn too_many(e: vali_syntax::TooManyScopes) -> CompileError {
-    CompileError {
+fn too_many(e: vali_syntax::TooManyScopes) -> Diagnostic {
+    Diagnostic {
         message: e.to_string(),
         span: None,
         location: None,

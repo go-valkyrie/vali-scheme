@@ -10,12 +10,12 @@ use std::fmt;
 use vali_num::Number;
 use vali_syntax::{Datum, DatumKind, Span};
 
-use crate::CompileError;
+use crate::Diagnostic;
 
-type Result<T> = std::result::Result<T, CompileError>;
+type Result<T> = std::result::Result<T, Diagnostic>;
 
-fn error(message: impl Into<String>, span: Span) -> CompileError {
-    CompileError {
+fn error(message: impl Into<String>, span: Span) -> Diagnostic {
+    Diagnostic {
         message: message.into(),
         span: Some(span),
         location: None,
