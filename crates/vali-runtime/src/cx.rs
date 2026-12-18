@@ -119,6 +119,8 @@ pub struct Cx<S: Strategy> {
     /// The panic that poisoned it, caught where a Rust procedure was called,
     /// for the `Call` driving the run to unwind with from its poll.
     pub(crate) panic: Option<Box<dyn std::any::Any + Send>>,
+    /// How many tasks have become futures', for their ids.
+    pub(crate) future_tasks: u64,
     /// Calls made, the fuel used so far (ADR 0009).
     pub(crate) fuel_used: u64,
     /// What it has done, counted (the `counters` feature).
@@ -274,6 +276,7 @@ impl<S: Strategy> Cx<S> {
             running: false,
             poisoned: None,
             panic: None,
+            future_tasks: 0,
             fuel_used: 0,
             #[cfg(feature = "counters")]
             counters: crate::Counters::default(),
