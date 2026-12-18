@@ -22,7 +22,11 @@ use std::sync::Arc;
 use vali_bytecode::Arity;
 use vali_num::Number;
 
+pub use crate::answer::{Answer, Resume};
+pub use crate::task::{Deferred, Deliver};
+
 use crate::RustObject;
+use crate::call::{CallContext, DriveRef};
 use crate::cx::Cx;
 use crate::handle::{Error, Handle};
 use crate::rust_objects::{Borrow, ErasedObject};
@@ -126,6 +130,24 @@ pub trait Context {
     ///
     /// As `number`.
     unsafe fn written(&self, v: Value) -> String;
+    /// Whether `v`, a procedure, takes `argc` arguments; `None` if it is
+    /// not a procedure.
+    ///
+    /// # Safety
+    ///
+    /// As `number`.
+    unsafe fn procedure_accepts(&self, v: Value, argc: usize) -> Option<bool>;
+    /// Defers the bridge's answer to `future`: the run pauses at the call
+    /// until it resolves, and its output gives the call's result (ADR 0026
+    /// #14). What [`Answer::Later`] and [`Resume`] do; a bridge defers once.
+    #[doc(hidden)]
+    fn defer(&mut self, future: Deferred);
+    /// The call the bridge runs in, if a [`Call`](crate::Call) drives it.
+    #[doc(hidden)]
+    fn call_context(&self) -> Option<CallContext>;
+    /// The isolate the context is in, if it is in one.
+    #[doc(hidden)]
+    fn drive(&self) -> Option<DriveRef>;
 }
 
 /// Why a Rust object could not be borrowed.
@@ -252,6 +274,31 @@ impl<S: Strategy> Context for Cx<S> {
     unsafe fn written(&self, v: Value) -> String {
         Cx::written(self, v)
     }
+
+    unsafe fn procedure_accepts(&self, v: Value, argc: usize) -> Option<bool> {
+        // SAFETY: passed on to the caller.
+        unsafe { self.procedure_code(v) }
+            .ok()
+            .map(|code| code.arity.accepts(argc))
+    }
+
+    fn defer(&mut self, future: Deferred) {
+        if self.deferred.is_some() {
+            self.deferred_twice = true;
+        }
+        self.deferred = Some(future);
+    }
+
+    fn call_context(&self) -> Option<CallContext> {
+        Some(CallContext {
+            drive: self.drive.as_ref()?.upgrade()?,
+            account: Arc::clone(self.account.as_ref()?),
+        })
+    }
+
+    fn drive(&self) -> Option<DriveRef> {
+        Some(DriveRef(self.drive.as_ref()?.upgrade()?))
+    }
 }
 
 /// A Rust type a Scheme value converts to.
@@ -287,6 +334,9 @@ pub enum ParamKind {
     Optional,
     /// All the remaining arguments.
     Rest,
+    /// No argument: what the call gives, such as its
+    /// [`CallContext`] or a [`Resume`].
+    Context,
 }
 
 /// A parameter of a bridge: one argument converted through [`FromScheme`],
@@ -310,6 +360,20 @@ pub struct BadArg {
     position: usize,
     expected: &'static str,
     got: Value,
+    /// For a parameter that takes no argument, why it could not be made.
+    pub(crate) unavailable: Option<&'static str>,
+}
+
+impl BadArg {
+    /// A parameter that takes no argument could not be made: `why`.
+    pub(crate) fn unavailable(why: &'static str) -> BadArg {
+        BadArg {
+            position: 0,
+            expected: "",
+            got: Value::UNSPECIFIED,
+            unavailable: Some(why),
+        }
+    }
 }
 
 impl<T: FromScheme> Param for T {
@@ -323,6 +387,7 @@ impl<T: FromScheme> Param for T {
             position: *next,
             expected: T::EXPECTED,
             got: v,
+            unavailable: None,
         })
     }
 }
@@ -379,12 +444,16 @@ fn check_order(name: &str, kinds: &[ParamKind]) {
     let mut stage = ParamKind::Required;
     for (i, &kind) in kinds.iter().enumerate() {
         let rank = |k| match k {
-            ParamKind::Required => 0,
+            ParamKind::Required | ParamKind::Context => 0,
             ParamKind::Optional => 1,
             ParamKind::Rest => 2,
         };
+        // What takes no argument goes anywhere.
+        if kind == ParamKind::Context {
+            continue;
+        }
         let ok = if kind == ParamKind::Rest {
-            i + 1 == kinds.len()
+            kinds[i + 1..].iter().all(|&k| k == ParamKind::Context)
         } else {
             rank(kind) >= rank(stage)
         };
@@ -833,6 +902,7 @@ pub mod __private {
                             position: *next,
                             expected: T::NAME,
                             got: v,
+                            unavailable: None,
                         },
                     ),
                     BorrowError::Borrowed => {
@@ -921,19 +991,27 @@ impl NativeFunction {
     pub(crate) fn invoke(&self, cx: &mut dyn Context, args: &[Value]) -> Result<Value, Error> {
         match catch_unwind(AssertUnwindSafe(|| (self.call)(cx, args))) {
             Ok(Ok(v)) => Ok(v),
-            Ok(Err(Error::Scheme(mut e))) => {
-                if !e.message.starts_with(&*self.name) {
-                    e.message = format!("{}: {}", self.name, e.message);
-                }
-                Err(Error::Scheme(e))
-            }
-            Ok(Err(e)) => Err(Error::scheme(format!("{}: {e}", self.name))),
+            Ok(Err(e)) => Err(named(&self.name, e)),
             Err(panic) => Err(Error::scheme(format!(
                 "{}: panicked: {}",
                 self.name,
                 panic_message(&*panic)
             ))),
         }
+    }
+}
+
+/// `e`, raised by the bridge `name`, as its caller sees it: a message that
+/// starts with the name.
+pub(crate) fn named(name: &str, e: Error) -> Error {
+    match e {
+        Error::Scheme(mut e) => {
+            if !e.message.starts_with(name) {
+                e.message = format!("{name}: {}", e.message);
+            }
+            Error::Scheme(e)
+        }
+        e => Error::scheme(format!("{name}: {e}")),
     }
 }
 
@@ -948,6 +1026,9 @@ pub(crate) fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
 
 /// A conversion failure as an error.
 fn bad_arg(cx: &dyn Context, bad: BadArg) -> Error {
+    if let Some(why) = bad.unavailable {
+        return Error::scheme(why);
+    }
     // SAFETY: the value is one the bridge was called with.
     let got = unsafe { cx.written(bad.got) };
     Error::scheme(format!(
@@ -1121,6 +1202,7 @@ unsafe fn receiver(
                 position: 1,
                 expected: name,
                 got: v,
+                unavailable: None,
             },
         ),
         BorrowError::Borrowed => Error::scheme(format!("{name} is already borrowed")),

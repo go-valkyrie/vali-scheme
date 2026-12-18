@@ -1,0 +1,507 @@
+//! Async bridges (ADR 0026 #13 to #17): a bridge that answers later pauses
+//! the run at its call, wherever the call is, until its future resolves;
+//! errors raise at the call; a bridge calls Scheme back in its call's
+//! context, charging its account.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+
+use vali_compiler::{Identity, LibraryName, LoadError, Loader, Source, compile_program};
+use vali_runtime::bridge::{Answer, Resume};
+use vali_runtime::{
+    Call, CallContext, CallOptions, Callable, Cx, DeferredHeadered, DeferredSideCounts, Error,
+    Handle, HeapConfig, Isolate, NativeLibrary, NoCollection, PreciseHeadered, PreciseSideCounts,
+    SchemeFn, Stopped, Strategy,
+};
+
+/// A future that is pending once, waking itself, then ready: an await
+/// that really pauses.
+async fn yield_once() {
+    let mut yielded = false;
+    std::future::poll_fn(|task| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            task.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+/// The context a bridge kept past its call.
+static KEPT: Mutex<Option<CallContext>> = Mutex::new(None);
+
+fn library() -> NativeLibrary {
+    NativeLibrary::new(&["test", "async"])
+        .function("later", |x: i64| {
+            Answer::later(async move {
+                yield_once().await;
+                x
+            })
+        })
+        .function("maybe-later", |now: bool, x: i64| {
+            if now {
+                Answer::Now(x)
+            } else {
+                Answer::later(async move { x })
+            }
+        })
+        .function("fail-later", || {
+            Answer::<Result<i64, String>>::later(async {
+                yield_once().await;
+                Err("no luck".to_owned())
+            })
+        })
+        .function("resume-later", |x: i64, done: Resume<i64>| {
+            std::thread::spawn(move || done.resume::<String>(Ok(x)));
+        })
+        .function("drop-resume", |done: Resume<i64>| drop(done))
+        .function(
+            "twice",
+            |f: SchemeFn<(i64,), i64>, x: i64, context: CallContext| {
+                Answer::later(async move {
+                    let once = f.call_in(&context, (x,)).await?;
+                    let twice = f.call_in(&context, (once,)).await?;
+                    Ok::<i64, Error>(twice)
+                })
+            },
+        )
+        .function("keep-context", |context: CallContext| {
+            *KEPT.lock().unwrap() = Some(context);
+        })
+        .function("call-kept", |f: Callable| {
+            Answer::later(async move {
+                let kept = KEPT.lock().unwrap().take().expect("kept");
+                match f.call_in(&kept, []).await {
+                    Err(Stopped::Failed(Error::CallClosed)) => "closed".to_owned(),
+                    other => format!("{other:?}"),
+                }
+            })
+        })
+}
+
+/// Serves `(test async)` as a native library.
+struct Async;
+
+impl Loader for Async {
+    fn load(
+        &self,
+        name: &LibraryName,
+        _importer: Option<&Identity>,
+    ) -> Result<Option<Source>, LoadError> {
+        Ok((name.to_string() == "(test async)")
+            .then(|| Source::native(Identity::new("native:test/async"), Arc::new(library()))))
+    }
+}
+
+const PROGRAM: &str = r#"(import (scheme base) (scheme write) (test async))
+(define (plus-later x) (+ 1 (later x)))
+(define (tail-later x) (later x))
+(define (deep n) (if (= n 0) (later 0) (+ 1 (deep (- n 1)))))
+(define (caught thunk)
+  (guard (e ((error-object? e) (error-object-message e)) (#t e))
+    (thunk)))
+(define (fail-caught) (caught (lambda () (+ 1 (fail-later)))))
+(define (fail-caught-tail) (caught fail-later))
+(define p (make-parameter 1))
+(define (parameterized) (parameterize ((p 2)) (later 0) (p)))
+(define (wound)
+  (let ((log '()))
+    (dynamic-wind
+      (lambda () (set! log (cons 'in log)))
+      (lambda () (later 0))
+      (lambda () (set! log (cons 'out log))))
+    log))
+(define (resumed x) (+ 1 (resume-later x)))
+(define (dropped) (caught drop-resume))
+(define (spin n) (let loop ((i 0)) (if (< i n) (loop (+ i 1)) i)))
+(define (spin-twice n) (+ 1 (twice spin n)))
+(define (doubled x) (twice (lambda (y) (* 2 y)) x))
+(define (keep) (keep-context) 'kept)
+(define (use-kept) (call-kept (lambda () 1)))
+(define (laters n acc) (if (= n 0) acc (laters (- n 1) (+ acc (later 1)))))
+"#;
+
+/// An isolate with `PROGRAM` loaded and run, metered.
+fn program<S: Strategy>() -> (Isolate<S>, vali_runtime::ModuleId) {
+    let program = compile_program(PROGRAM, &Identity::new("async"), &Async)
+        .unwrap_or_else(|e| panic!("{}", e.message));
+    let isolate = Isolate::<S>::new(&HeapConfig {
+        metered: true,
+        ..Default::default()
+    });
+    let (id, body) = isolate
+        .with(|cx| {
+            cx.install_primitives()?;
+            let id = vali_compiler::load(cx, program)?;
+            Ok((id, cx.module_body(id)?))
+        })
+        .unwrap();
+    pollster::block_on(isolate.callable(&body).call([])).unwrap();
+    (isolate, id)
+}
+
+/// The procedure `name` of `PROGRAM`.
+fn procedure<S: Strategy>(
+    isolate: &Isolate<S>,
+    id: vali_runtime::ModuleId,
+    name: &str,
+) -> Callable {
+    let procedure = isolate
+        .with(|cx| Ok(cx.variable(id, name).expect("defined")))
+        .unwrap();
+    isolate.callable(&procedure)
+}
+
+/// Drives `call` to completion, collecting garbage at every pause, so the
+/// parked task's frames must keep what they hold. Returns its output and
+/// how many polls returned `Pending`.
+fn drive<S: Strategy, T>(
+    isolate: &Isolate<S>,
+    mut call: impl Future<Output = T> + Unpin,
+) -> (T, usize) {
+    let mut task = Context::from_waker(Waker::noop());
+    let mut pending = 0;
+    loop {
+        if let Poll::Ready(output) = Pin::new(&mut call).poll(&mut task) {
+            return (output, pending);
+        }
+        pending += 1;
+        isolate
+            .with(|cx| {
+                cx.collect_garbage();
+                Ok(())
+            })
+            .unwrap();
+        std::thread::yield_now();
+    }
+}
+
+fn int(n: i64) -> Handle {
+    Handle::fixnum(n).unwrap()
+}
+
+/// Runs `name` with `args` to its value, written.
+fn written<S: Strategy>(
+    isolate: &Isolate<S>,
+    id: vali_runtime::ModuleId,
+    name: &str,
+    args: Vec<Handle>,
+) -> String {
+    let (value, _) = drive(isolate, procedure(isolate, id, name).call(args));
+    let value = value.unwrap_or_else(|e| panic!("{name}: {e}"));
+    isolate.with(|cx| cx.write_string(&value)).unwrap()
+}
+
+macro_rules! under_every_strategy {
+    ($f:ident) => {
+        $f::<NoCollection>();
+        $f::<DeferredHeadered>();
+        $f::<DeferredSideCounts>();
+        $f::<PreciseHeadered>();
+        $f::<PreciseSideCounts>();
+    };
+}
+
+/// An await in an ordinary call, in a tail call, deep in the stack, and in
+/// a loop, each delivering the future's output as the call's result
+/// (ADR 0026 #19 and #20).
+fn awaits_anywhere<S: Strategy>() {
+    let (isolate, id) = program::<S>();
+    let plus = procedure(&isolate, id, "plus-later");
+    let (value, pending) = drive(&isolate, plus.call([int(41)]));
+    assert_eq!(value.unwrap().as_fixnum(), Some(42));
+    assert_eq!(pending, 1, "the future was pending once");
+    assert_eq!(written(&isolate, id, "tail-later", vec![int(7)]), "7");
+    assert_eq!(written(&isolate, id, "deep", vec![int(200)]), "200");
+    assert_eq!(written(&isolate, id, "laters", vec![int(50), int(0)]), "50");
+    assert_eq!(isolate.with(|cx| Ok(cx.paused_runs())).unwrap(), 0);
+}
+
+#[test]
+fn an_await_delivers_its_result_wherever_the_call_is() {
+    under_every_strategy!(awaits_anywhere);
+}
+
+/// The host calls an async bridge itself: the run is the bridge's call.
+fn host_awaits<S: Strategy>() {
+    let (isolate, id) = program::<S>();
+    let later = isolate
+        .with(|cx| cx.exported_procedure(&["test", "async"], "later"))
+        .unwrap();
+    let (value, pending) = drive(&isolate, isolate.callable(&later).call([int(5)]));
+    assert_eq!(value.unwrap().as_fixnum(), Some(5));
+    assert_eq!(pending, 1);
+    let maybe = isolate
+        .with(|cx| cx.exported_procedure(&["test", "async"], "maybe-later"))
+        .unwrap();
+    let maybe = isolate.function_of::<(bool, i64), i64>(&maybe).unwrap();
+    assert_eq!(drive(&isolate, maybe.call((true, 1))).0.unwrap(), 1);
+    assert_eq!(drive(&isolate, maybe.call((false, 2))).0.unwrap(), 2);
+    let _ = id;
+}
+
+#[test]
+fn a_host_awaits_an_async_bridge_it_calls() {
+    under_every_strategy!(host_awaits);
+}
+
+/// An error the future resolves to raises at the call, naming the bridge,
+/// so a `guard` around it catches it, in an ordinary call and a tail call
+/// (ADR 0026 #14).
+fn errors_raise<S: Strategy>() {
+    let (isolate, id) = program::<S>();
+    assert_eq!(
+        written(&isolate, id, "fail-caught", vec![]),
+        "\"fail-later: no luck\""
+    );
+    assert_eq!(
+        written(&isolate, id, "fail-caught-tail", vec![]),
+        "\"fail-later: no luck\""
+    );
+    let fail = isolate
+        .with(|cx| cx.exported_procedure(&["test", "async"], "fail-later"))
+        .unwrap();
+    match drive(&isolate, isolate.callable(&fail).call([])).0 {
+        Err(Stopped::Failed(e)) => assert_eq!(e.to_string(), "fail-later: no luck"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn an_error_from_the_future_raises_at_the_call() {
+    under_every_strategy!(errors_raise);
+}
+
+/// A pause keeps the task's dynamic state: a parameterization, and
+/// `dynamic-wind`'s, whose thunks do not run at the pause (ADR 0026 #20).
+fn dynamic_state<S: Strategy>() {
+    let (isolate, id) = program::<S>();
+    assert_eq!(written(&isolate, id, "parameterized", vec![]), "2");
+    assert_eq!(written(&isolate, id, "wound", vec![]), "(out in)");
+}
+
+#[test]
+fn a_pause_keeps_the_dynamic_state() {
+    under_every_strategy!(dynamic_state);
+}
+
+/// A `Resume` answers from another thread; dropped unresumed, it raises
+/// (ADR 0026 #16).
+fn resumed<S: Strategy>() {
+    let (isolate, id) = program::<S>();
+    assert_eq!(written(&isolate, id, "resumed", vec![int(9)]), "10");
+    assert_eq!(
+        written(&isolate, id, "dropped", vec![]),
+        "\"drop-resume: dropped its Resume without resuming it\""
+    );
+}
+
+#[test]
+fn a_resume_answers_from_another_thread() {
+    under_every_strategy!(resumed);
+}
+
+/// A bridge calls Scheme back in its call's context (ADR 0026 #15).
+fn calls_back<S: Strategy>() {
+    let (isolate, id) = program::<S>();
+    assert_eq!(written(&isolate, id, "doubled", vec![int(5)]), "20");
+}
+
+#[test]
+fn a_bridge_calls_scheme_back_in_its_call() {
+    under_every_strategy!(calls_back);
+}
+
+/// The calls a bridge makes in its call's context charge its fuel: out of
+/// it, the call the host made stops, and refuelled, it goes on where the
+/// callback stopped (ADR 0026 #15).
+#[test]
+fn a_callback_charges_the_call_it_continues() {
+    let (isolate, id) = program::<DeferredHeadered>();
+    let spin = procedure(&isolate, id, "spin-twice");
+    let whole = drive(&isolate, spin.call([int(3000)])).0.unwrap();
+    assert_eq!(whole.as_fixnum(), Some(3001));
+    let options = CallOptions {
+        fuel: Some(1000),
+        ..Default::default()
+    };
+    let mut call: Call = spin.call_with([int(3000)], options);
+    let mut handed = 0;
+    let value = loop {
+        match drive(&isolate, call).0 {
+            Ok(value) => break value,
+            Err(Stopped::OutOfFuel(back)) => {
+                handed += 1;
+                assert!(back.fuel_used().unwrap() > 1000 * handed);
+                call = back;
+                call.add_fuel(1000);
+            }
+            Err(Stopped::Failed(e)) => panic!("{e}"),
+        }
+    };
+    assert_eq!(value.as_fixnum(), Some(3001));
+    // Two spins of 3,000 iterations, a unit each, and a few entries.
+    assert!((6..=7).contains(&handed), "{handed}");
+    assert_eq!(isolate.with(|cx| Ok(cx.paused_runs())).unwrap(), 0);
+}
+
+/// A context kept past its call no longer runs calls: they fail (ADR 0026
+/// #15).
+#[test]
+fn a_context_kept_past_its_call_is_closed() {
+    let (isolate, id) = program::<PreciseHeadered>();
+    assert_eq!(written(&isolate, id, "keep", vec![]), "kept");
+    assert_eq!(written(&isolate, id, "use-kept", vec![]), "\"closed\"");
+}
+
+/// A synchronous call cannot pause: an async bridge raises there, and so
+/// does a bridge that needs the call's context (ADR 0026 #17).
+#[test]
+fn a_synchronous_call_cannot_await() {
+    let (isolate, id) = program::<PreciseHeadered>();
+    isolate
+        .with(|cx: &mut Cx<PreciseHeadered>| {
+            let plus = cx.variable(id, "plus-later").expect("defined");
+            let error = cx.call(&plus, &[int(1)]).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("later: an async bridge cannot run here"),
+                "{error}"
+            );
+            let doubled = cx.variable(id, "doubled").expect("defined");
+            let error = cx.call(&doubled, &[int(1)]).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("twice: a CallContext parameter needs a call"),
+                "{error}"
+            );
+            // An answer given at once needs no pause.
+            let maybe = cx.exported_procedure(&["test", "async"], "maybe-later")?;
+            let value = cx.call(&maybe, &[Handle::boolean(true), int(3)])?;
+            assert_eq!(value.as_fixnum(), Some(3));
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Dropping a call that waits on a future discards its run, which the
+/// isolate tears down at its next entry (ADR 0026 #23).
+fn dropped_while_waiting<S: Strategy>() {
+    let (isolate, id) = program::<S>();
+    let deep = procedure(&isolate, id, "deep");
+    let mut call = deep.call([int(100)]);
+    let mut task = Context::from_waker(Waker::noop());
+    assert!(Pin::new(&mut call).poll(&mut task).is_pending());
+    assert_eq!(isolate.with(|cx| Ok(cx.paused_runs())).unwrap(), 1);
+    drop(call);
+    assert_eq!(isolate.with(|cx| Ok(cx.paused_runs())).unwrap(), 0);
+    // The isolate goes on.
+    assert_eq!(written(&isolate, id, "deep", vec![int(10)]), "10");
+}
+
+#[test]
+fn dropping_a_waiting_call_discards_its_run() {
+    under_every_strategy!(dropped_while_waiting);
+}
+
+/// Two calls waiting on futures interleave at their awaits.
+#[test]
+fn waiting_calls_interleave() {
+    let (isolate, id) = program::<PreciseSideCounts>();
+    let laters = procedure(&isolate, id, "laters");
+    let mut a = laters.call([int(20), int(0)]);
+    let mut b = laters.call([int(30), int(100)]);
+    let mut task = Context::from_waker(Waker::noop());
+    let (mut ra, mut rb) = (None, None);
+    while ra.is_none() || rb.is_none() {
+        if ra.is_none()
+            && let Poll::Ready(v) = Pin::new(&mut a).poll(&mut task)
+        {
+            ra = Some(v.unwrap());
+        }
+        if rb.is_none()
+            && let Poll::Ready(v) = Pin::new(&mut b).poll(&mut task)
+        {
+            rb = Some(v.unwrap());
+        }
+    }
+    assert_eq!(ra.unwrap().as_fixnum(), Some(20));
+    assert_eq!(rb.unwrap().as_fixnum(), Some(130));
+}
+
+/// A Rust object with async bridges, written with `#[bridge]`.
+#[vali_runtime::object]
+struct Store {
+    base: i64,
+}
+
+#[vali_runtime::bridge]
+impl Store {
+    #[scheme(name = "make-store")]
+    fn new(base: i64) -> Store {
+        Store { base }
+    }
+
+    /// The split form: the method borrows, its future does not.
+    #[scheme(name = "store-add")]
+    fn add(&self, x: i64) -> impl Future<Output = i64> + Send + use<> {
+        let base = self.base;
+        async move {
+            yield_once().await;
+            base + x
+        }
+    }
+
+    #[scheme(name = "slow-length")]
+    async fn slow_length(text: String, _context: CallContext, more: Option<String>) -> usize {
+        yield_once().await;
+        text.len() + more.map_or(0, |m| m.len())
+    }
+}
+
+/// Serves `(test store)`.
+struct Stores;
+
+impl Loader for Stores {
+    fn load(
+        &self,
+        name: &LibraryName,
+        _importer: Option<&Identity>,
+    ) -> Result<Option<Source>, LoadError> {
+        Ok((name.to_string() == "(test store)").then(|| {
+            Source::native(
+                Identity::new("native:test/store"),
+                Arc::new(Store::bridge(NativeLibrary::new(&["test", "store"]))),
+            )
+        }))
+    }
+}
+
+/// `#[bridge]` writes async bridges: an `async fn`, and a method whose
+/// synchronous part borrows the object (ADR 0026 #13).
+#[test]
+fn the_bridge_macro_writes_async_bridges() {
+    let source = "(import (scheme base) (test store))
+                  (define (go)
+                    (let ((s (make-store 40)))
+                      (list (store-add s 2) (slow-length \"abc\") (slow-length \"ab\" \"cd\"))))";
+    let program = compile_program(source, &Identity::new("store"), &Stores)
+        .unwrap_or_else(|e| panic!("{}", e.message));
+    let isolate = Isolate::<PreciseHeadered>::new(&HeapConfig::default());
+    let id = isolate
+        .with(|cx| {
+            cx.install_primitives()?;
+            let id = vali_compiler::load(cx, program)?;
+            cx.run(id)?;
+            Ok(id)
+        })
+        .unwrap();
+    assert_eq!(written(&isolate, id, "go", vec![]), "(42 3 4)");
+}

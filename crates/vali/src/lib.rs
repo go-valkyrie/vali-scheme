@@ -43,8 +43,9 @@
 pub use vali_macros::{bridge, object};
 pub use vali_num::{Complex, Integer, Number, Rational};
 pub use vali_runtime::{
-    Call, CallOptions, Callable, Cx, DefaultStrategy, Error, Frame, Handle, HeapConfig, IntoArgs,
-    Isolate, Limit, OutOfMemory, Position, Runtime, SchemeError, SchemeFn, Smol, Stopped, Value,
+    Call, CallContext, CallOptions, Callable, Cx, DefaultStrategy, Error, Frame, Handle,
+    HeapConfig, IntoArgs, Isolate, Limit, OutOfMemory, Position, Runtime, SchemeError, SchemeFn,
+    Smol, Stopped, Value,
 };
 
 /// The Tokio runtime, with the `tokio` feature (ADR 0026 #2).
@@ -66,8 +67,8 @@ pub use vali_num as num;
 /// between Scheme values and Rust types, and Rust objects Scheme holds.
 pub mod bridge {
     pub use vali_runtime::bridge::{
-        BadArg, BorrowError, Bytes, Context, Eof, FromScheme, IntoFunction, IntoMethod, IntoScheme,
-        NativeFunction, NativeLibrary, Obj, Param, ParamKind, Rest, Vector,
+        Answer, BadArg, BorrowError, Bytes, Context, Eof, FromScheme, IntoFunction, IntoMethod,
+        IntoScheme, NativeFunction, NativeLibrary, Obj, Param, ParamKind, Rest, Resume, Vector,
     };
     pub use vali_runtime::{NativeFn, RustObject};
 }
