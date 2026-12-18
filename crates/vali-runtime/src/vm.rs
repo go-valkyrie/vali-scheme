@@ -1622,6 +1622,17 @@ impl<S: Strategy> Cx<S> {
     /// drives, with its deadline set (ADR 0026 #19).
     #[doc(hidden)]
     pub fn start(&mut self, procedure: &Handle, args: &[Handle]) -> Result<Run, Error> {
+        self.start_for(0, procedure, args)
+    }
+
+    /// As [`Cx::start`], for a run that works for the task `task` of its
+    /// call: 0 for the call's own, or the one whose bridge made it.
+    pub(crate) fn start_for(
+        &mut self,
+        task: u64,
+        procedure: &Handle,
+        args: &[Handle],
+    ) -> Result<Run, Error> {
         self.tear_down_closed();
         let procedure = self.get(procedure)?;
         let args = args
@@ -1631,6 +1642,7 @@ impl<S: Strategy> Cx<S> {
         // Every host call starts as the call's own task; a future's run
         // marks itself as it starts (ADR 0026 #25).
         self.task.id = 0;
+        self.task.works_for = task;
         self.task.closed = None;
         self.awaitable = true;
         let ran = self.run_vm(Some((procedure, &args)));
@@ -1813,6 +1825,7 @@ impl<S: Strategy> Cx<S> {
         // The task may be kept for the next run, which is no future's,
         // and has not paused.
         self.task.id = 0;
+        self.task.works_for = 0;
         self.task.closed = None;
         while let Some(catch) = self.task.catches.pop() {
             if S::PRECISE {

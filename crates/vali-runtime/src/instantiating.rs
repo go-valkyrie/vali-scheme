@@ -3,11 +3,14 @@
 //!
 //! `eval` registers a library before its body runs, so the libraries loaded
 //! after it can link to it, and the body may pause, out of fuel or at an
-//! async bridge. Until it returns, only the call evaluating it links to it:
-//! another call that imports it waits for its mark to clear, as the body
-//! returns or the run that ran it ends, then links to it or loads it afresh.
-//! The tasks of one call link to it at once, as a library body that awaits
-//! a future importing it needs.
+//! async bridge. Until it returns, only the task evaluating it links to it:
+//! another task that imports it, of another call or of the same one, waits
+//! for its mark to clear, as the body returns or the run that ran it ends,
+//! then links to it or loads it afresh (ADR 0027 #9). A callback a bridge
+//! makes with `call_in` works for the task the bridge runs in, so links to
+//! what that one does. So a task never sees a library half-defined, however
+//! its call's tasks interleave; a body that awaits a task importing its own
+//! library waits on itself.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -20,12 +23,14 @@ use crate::cx::Cx;
 use crate::strategy::Strategy;
 use crate::task::Closed;
 
-/// A library marked instantiating: the call evaluating it, and the calls
+/// A library marked instantiating: the task evaluating it, and the tasks
 /// waiting for it.
 pub(crate) struct Instantiating {
     /// The account of the call whose run registered it, `None` outside any
     /// call.
     owner: Option<Weak<Account>>,
+    /// The task of that call it was registered for (`Task::works_for`).
+    task: u64,
     waiting: Vec<Arc<Settled>>,
 }
 
@@ -87,14 +92,19 @@ impl Future for LibrarySettled {
 }
 
 impl<S: Strategy> Cx<S> {
-    /// Marks the library `identity` instantiating, by the running call.
+    /// Marks the library `identity` instantiating, by the running task.
     pub(crate) fn mark_instantiating(&mut self, identity: &str) {
         let owner = self.account.as_ref().map(Arc::downgrade);
+        let task = self.task.works_for;
         self.instantiating
             .entry(identity.into())
-            .and_modify(|i| i.owner = owner.clone())
+            .and_modify(|i| {
+                i.owner = owner.clone();
+                i.task = task;
+            })
             .or_insert(Instantiating {
                 owner,
+                task,
                 waiting: Vec::new(),
             });
     }
@@ -117,18 +127,21 @@ impl<S: Strategy> Cx<S> {
         }
     }
 
-    /// Whether the library `identity` is instantiating in another call
-    /// than the one running, which must not link to it yet: it waits for
-    /// it with [`library_settled`](Cx::library_settled) (ADR 0026 #29).
+    /// Whether the library `identity` is instantiating in another task
+    /// than the one running, of this call or another, which must not link
+    /// to it yet: it waits for it with
+    /// [`library_settled`](Cx::library_settled) (ADR 0026 #29, ADR 0027
+    /// #9).
     pub fn instantiating_elsewhere(&self, identity: &str) -> bool {
         let Some(instantiating) = self.instantiating.get(identity) else {
             return false;
         };
-        match (&instantiating.owner, &self.account) {
-            (None, None) => false,
-            (Some(owner), Some(account)) => !std::ptr::eq(owner.as_ptr(), Arc::as_ptr(account)),
-            _ => true,
-        }
+        let same_call = match (&instantiating.owner, &self.account) {
+            (None, None) => true,
+            (Some(owner), Some(account)) => std::ptr::eq(owner.as_ptr(), Arc::as_ptr(account)),
+            _ => false,
+        };
+        !same_call || instantiating.task != self.task.works_for
     }
 
     /// A future that resolves once the library `identity` no longer

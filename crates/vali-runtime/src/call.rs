@@ -83,6 +83,8 @@ pub(crate) enum Step {
     Start {
         procedure: Handle,
         args: CallArgs,
+        /// The task of the call it works for (`Task::works_for`).
+        task: u64,
     },
     Resume(Paused),
     /// Fail at the first poll: a call that could not be made.
@@ -344,6 +346,9 @@ impl CallState {
 pub struct CallContext {
     pub(crate) drive: Arc<dyn Drive>,
     pub(crate) account: Arc<Account>,
+    /// The task the bridge runs in, which calls made in its context work
+    /// for (`Task::works_for`).
+    pub(crate) task: u64,
 }
 
 impl fmt::Debug for CallContext {
@@ -506,6 +511,7 @@ impl<R: Runtime> Callable<R> {
             step: Exclusive::new(Some(Step::Start {
                 procedure: self.procedure.clone(),
                 args,
+                task: 0,
             })),
             account: Account::new(options),
             nested: false,
@@ -523,6 +529,7 @@ impl<R: Runtime> Callable<R> {
             Step::Start {
                 procedure: self.procedure.clone(),
                 args,
+                task: context.task,
             }
         } else {
             Step::Fail(Error::scheme(

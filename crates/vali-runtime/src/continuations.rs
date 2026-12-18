@@ -340,6 +340,7 @@ pub(crate) fn dynamic_table<S: Strategy>() -> Vec<(&'static str, Arity, NativeFn
 fn become_future_task<S: Strategy>(cx: &mut Cx<S>, _: &[Value]) -> Result<Value, Error> {
     cx.future_tasks += 1;
     cx.task.id = cx.future_tasks;
+    cx.task.works_for = cx.future_tasks;
     Ok(Value::UNSPECIFIED)
 }
 

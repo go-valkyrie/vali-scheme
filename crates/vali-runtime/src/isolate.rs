@@ -488,12 +488,16 @@ impl<S: Strategy> Shared<S> {
         cx.account = Some(Arc::clone(&account));
         let step = run.take();
         let ran = self.guarded(&mut cx, |cx| match step {
-            Step::Start { procedure, args } => {
+            Step::Start {
+                procedure,
+                args,
+                task,
+            } => {
                 let args = match args {
                     CallArgs::Handles(args) => Ok(args),
                     CallArgs::Rust(convert) => convert(&mut *cx),
                 };
-                args.and_then(|args| cx.start(&procedure, &args))
+                args.and_then(|args| cx.start_for(task, &procedure, &args))
             }
             Step::Resume(paused) => cx.resume(paused),
             Step::Fail(e) => Err(e),
