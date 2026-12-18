@@ -166,8 +166,26 @@ impl<S: Strategy, R: Runtime> Isolate<S, R> {
 
 impl<S: Strategy, R: Runtime> From<Cx<S>> for Isolate<S, R> {
     /// The isolate whose context `cx` is.
+    ///
+    /// # Panics
+    ///
+    /// If a native library registered in `cx` was built for another
+    /// runtime than `R` (ADR 0026 #3): a context in no isolate links one
+    /// unchecked, since it runs no futures, so it is checked here.
     fn from(mut cx: Cx<S>) -> Isolate<S, R> {
         let metered = cx.limits.metered;
+        let runtime = crate::runtime::RuntimeId::of::<R>();
+        for (identity, library) in &cx.native_libraries {
+            if let Some(built) = library.runtime().filter(|&built| built != runtime) {
+                panic!(
+                    "the native library {identity} was built for the {} runtime, \
+                     and the isolate runs on {}",
+                    built.name(),
+                    runtime.name()
+                );
+            }
+        }
+        cx.runtime = Some(runtime);
         let fuel_used = cx.fuel_counter();
         Isolate {
             shared: Arc::new_cyclic(|shared: &std::sync::Weak<Shared<S>>| {

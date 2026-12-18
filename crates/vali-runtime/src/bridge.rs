@@ -29,6 +29,7 @@ use crate::RustObject;
 use crate::call::{CallContext, DriveRef};
 use crate::cx::Cx;
 use crate::handle::{Error, Handle};
+use crate::runtime::RuntimeId;
 use crate::rust_objects::{Borrow, ErasedObject};
 use crate::strategy::Strategy;
 use crate::value::Value;
@@ -148,6 +149,9 @@ pub trait Context {
     /// The isolate the context is in, if it is in one.
     #[doc(hidden)]
     fn drive(&self) -> Option<DriveRef>;
+    /// The runtime of the isolate the context is in, if it is in one.
+    #[doc(hidden)]
+    fn runtime(&self) -> Option<RuntimeId>;
 }
 
 /// Why a Rust object could not be borrowed.
@@ -299,6 +303,10 @@ impl<S: Strategy> Context for Cx<S> {
     fn drive(&self) -> Option<DriveRef> {
         Some(DriveRef(self.drive.as_ref()?.upgrade()?))
     }
+
+    fn runtime(&self) -> Option<RuntimeId> {
+        self.runtime
+    }
 }
 
 /// A Rust type a Scheme value converts to.
@@ -312,6 +320,14 @@ pub trait FromScheme: Sized {
     ///
     /// `v` must be a value the bridge was called with.
     unsafe fn from_scheme(cx: &mut dyn Context, v: Value) -> Option<Self>;
+
+    /// The runtime the type belongs to, if it belongs to one: a
+    /// `Callable<R>`'s. A bridge taking one is linked only into isolates on
+    /// that runtime.
+    #[doc(hidden)]
+    fn runtime() -> Option<RuntimeId> {
+        None
+    }
 }
 
 /// A Rust type that converts to a Scheme value.
@@ -351,6 +367,13 @@ pub trait Param: Sized {
     ///
     /// `args` must be the values the bridge was called with.
     unsafe fn take(cx: &mut dyn Context, args: &[Value], next: &mut usize) -> Result<Self, BadArg>;
+
+    /// The runtime the parameter belongs to, as for
+    /// [`FromScheme::runtime`].
+    #[doc(hidden)]
+    fn runtime() -> Option<RuntimeId> {
+        None
+    }
 }
 
 /// An argument that did not convert: its position, from 1, what it had to
@@ -379,6 +402,10 @@ impl BadArg {
 impl<T: FromScheme> Param for T {
     const KIND: ParamKind = ParamKind::Required;
 
+    fn runtime() -> Option<RuntimeId> {
+        T::runtime()
+    }
+
     unsafe fn take(cx: &mut dyn Context, args: &[Value], next: &mut usize) -> Result<Self, BadArg> {
         let v = args[*next];
         *next += 1;
@@ -394,6 +421,10 @@ impl<T: FromScheme> Param for T {
 
 impl<T: FromScheme> Param for Option<T> {
     const KIND: ParamKind = ParamKind::Optional;
+
+    fn runtime() -> Option<RuntimeId> {
+        T::runtime()
+    }
 
     unsafe fn take(cx: &mut dyn Context, args: &[Value], next: &mut usize) -> Result<Self, BadArg> {
         match args.get(*next).copied().filter(|&v| v != Value::DEFAULT) {
@@ -413,6 +444,10 @@ pub struct Rest<T>(pub Vec<T>);
 
 impl<T: FromScheme> Param for Rest<T> {
     const KIND: ParamKind = ParamKind::Rest;
+
+    fn runtime() -> Option<RuntimeId> {
+        T::runtime()
+    }
 
     unsafe fn take(cx: &mut dyn Context, args: &[Value], next: &mut usize) -> Result<Self, BadArg> {
         let mut items = Vec::new();
@@ -656,6 +691,10 @@ unsafe impl IntoScheme for Eof {
 impl<T: FromScheme> FromScheme for Vec<T> {
     const EXPECTED: &'static str = "a proper list";
 
+    fn runtime() -> Option<RuntimeId> {
+        T::runtime()
+    }
+
     unsafe fn from_scheme(cx: &mut dyn Context, v: Value) -> Option<Self> {
         // SAFETY: passed on to the caller; the elements are its values.
         unsafe {
@@ -687,6 +726,10 @@ pub struct Vector<T>(pub Vec<T>);
 
 impl<T: FromScheme> FromScheme for Vector<T> {
     const EXPECTED: &'static str = "a vector";
+
+    fn runtime() -> Option<RuntimeId> {
+        T::runtime()
+    }
 
     unsafe fn from_scheme(cx: &mut dyn Context, v: Value) -> Option<Self> {
         // SAFETY: passed on to the caller; the elements are its values.
@@ -955,6 +998,9 @@ type Call = dyn Fn(&mut dyn Context, &[Value]) -> Result<Value, Error> + Send + 
 pub struct NativeFunction {
     pub(crate) name: Box<str>,
     pub(crate) arity: Arity,
+    /// The runtime it was built for, if any: linked only into isolates on
+    /// that runtime.
+    runtime: Option<RuntimeId>,
     call: Box<Call>,
     /// Its version, if its author marked it expansion-safe (ADR 0009 #15).
     expansion_safe: Option<u32>,
@@ -1047,6 +1093,9 @@ pub trait IntoFunction<M>: Send + Sync + 'static {
     }
     /// Its parameters' kinds, in order.
     fn kinds() -> Vec<ParamKind>;
+    /// The runtimes its parameters belong to, in order.
+    #[doc(hidden)]
+    fn runtimes() -> Vec<Option<RuntimeId>>;
     /// Converts the arguments, calls it, and converts the result.
     ///
     /// # Safety
@@ -1064,6 +1113,9 @@ pub trait IntoMethod<T, M>: Send + Sync + 'static {
     }
     /// Its parameters' kinds, in order, the receiver included.
     fn kinds() -> Vec<ParamKind>;
+    /// The runtimes its parameters belong to, in order.
+    #[doc(hidden)]
+    fn runtimes() -> Vec<Option<RuntimeId>>;
     /// Borrows the receiver, converts the other arguments, calls it, and
     /// converts the result.
     ///
@@ -1088,6 +1140,10 @@ macro_rules! functions {
             R: IntoScheme,
             $($a: Param,)*
         {
+            fn runtimes() -> Vec<Option<RuntimeId>> {
+                vec![$(<$a as Param>::runtime()),*]
+            }
+
             fn kinds() -> Vec<ParamKind> {
                 vec![$($a::KIND),*]
             }
@@ -1108,6 +1164,10 @@ macro_rules! functions {
             R: IntoScheme,
             $($a: Param,)*
         {
+            fn runtimes() -> Vec<Option<RuntimeId>> {
+                vec![$(<$a as Param>::runtime()),*]
+            }
+
             fn kinds() -> Vec<ParamKind> {
                 vec![ParamKind::Required, $($a::KIND),*]
             }
@@ -1144,6 +1204,10 @@ macro_rules! functions {
             R: IntoScheme,
             $($a: Param,)*
         {
+            fn runtimes() -> Vec<Option<RuntimeId>> {
+                vec![$(<$a as Param>::runtime()),*]
+            }
+
             fn kinds() -> Vec<ParamKind> {
                 vec![ParamKind::Required, $($a::KIND),*]
             }
@@ -1229,6 +1293,19 @@ pub(crate) fn native_function<S: Strategy>(
         ),
         None => None,
     };
+    // A bridge built for one runtime is not linked into an isolate on
+    // another, whose executor could not run its futures.
+    if let Some(f) = &found
+        && let (Some(wanted), Some(running)) = (f.runtime, cx.runtime)
+        && wanted != running
+    {
+        return Err(Error::scheme(format!(
+            "{name}: the native library {identity} was built for the {} runtime, \
+             and this isolate runs on {}",
+            wanted.name(),
+            running.name()
+        )));
+    }
     Ok(match found {
         Some(f) if !cx.expanding || f.expansion_safe.is_some() => f,
         _ => {
@@ -1244,6 +1321,7 @@ pub(crate) fn native_function<S: Strategy>(
                     optional: 0,
                     rest: true,
                 },
+                runtime: None,
                 call: Box::new(move |_, _| Err(Error::scheme(message.clone()))),
                 expansion_safe: None,
             })
@@ -1257,6 +1335,8 @@ pub(crate) fn native_function<S: Strategy>(
 pub struct NativeLibrary {
     name: Vec<String>,
     functions: Vec<Arc<NativeFunction>>,
+    /// The runtime it was built for, if any (`for_runtime`).
+    runtime: Option<RuntimeId>,
 }
 
 impl NativeLibrary {
@@ -1265,7 +1345,53 @@ impl NativeLibrary {
         NativeLibrary {
             name: name.iter().map(|&part| part.to_owned()).collect(),
             functions: Vec::new(),
+            runtime: None,
         }
+    }
+
+    /// Marks the library built for runtime `R`, as one whose bridges'
+    /// futures use `R`'s timers, I/O or spawning is: linking it into an
+    /// isolate on another runtime is an error, where its futures would
+    /// otherwise fail at the first await, or panic, with no reactor to run
+    /// them. A bridge taking a [`Callable<R>`](crate::Callable) or
+    /// [`SchemeFn`](crate::SchemeFn) parameter marks its library so itself.
+    ///
+    /// ```
+    /// use vali_runtime::bridge::{Answer, NativeLibrary};
+    /// use vali_runtime::Runtime;
+    ///
+    /// fn timers<R: Runtime>() -> NativeLibrary {
+    ///     NativeLibrary::new(&["app", "timers"])
+    ///         .for_runtime::<R>()
+    ///         .function("sleep-ms", |ms: u64| {
+    ///             Answer::later(R::sleep(std::time::Duration::from_millis(ms)))
+    ///         })
+    /// }
+    /// # let _ = timers::<vali_runtime::Smol>();
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// If the library, or a function added already, belongs to another
+    /// runtime.
+    #[track_caller]
+    pub fn for_runtime<R: crate::Runtime>(mut self) -> NativeLibrary {
+        let runtime = RuntimeId::of::<R>();
+        for f in &mut self.functions {
+            let f = Arc::get_mut(f).expect("a library being built is not shared yet");
+            f.runtime = Some(one_runtime(&f.name, f.runtime, Some(runtime)).expect("one"));
+        }
+        self.runtime = one_runtime(&self.name.join(" "), self.runtime, Some(runtime));
+        self
+    }
+
+    /// The runtime it was built for, if it was built for one.
+    #[doc(hidden)]
+    pub fn runtime(&self) -> Option<RuntimeId> {
+        self.functions
+            .iter()
+            .find_map(|f| f.runtime)
+            .or(self.runtime)
     }
 
     /// Its name.
@@ -1278,10 +1404,32 @@ impl NativeLibrary {
         &self.functions
     }
 
-    fn add(mut self, name: &str, arity: Arity, call: Box<Call>) -> NativeLibrary {
+    #[track_caller]
+    fn add(
+        mut self,
+        name: &str,
+        arity: Arity,
+        runtimes: &[Option<RuntimeId>],
+        call: Box<Call>,
+    ) -> NativeLibrary {
+        let mut runtime = self.runtime;
+        for &r in runtimes {
+            runtime = one_runtime(name, runtime, r);
+        }
+        if let Some(r) = runtime
+            && let Some(other) = self.functions.iter().find_map(|f| f.runtime)
+            && other != r
+        {
+            panic!(
+                "{name}: belongs to {}, and the library's other functions to {}",
+                r.name(),
+                other.name()
+            );
+        }
         self.functions.push(Arc::new(NativeFunction {
             name: name.into(),
             arity,
+            runtime,
             call,
             expansion_safe: None,
         }));
@@ -1296,13 +1444,15 @@ impl NativeLibrary {
     /// `call` must return only values valid in the isolate it is called
     /// with, as [`IntoScheme`] must, and keep none past the call.
     #[doc(hidden)]
+    #[track_caller]
     pub unsafe fn raw(
         self,
         name: &str,
         arity: Arity,
+        runtimes: &[Option<RuntimeId>],
         call: impl Fn(&mut dyn Context, &[Value]) -> Result<Value, Error> + Send + Sync + 'static,
     ) -> NativeLibrary {
-        self.add(name, arity, Box::new(call))
+        self.add(name, arity, runtimes, Box::new(call))
     }
 
     /// Marks the function added last expansion-safe, at `version`: it is
@@ -1340,6 +1490,7 @@ impl NativeLibrary {
         self.add(
             name,
             F::arity(),
+            &F::runtimes(),
             Box::new(move |cx, args| unsafe { f.call(cx, args) }),
         )
     }
@@ -1356,6 +1507,7 @@ impl NativeLibrary {
         self.add(
             name,
             F::arity(),
+            &F::runtimes(),
             Box::new(move |cx, args| unsafe { f.call(cx, args) }),
         )
     }
@@ -1365,6 +1517,7 @@ impl NativeLibrary {
         self.add(
             name,
             Arity::exactly(1),
+            &[],
             // SAFETY: the value is one the bridge was called with.
             Box::new(|cx, args| {
                 Ok(Value::boolean(unsafe {
@@ -1372,5 +1525,23 @@ impl NativeLibrary {
                 }))
             }),
         )
+    }
+}
+
+/// The runtime a function belongs to, given what it belonged to so far and
+/// one more parameter's or its library's: they must agree.
+#[track_caller]
+fn one_runtime(
+    name: &str,
+    so_far: Option<RuntimeId>,
+    next: Option<RuntimeId>,
+) -> Option<RuntimeId> {
+    match (so_far, next) {
+        (Some(a), Some(b)) if a != b => panic!(
+            "{name}: belongs to both the {} and the {} runtime",
+            a.name(),
+            b.name()
+        ),
+        (a, b) => a.or(b),
     }
 }

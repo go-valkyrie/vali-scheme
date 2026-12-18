@@ -107,6 +107,9 @@ pub struct Cx<S: Strategy> {
     /// The isolate this context is in, if it is in one: what a bridge's
     /// `Callable` parameter calls through.
     pub(crate) drive: Option<std::sync::Weak<dyn crate::call::Drive>>,
+    /// The runtime of the isolate this context is in, if it is in one,
+    /// which the native libraries it links must have been built for.
+    pub(crate) runtime: Option<crate::runtime::RuntimeId>,
     /// The account of the call running, which a bridge's `CallContext`
     /// continues (ADR 0026 #15).
     pub(crate) account: Option<std::sync::Arc<crate::call::Account>>,
@@ -254,6 +257,7 @@ impl<S: Strategy> Cx<S> {
             awaiting: None,
             delivered: None,
             drive: None,
+            runtime: None,
             account: None,
             pool: Default::default(),
             symbols: HashMap::new(),
