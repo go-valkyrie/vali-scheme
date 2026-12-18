@@ -16,14 +16,14 @@ use std::task::{Context, Poll, Waker};
 use vali_dist::{Digest, Hasher};
 use vali_syntax::{Datum, DatumKind, Span};
 
-use crate::CompileError;
+use crate::Diagnostic;
 use crate::library::{self, ImportSet, LibraryForm, LibraryName};
 
 mod graph;
 
 pub(crate) use graph::*;
 
-type Result<T> = std::result::Result<T, CompileError>;
+type Result<T> = std::result::Result<T, Diagnostic>;
 
 /// A library's canonical identity: what Vali caches and reports it by.
 /// It must not depend on the machine: a path relative to a root, say,

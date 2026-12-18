@@ -330,7 +330,7 @@ fn take_evaluator<S: Strategy>(cx: &mut Cx<S>) -> Result<Box<Evaluator>, Error> 
 }
 
 /// Evaluated code has no source text, so spans would mean nothing.
-fn compile_error(e: crate::CompileError) -> Error {
+fn compile_error(e: crate::Diagnostic) -> Error {
     Error::scheme(format!("eval: {}", e.message))
 }
 
@@ -613,7 +613,7 @@ impl Loader for Fetcher<'_> {
 }
 
 /// The import sets of `(import set ...)`, if `expr` is that.
-fn import_form(expr: &vali_syntax::Datum) -> Option<Result<Vec<ImportSet>, crate::CompileError>> {
+fn import_form(expr: &vali_syntax::Datum) -> Option<Result<Vec<ImportSet>, crate::Diagnostic>> {
     let vali_syntax::DatumKind::List { items, tail: None } = &expr.kind else {
         return None;
     };

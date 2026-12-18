@@ -4,17 +4,16 @@
 
 use vali_syntax::{Datum, DatumKind};
 
-use crate::CompileError;
+use crate::Diagnostic;
 use crate::expand::{RED_ZONE, STACK_GROWTH};
 use crate::library::{self, LibraryName};
 
-type Result<T> = std::result::Result<T, CompileError>;
+type Result<T> = std::result::Result<T, Diagnostic>;
 
-fn error(d: &Datum) -> CompileError {
-    CompileError {
-        message: "cond-expand: expected a feature requirement".to_owned(),
+fn error(d: &Datum) -> Diagnostic {
+    Diagnostic {
         span: Some(d.span),
-        location: None,
+        ..Diagnostic::new("cond-expand: expected a feature requirement")
     }
 }
 

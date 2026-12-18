@@ -32,8 +32,9 @@ pub use library::{LibraryName, NamePart};
 pub use loader::{AsyncLoader, Identity, LoadError, Loader, Source};
 pub use loaders::{Chain, Directory, Libraries};
 pub use repl::Repl;
+/// Why source text does not compile (ADR 0028 #4).
+pub use vali_syntax::Diagnostic;
 
-use std::fmt;
 use std::sync::Arc;
 
 use vali_bytecode::{Converted, Module};
@@ -68,49 +69,6 @@ pub fn set_eager_conversion(eager: bool) {
         std::sync::atomic::Ordering::Relaxed,
     );
 }
-
-/// Why a program does not compile.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CompileError {
-    /// What is wrong.
-    pub message: String,
-    /// Where, if known.
-    pub span: Option<Span>,
-    /// Where, in lines and columns, if the source is known: what
-    /// `Display` shows.
-    pub location: Option<vali_syntax::Location>,
-}
-
-impl CompileError {
-    /// This error, located in `sources` if its span is in one.
-    pub(crate) fn located(mut self, sources: &vali_syntax::Sources) -> CompileError {
-        if self.location.is_none() {
-            self.location = self.span.and_then(|span| sources.locate(span));
-        }
-        self
-    }
-}
-
-/// `source:line:column: message` where the source is known.
-impl fmt::Display for CompileError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(location) = &self.location {
-            return write!(f, "{location}: {}", self.message);
-        }
-        match self.span {
-            Some(span) => write!(
-                f,
-                "{} (bytes {}..{})",
-                self.message,
-                u32::from(span.range.start()),
-                u32::from(span.range.end())
-            ),
-            None => f.write_str(&self.message),
-        }
-    }
-}
-
-impl std::error::Error for CompileError {}
 
 /// A compiled program: the libraries it needs, each after the libraries it
 /// imports, and its body.
@@ -175,7 +133,7 @@ pub fn compile_program_with(
     identity: &Identity,
     loader: &impl Loader,
     artifacts: &Artifacts,
-) -> Result<Program, CompileError> {
+) -> Result<Program, Diagnostic> {
     compile_sync(source, identity, loader, artifacts, None, true)
 }
 
@@ -204,7 +162,7 @@ fn make_internal(program: &mut loader::Program) {
 
 /// Why building a program stopped.
 enum Attempt {
-    Failed(CompileError),
+    Failed(Diagnostic),
     /// Expansion met a `cond-expand` test of a library that only it could
     /// name, as a macro's argument, which the import graph's walk did not
     /// ask the loader about. The answer is the loader's: fetch the graph
@@ -212,20 +170,18 @@ enum Attempt {
     Need(LibraryName, String),
 }
 
-impl From<CompileError> for Attempt {
-    fn from(e: CompileError) -> Attempt {
+impl From<Diagnostic> for Attempt {
+    fn from(e: Diagnostic) -> Attempt {
         Attempt::Failed(e)
     }
 }
 
 /// The failure for a library expansion asks about again after it was
 /// answered, which would loop for ever.
-fn asked_twice(name: &LibraryName) -> CompileError {
-    CompileError {
-        message: format!("library {name}: asked about again after it was answered"),
-        span: None,
-        location: None,
-    }
+fn asked_twice(name: &LibraryName) -> Diagnostic {
+    Diagnostic::new(format!(
+        "library {name}: asked about again after it was answered"
+    ))
 }
 
 /// Reads, fetches and builds the program `source` with a synchronous
@@ -238,7 +194,7 @@ fn compile_sync(
     artifacts: &Artifacts,
     cache: Option<&Cache>,
     internal: bool,
-) -> Result<Program, CompileError> {
+) -> Result<Program, Diagnostic> {
     let mut seed = loader::Available::new();
     loop {
         let mut sources = vali_syntax::Sources::new();
@@ -312,11 +268,11 @@ fn read(
     source: &str,
     identity: &str,
     sources: &mut vali_syntax::Sources,
-) -> Result<Vec<Datum>, CompileError> {
+) -> Result<Vec<Datum>, Diagnostic> {
     let id = sources.add(identity, source);
     let read = vali_syntax::read(source, id);
     if let Some(e) = read.errors.first() {
-        let error = CompileError {
+        let error = Diagnostic {
             message: format!("read: {}", e.kind),
             span: Some(Span {
                 source: id,
@@ -334,28 +290,21 @@ fn read(
 /// library's variables at run time: standard libraries that only provide
 /// macros and the procedures implemented in Rust, as `(scheme base)` does,
 /// need nothing loaded. Otherwise, use [`compile_program`] and [`load`].
-pub fn compile(source: &str, name: &str) -> Result<Module, CompileError> {
+pub fn compile(source: &str, name: &str) -> Result<Module, Diagnostic> {
     let program = compile_program(source, &Identity::new(name), &NoLibraries)?;
     let linked = program.body.variables.iter().find_map(|v| match &v.link {
         vali_bytecode::Link::Imported(library) => Some(library),
         _ => None,
     });
     if program.syntax.is_some() {
-        return Err(CompileError {
-            message: "the program uses syntax objects at run time: use compile_program and load"
-                .to_owned(),
-            span: None,
-            location: None,
-        });
+        return Err(Diagnostic::new(
+            "the program uses syntax objects at run time: use compile_program and load",
+        ));
     }
     if let Some(library) = linked {
-        return Err(CompileError {
-            message: format!(
-                "the program uses the library {library} at run time: use compile_program and load"
-            ),
-            span: None,
-            location: None,
-        });
+        return Err(Diagnostic::new(format!(
+            "the program uses the library {library} at run time: use compile_program and load"
+        )));
     }
     Ok(program.body)
 }
@@ -366,7 +315,7 @@ pub fn compile_program(
     source: &str,
     identity: &Identity,
     loader: &impl Loader,
-) -> Result<Program, CompileError> {
+) -> Result<Program, Diagnostic> {
     compile_sync(source, identity, loader, &Artifacts::default(), None, false)
 }
 
@@ -377,7 +326,7 @@ pub fn compile_internal_program(
     source: &str,
     identity: &Identity,
     loader: &impl Loader,
-) -> Result<Program, CompileError> {
+) -> Result<Program, Diagnostic> {
     compile_program_with(source, identity, loader, &Artifacts::default())
 }
 
@@ -387,7 +336,7 @@ pub async fn compile_program_async(
     source: &str,
     identity: &Identity,
     loader: &impl AsyncLoader,
-) -> Result<Program, CompileError> {
+) -> Result<Program, Diagnostic> {
     let mut seed = loader::Available::new();
     loop {
         let mut sources = vali_syntax::Sources::new();
@@ -561,7 +510,7 @@ pub fn compile_program_cached(
     identity: &Identity,
     loader: &impl Loader,
     cache: &Cache,
-) -> Result<Program, CompileError> {
+) -> Result<Program, Diagnostic> {
     compile_sync(
         source,
         identity,
@@ -590,7 +539,7 @@ fn expand_all(
     artifacts: &std::collections::HashMap<String, Vec<u8>>,
     cache: Option<(&Cache, &[(Identity, vali_dist::Digest)])>,
     report: &mut CacheReport,
-) -> Result<Expanded, CompileError> {
+) -> Result<Expanded, Diagnostic> {
     expander.set_includes(graph.includes);
     expander.add_available(graph.available);
     let names_eval = graph
@@ -771,7 +720,7 @@ fn load_inner<S: vali_runtime::Strategy>(
 pub(crate) fn compile_library(
     expander: &mut expand::Expander,
     library: &loader::Library,
-) -> Result<Converted, CompileError> {
+) -> Result<Converted, Diagnostic> {
     let identity = library.identity.as_str();
     if library.own
         && let Some(bytes) = prebuilt::artifact(identity)

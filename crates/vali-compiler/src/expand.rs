@@ -47,7 +47,7 @@ use transformers::*;
 use units::*;
 pub(crate) use units::{build_stamp, decode_library_artifact};
 
-use crate::CompileError;
+use crate::Diagnostic;
 use crate::ast::{Expr, Lambda, LambdaId, VarId, VarInfo};
 use crate::library::{ExportSpec, ImportSet, LibraryForm, LibraryName};
 use crate::pattern::{self, Builder, Match, Pattern, Spelling, Template, Vars};
@@ -87,7 +87,7 @@ pub const MACRO_PRIMITIVES: &[&str] = &[
 /// reach phase 1 or 2.
 pub(crate) const MAX_PHASE: usize = 16;
 
-type Result<T> = std::result::Result<T, CompileError>;
+type Result<T> = std::result::Result<T, Diagnostic>;
 
 /// When less stack than this is left, recursion moves to a new segment of
 /// `STACK_GROWTH` bytes.
@@ -189,8 +189,8 @@ enum Item {
     Expr(Syntax),
 }
 
-fn error(message: impl Into<String>, span: Span) -> CompileError {
-    CompileError {
+fn error(message: impl Into<String>, span: Span) -> Diagnostic {
+    Diagnostic {
         message: message.into(),
         span: Some(span),
         location: None,
@@ -276,8 +276,8 @@ fn body_hash(body: &[vali_syntax::Datum]) -> u64 {
     hash
 }
 
-fn too_many(e: TooManyScopes) -> CompileError {
-    CompileError {
+fn too_many(e: TooManyScopes) -> Diagnostic {
+    Diagnostic {
         message: e.to_string(),
         span: None,
         location: None,
@@ -763,7 +763,7 @@ impl Expander {
             return Ok(module);
         };
         let identity = &self.units[unit].identity;
-        let bytes = vali_dist::encode(&ir).map_err(|e| CompileError {
+        let bytes = vali_dist::encode(&ir).map_err(|e| Diagnostic {
             message: format!("{identity}: {e}"),
             span: None,
             location: None,

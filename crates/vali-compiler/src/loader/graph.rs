@@ -101,8 +101,8 @@ pub(crate) type Includes = HashMap<(String, String), std::result::Result<String,
 /// what was compiled first.
 pub(crate) type Available = HashMap<LibraryName, bool>;
 
-pub(super) fn error(message: impl Into<String>, span: Option<Span>) -> CompileError {
-    CompileError {
+pub(super) fn error(message: impl Into<String>, span: Option<Span>) -> Diagnostic {
+    Diagnostic {
         message: message.into(),
         span,
         location: None,
