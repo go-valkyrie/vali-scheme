@@ -29,7 +29,7 @@ use crate::handle::{Error, Handle, SchemeError};
 use crate::page::OutOfMemory;
 use crate::stack::{SEGMENT_WORDS, Segment, View};
 use crate::strategy::Strategy;
-use crate::task::{Parked, Paused, Pending, Run, Task};
+use crate::task::{Delivery, Parked, Paused, Pending, Run, Task};
 use crate::trampoline::{self, Link};
 use crate::value::Value;
 use std::ffi::c_void;
@@ -394,6 +394,9 @@ enum Next {
     Raise(Error),
     /// The run resumes where it paused.
     Resume,
+    /// The run resumes where it paused at an async bridge, the bridge's
+    /// result in `delivered`.
+    Deliver(Delivery),
     /// The run pauses here, out of fuel.
     Pause,
 }
@@ -1439,6 +1442,7 @@ impl<S: Strategy> Cx<S> {
     fn execute(&mut self, procedure: Value, args: &[Value]) -> Result<Value, Error> {
         self.tear_down_closed();
         let before = self.fuel_used;
+        self.awaitable = false;
         match self.run_vm(Some((procedure, args)))? {
             Ran::Returned(value) => Ok(value),
             Ran::Paused(pending) => {
@@ -1583,8 +1587,16 @@ impl<S: Strategy> Cx<S> {
     fn end_paused(&mut self) {
         if let Some(pending) = self.task.pending.take() {
             // SAFETY: a paused run stops between two instructions of a
-            // bytecode function, whose frame links to its callers.
-            unsafe { self.release_frames(pending.fp, pending.frame_slots, std::ptr::null_mut()) };
+            // bytecode function, whose frame links to its callers, or in a
+            // tail-called bridge's frame, which does too, or at a bridge the
+            // host called, in the entry frame.
+            unsafe {
+                if pending.delivery == Some(Delivery::Entry) {
+                    self.release_slots(pending.fp, 3, 3 + pending.frame_slots);
+                } else {
+                    self.release_frames(pending.fp, pending.frame_slots, std::ptr::null_mut());
+                }
+            }
         }
         self.finish_task();
     }
@@ -1601,15 +1613,17 @@ impl<S: Strategy> Cx<S> {
             .iter()
             .map(|a| self.get(a))
             .collect::<Result<Vec<_>, _>>()?;
-        let ran = self.run_vm(Some((procedure, &args)))?;
-        Ok(self.ran(ran, Task::new()))
+        self.awaitable = true;
+        let ran = self.run_vm(Some((procedure, &args)));
+        self.awaitable = false;
+        Ok(self.ran(ran?, Task::new()))
     }
 
     /// Runs a paused run on from where it stopped, in its own task, with
     /// the dynamic state it had. If the fuel limit is still reached, it
     /// pauses again at the next function entry or backward jump.
     #[doc(hidden)]
-    pub fn resume(&mut self, paused: Paused) -> Result<Run, Error> {
+    pub fn resume(&mut self, mut paused: Paused) -> Result<Run, Error> {
         if let Some(what) = &self.poisoned {
             return Err(Error::Poisoned(what.clone()));
         }
@@ -1619,6 +1633,7 @@ impl<S: Strategy> Cx<S> {
             ));
         }
         self.tear_down_closed();
+        let awaiting = paused.awaiting.take();
         let (slot, closed) = paused.claim();
         let parked = match self.parked.get_mut(slot) {
             Some(entry)
@@ -1635,7 +1650,20 @@ impl<S: Strategy> Cx<S> {
         };
         self.parked_stack_words -= parked.task.stack_words;
         let idle = std::mem::replace(&mut self.task, parked.task);
-        match self.run_vm(None) {
+        if let Some(awaiting) = awaiting {
+            // The answer converts under the lock, as a bridge's result does,
+            // and nothing collects before the VM takes it (ADR 0026 #14).
+            let answer = awaiting
+                .answer
+                .expect("a run is resumed once its future resolved");
+            let result = answer(self).map_err(|e| crate::bridge::named(&awaiting.bridge, e));
+            self.delivered = Some(result);
+        }
+        self.awaitable = true;
+        let ran = self.run_vm(None);
+        self.awaitable = false;
+        self.delivered = None;
+        match ran {
             Ok(ran) => Ok(self.ran(ran, idle)),
             Err(e) => {
                 self.task = idle;
@@ -1663,7 +1691,12 @@ impl<S: Strategy> Cx<S> {
                 }
                 Run::Returned(value)
             }
-            Ran::Paused(pending) => Run::Paused(self.park(pending, idle)),
+            Ran::Paused(pending) => {
+                let awaiting = self.awaiting.take();
+                let mut paused = self.park(pending, idle);
+                paused.awaiting = awaiting;
+                Run::Paused(paused)
+            }
         }
     }
 
@@ -1695,6 +1728,7 @@ impl<S: Strategy> Cx<S> {
         Paused {
             slot,
             closed: Some(closed),
+            awaiting: None,
         }
     }
 
@@ -2265,7 +2299,48 @@ impl<S: Strategy> Cx<S> {
         if result.is_err() {
             self.task.tail_call = None;
         }
+        if self.deferred.is_some() {
+            return self.deferred_answer(code, result);
+        }
         result
+    }
+
+    /// What a call to a bridge that deferred its answer to a future gives:
+    /// the run pauses for it, as the VM sees `awaiting` set (ADR 0026 #19),
+    /// unless the run cannot pause or the bridge failed.
+    #[cold]
+    #[inline(never)]
+    fn deferred_answer(
+        &mut self,
+        code: &Code<S>,
+        result: Result<Value, Error>,
+    ) -> Result<Value, Error> {
+        let future = self.deferred.take().expect("checked");
+        let twice = std::mem::take(&mut self.deferred_twice);
+        let value = result?;
+        if twice {
+            return Err(Error::scheme(format!(
+                "{}: answered more than once: a bridge defers to one future",
+                code.name
+            )));
+        }
+        if !self.awaitable {
+            let place = if self.expanding {
+                "while expanding"
+            } else {
+                "here: only a call through a Call can wait"
+            };
+            return Err(Error::scheme(format!(
+                "{}: an async bridge cannot run {place}",
+                code.name
+            )));
+        }
+        self.awaiting = Some(crate::task::Awaiting {
+            future: Some(future),
+            bridge: code.name.clone(),
+            answer: None,
+        });
+        Ok(value)
     }
 
     /// A procedure calling `f`.
@@ -2361,8 +2436,11 @@ impl<S: Strategy> Cx<S> {
         // slot 0 still holds a closure of it (`check_frame`).
         #[cfg(debug_assertions)]
         let mut running: *const Code<S> = std::ptr::null();
-        let mut next = if pending.is_some() {
-            Next::Resume
+        let mut next = if let Some(paused) = pending {
+            match paused.delivery {
+                Some(delivery) => Next::Deliver(delivery),
+                None => Next::Resume,
+            }
         } else {
             Next::Call {
                 direct: false,
@@ -2391,21 +2469,25 @@ impl<S: Strategy> Cx<S> {
             // bottom frame, if it is live, takes this one's words, for
             // unwinders.
             // SAFETY: frames link to their callers, up to the bottom frame or
-            // to one whose caller is sealed.
+            // to one whose caller is sealed. The entry frame has no header.
             unsafe {
-                let mut frame = fp;
-                loop {
-                    let position = *frame.add(2);
-                    if position == ENTRY {
-                        *frame = link.host_fp;
-                        *frame.add(1) = link.host_return;
-                        *frame.add(3) = link.host_cfa;
-                        break;
+                if paused.delivery == Some(Delivery::Entry) {
+                    *top = link.host_cfa;
+                } else {
+                    let mut frame = fp;
+                    loop {
+                        let position = *frame.add(2);
+                        if position == ENTRY {
+                            *frame = link.host_fp;
+                            *frame.add(1) = link.host_return;
+                            *frame.add(3) = link.host_cfa;
+                            break;
+                        }
+                        if position & UNDERFLOW != 0 {
+                            break;
+                        }
+                        frame = *frame as *mut u64;
                     }
-                    if position & UNDERFLOW != 0 {
-                        break;
-                    }
-                    frame = *frame as *mut u64;
                 }
             }
         }
@@ -2507,7 +2589,46 @@ impl<S: Strategy> Cx<S> {
                             limit,
                             frame_slots,
                             top,
+                            delivery: None,
                         }));
+                    }
+                    Next::Deliver(delivery) => {
+                        // The future an async bridge deferred to resolved:
+                        // its result is the call's (ADR 0026 #20).
+                        let result = self.delivered.take().expect("a delivered result");
+                        if delivery != Delivery::Entry {
+                            // The frame at `fp` runs again: a bytecode
+                            // function's for an ordinary call, the bridge's
+                            // own for a tail call.
+                            let resumed = attempt!(self.procedure_code(slot(fp, 0)));
+                            link_to!(fp, stub_of!(*fp.add(2), resumed));
+                            if let Delivery::Slot { .. } = delivery {
+                                switch_to!(resumed);
+                            }
+                        }
+                        match (delivery, result) {
+                            (_, Err(e)) => {
+                                next = Next::Raise(e);
+                                continue;
+                            }
+                            (Delivery::Entry, Ok(value)) => {
+                                self.release_slots(fp, 3, 3 + frame_slots);
+                                return Ok(Ran::Returned(value));
+                            }
+                            (Delivery::Return, Ok(value)) => {
+                                if S::PRECISE {
+                                    S::retain(self.heap_mut(), value);
+                                }
+                                next = Next::Return(value);
+                                continue;
+                            }
+                            (Delivery::Slot { base, catch }, Ok(value)) => {
+                                if catch {
+                                    self.catch_returned();
+                                }
+                                self.store(fp, base + 3, value);
+                            }
+                        }
                     }
                     Next::Resume => {
                         let resumed = self
@@ -2778,6 +2899,29 @@ impl<S: Strategy> Cx<S> {
                                 // A debugger can stop in the Rust procedure.
                                 self.debug_at(fp, pc);
                                 let result = attempt!(self.call_native(callee, fp, base + 4, argc));
+                                if self.awaiting.is_some() {
+                                    // An async bridge: pause until its
+                                    // future gives the result (ADR 0026
+                                    // #19). The arguments are dead.
+                                    std::hint::cold_path();
+                                    self.release_slots(fp, base + 4, base + 4 + argc);
+                                    let (delivery, pc, frame_slots) = if resume == ENTRY {
+                                        (Delivery::Entry, pc, frame_slots)
+                                    } else {
+                                        let catch = resume & CATCH != 0;
+                                        let slots = frame_slots.max(base + 4);
+                                        let resume_at = (resume & !CATCH) as usize;
+                                        (Delivery::Slot { base, catch }, resume_at, slots)
+                                    };
+                                    return Ok(Ran::Paused(Pending {
+                                        fp,
+                                        pc,
+                                        limit,
+                                        frame_slots,
+                                        top,
+                                        delivery: Some(delivery),
+                                    }));
+                                }
                                 if let Some((procedure, args)) = self.task.tail_call.take() {
                                     // The Rust procedure asked for a tail
                                     // call: make it in its place.
@@ -3009,6 +3153,23 @@ impl<S: Strategy> Cx<S> {
                             Kind::Native(_) | Kind::Bridge(_) => {
                                 self.debug_at(fp, pc);
                                 let result = attempt!(self.call_native(callee, fp, 1, argc));
+                                if self.awaiting.is_some() {
+                                    // An async bridge in tail position: its
+                                    // result is this frame's return, so an
+                                    // await here grows nothing (ADR 0026
+                                    // #20). The arguments are dead; slot 0
+                                    // keeps the bridge for the return.
+                                    std::hint::cold_path();
+                                    self.release_slots(fp, 1, 1 + argc);
+                                    return Ok(Ran::Paused(Pending {
+                                        fp,
+                                        pc,
+                                        limit,
+                                        frame_slots: 1,
+                                        top,
+                                        delivery: Some(Delivery::Return),
+                                    }));
+                                }
                                 if let Some((procedure, args)) = self.task.tail_call.take() {
                                     if !fits(fp, args.len() + 2, limit) {
                                         fail!(Error::scheme(

@@ -59,6 +59,24 @@ pub(crate) struct Pending {
     /// The run's entry frame, which a captured continuation may hold by
     /// now: its address tells the bottom frame's caller apart.
     pub(crate) top: *mut u64,
+    /// For a run waiting on an async bridge's future, where its result goes
+    /// (ADR 0026 #20); `None` for a run out of fuel.
+    pub(crate) delivery: Option<Delivery>,
+}
+
+/// Where the result of an async bridge's call goes when the run resumes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    /// The host called the bridge: the result is the run's. `fp` is the
+    /// entry frame.
+    Entry,
+    /// A tail call: the result is the return of the frame it replaced,
+    /// which `fp` is, the bridge's closure in slot 0.
+    Return,
+    /// An ordinary call from the frame at `fp`: the result goes in its
+    /// slot `base + 3`, and the run goes on at `pc`. With `catch`, the
+    /// bridge was a `%catch`'s thunk, which returns then.
+    Slot { base: usize, catch: bool },
 }
 
 // SAFETY: the pointers point into the task's own stack, which moves between
@@ -79,6 +97,49 @@ impl Task {
             pending: None,
             instantiating: Vec::new(),
         }
+    }
+}
+
+/// What an async bridge's future resolves to: a conversion of its output,
+/// run under the isolate's lock, which gives the call's result.
+pub type Deliver =
+    Box<dyn FnOnce(&mut dyn crate::bridge::Context) -> Result<Value, crate::Error> + Send>;
+
+/// An async bridge's future, which a [`Call`](crate::Call) polls outside
+/// the isolate's lock (ADR 0026 #13 and #14).
+pub type Deferred = std::pin::Pin<Box<dyn std::future::Future<Output = Deliver> + Send>>;
+
+/// The future a paused run waits on, and the bridge it came from, which
+/// errors name.
+pub(crate) struct Awaiting {
+    /// The future, until it resolves.
+    pub(crate) future: Option<Deferred>,
+    pub(crate) bridge: Box<str>,
+    /// What it resolved to, to deliver as the run resumes.
+    pub(crate) answer: Option<Deliver>,
+}
+
+impl Paused {
+    /// Polls the future the run waits on, if it waits on one, outside the
+    /// isolate's lock: `Ready` once there is nothing to wait for.
+    pub(crate) fn poll_awaiting(
+        &mut self,
+        task: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        let Some(awaiting) = &mut self.awaiting else {
+            return std::task::Poll::Ready(());
+        };
+        if let Some(future) = &mut awaiting.future {
+            let answer = std::task::ready!(future.as_mut().poll(task));
+            awaiting.answer = Some(answer);
+            awaiting.future = None;
+        }
+        std::task::Poll::Ready(())
+    }
+
+    /// Whether the run waits on a future that has not resolved.
+    pub(crate) fn waiting(&self) -> bool {
+        self.awaiting.as_ref().is_some_and(|a| a.future.is_some())
     }
 }
 
@@ -104,6 +165,9 @@ pub struct Paused {
     pub(crate) slot: usize,
     /// `None` once the run is claimed back by `resume`.
     pub(crate) closed: Option<Arc<AtomicBool>>,
+    /// For a run paused at an async bridge, the future it waits on, until
+    /// it resolves.
+    pub(crate) awaiting: Option<Awaiting>,
 }
 
 impl Paused {
@@ -136,6 +200,6 @@ impl std::fmt::Debug for Paused {
 pub enum Run {
     /// It returned this value.
     Returned(crate::Handle),
-    /// It paused, out of fuel.
+    /// It paused, out of fuel or waiting on an async bridge's future.
     Paused(Paused),
 }

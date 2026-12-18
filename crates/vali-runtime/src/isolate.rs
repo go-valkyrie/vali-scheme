@@ -35,7 +35,9 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::task::{Context, Poll, Waker};
 
 use crate::bridge::FromScheme;
-use crate::call::{CallArgs, CallState, Callable, Drive, Finish, IntoArgs, SchemeFn, Step, Stop};
+use crate::call::{
+    Account, CallArgs, CallState, Callable, Drive, Finish, IntoArgs, SchemeFn, Step, Stop,
+};
 use crate::cx::Cx;
 use crate::handle::{Error, Handle};
 use crate::page::HeapConfig;
@@ -164,16 +166,20 @@ impl<S: Strategy, R: Runtime> Isolate<S, R> {
 
 impl<S: Strategy, R: Runtime> From<Cx<S>> for Isolate<S, R> {
     /// The isolate whose context `cx` is.
-    fn from(cx: Cx<S>) -> Isolate<S, R> {
+    fn from(mut cx: Cx<S>) -> Isolate<S, R> {
         let metered = cx.limits.metered;
         let fuel_used = cx.fuel_counter();
         Isolate {
-            shared: Arc::new(Shared {
-                cx: Mutex::new(cx),
-                holder: AtomicU64::new(0),
-                waiters: Mutex::new(VecDeque::new()),
-                metered,
-                fuel_used: AtomicU64::new(fuel_used),
+            shared: Arc::new_cyclic(|shared: &std::sync::Weak<Shared<S>>| {
+                // A bridge's `Callable` parameters call through it.
+                cx.drive = Some(shared.clone() as std::sync::Weak<dyn Drive>);
+                Shared {
+                    cx: Mutex::new(cx),
+                    holder: AtomicU64::new(0),
+                    waiters: Mutex::new(VecDeque::new()),
+                    metered,
+                    fuel_used: AtomicU64::new(fuel_used),
+                }
             }),
             runtime: PhantomData,
         }
@@ -316,29 +322,93 @@ impl<S: Strategy> Drive for Shared<S> {
         task: &mut Context<'_>,
         finish: Finish<'_>,
     ) -> Poll<Result<(), Stop>> {
+        let account = Arc::clone(&run.account);
+        if run.nested && account.is_closed() {
+            return Poll::Ready(Err(Stop::Failed(Error::CallClosed)));
+        }
+        if run.nested {
+            return self.drive_run(run, &account, task, finish);
+        }
+        account.begin_poll(task.waker(), thread_token());
+        // A call made in its context that waits for fuel stops this one,
+        // the root, for the host to refuel, once; driven again, refuelled
+        // or not, the waiting calls try again.
+        let polled = if account.stop_for_starving() {
+            Poll::Ready(Err(Stop::OutOfFuel))
+        } else {
+            self.drive_run(run, &account, task, finish)
+        };
+        account.end_poll();
+        polled
+    }
+}
+
+impl<S: Strategy> Shared<S> {
+    /// Drives `run` until it returns, fails or waits.
+    fn drive_run(
+        &self,
+        run: &mut CallState,
+        account: &Account,
+        task: &mut Context<'_>,
+        finish: Finish<'_>,
+    ) -> Poll<Result<(), Stop>> {
+        loop {
+            // A run waiting on an async bridge's future polls it first,
+            // outside the lock (ADR 0026 #13).
+            if let Some(Step::Resume(paused)) = run.step_mut()
+                && paused.poll_awaiting(task).is_pending()
+            {
+                // A call made in its context that ran out of fuel stops
+                // this one, the root, for the host to refuel.
+                if !run.nested && account.stop_for_starving() {
+                    return Poll::Ready(Err(Stop::OutOfFuel));
+                }
+                return Poll::Pending;
+            }
+            match std::task::ready!(self.poll_once(run, task, finish)) {
+                Some(done) => return Poll::Ready(done),
+                // Paused at an async bridge: poll its future at once.
+                None => continue,
+            }
+        }
+    }
+
+    /// Runs `run` under the lock until it returns, fails or pauses: `None`
+    /// if it paused at an async bridge, whose future is to be polled next.
+    fn poll_once(
+        &self,
+        run: &mut CallState,
+        task: &mut Context<'_>,
+        finish: Finish<'_>,
+    ) -> Poll<Option<Result<(), Stop>>> {
         let mut cx = match std::task::ready!(self.poll_enter(task.waker())) {
             Ok(cx) => cx,
-            Err(e) => return Poll::Ready(Err(Stop::Failed(e))),
+            Err(e) => return Poll::Ready(Some(Err(Stop::Failed(e)))),
         };
-        let options = run.options;
+        let account = Arc::clone(&run.account);
+        let options = account.options();
         if options.fuel.is_some() && !cx.limits.metered {
-            return Poll::Ready(Err(Stop::Failed(Error::NotMetered)));
+            return Poll::Ready(Some(Err(Stop::Failed(Error::NotMetered))));
         }
         // One deadline, the soonest of the call's limit and the end of the
         // poll budget, each a value of the fuel counter; the isolate's cap
-        // is the VM's own (ADR 0026 #12).
+        // is the VM's own (ADR 0026 #12). The budget is what is left of the
+        // root call's poll, however many runs it has driven so far.
         let base = cx.fuel_counter();
         let limit = options
             .fuel
-            .map(|fuel| base.saturating_add(fuel.saturating_sub(run.used)));
-        let budget = options
-            .poll_budget
-            .map(|budget| base.saturating_add(budget));
+            .map(|fuel| base.saturating_add(fuel.saturating_sub(account.used())));
+        let budget = options.poll_budget.map(|budget| {
+            let left = account.poll_left(budget, thread_token()).unwrap_or(budget);
+            base.saturating_add(left)
+        });
         let deadline = match (limit, budget) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
         cx.set_run_deadline(deadline);
+        // A bridge's `CallContext` continues this call's account.
+        cx.account = Some(Arc::clone(&account));
         let ran = match run.take() {
             Step::Start { procedure, args } => {
                 let args = match args {
@@ -348,27 +418,39 @@ impl<S: Strategy> Drive for Shared<S> {
                 args.and_then(|args| cx.start(&procedure, &args))
             }
             Step::Resume(paused) => cx.resume(paused),
+            Step::Fail(e) => Err(e),
         };
-        run.used += cx.fuel_counter() - base;
+        cx.account = None;
+        account.spend(cx.fuel_counter() - base);
         cx.set_run_deadline(None);
-        match ran {
-            Err(e) => Poll::Ready(Err(Stop::Failed(e))),
-            Ok(Run::Returned(value)) => Poll::Ready(finish(&mut *cx, &value).map_err(Stop::Failed)),
+        Poll::Ready(Some(match ran {
+            Err(e) => Err(Stop::Failed(e)),
+            Ok(Run::Returned(value)) => finish(&mut *cx, &value).map_err(Stop::Failed),
+            Ok(Run::Paused(paused)) if paused.waiting() => {
+                run.park(paused);
+                return Poll::Ready(None);
+            }
             Ok(Run::Paused(paused)) => {
                 let out_of_fuel =
-                    options.fuel.is_some_and(|fuel| run.used > fuel) || cx.past_fuel_cap();
+                    options.fuel.is_some_and(|fuel| account.used() > fuel) || cx.past_fuel_cap();
                 run.park(paused);
-                if out_of_fuel {
-                    Poll::Ready(Err(Stop::OutOfFuel))
+                if out_of_fuel && run.nested {
+                    // It waits for the root call to be refuelled, which
+                    // that call's poll sees (ADR 0026 #15).
+                    drop(cx);
+                    account.starve(task.waker());
+                    return Poll::Pending;
+                } else if out_of_fuel {
+                    Err(Stop::OutOfFuel)
                 } else {
                     // The poll budget is spent: yield, and go on when the
                     // executor polls again.
                     drop(cx);
                     task.waker().wake_by_ref();
-                    Poll::Pending
+                    return Poll::Pending;
                 }
             }
-        }
+        }))
     }
 }
 

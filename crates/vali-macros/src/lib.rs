@@ -14,6 +14,11 @@
 //!   `#[scheme(expansion_safe, version = N)]` marks it expansion-safe
 //!   (ADR 0009 #15). `#[bridge(register = name)]` names the generated
 //!   function, for a type with several bridged blocks.
+//! - An async bridge (ADR 0026 #13) is an `async fn` whose parameters are
+//!   all owned, or a plain `fn` that borrows and returns `impl Future<Output
+//!   = T> + Send + use<>`, taking what the future needs under the borrow.
+//!   Its call waits for the future, outside the isolate's lock. A
+//!   `CallContext` or `Resume` parameter takes no argument.
 //!
 //! ```ignore
 //! #[vali_runtime::object]
@@ -194,6 +199,8 @@ enum Written {
     Required,
     Optional,
     Rest,
+    /// Takes no argument: a `CallContext` or a `Resume`, which go anywhere.
+    Context,
 }
 
 fn written_kind(ty: &Type) -> Written {
@@ -206,8 +213,37 @@ fn written_kind(ty: &Type) -> Written {
         if last.ident == "Rest" {
             return Written::Rest;
         }
+        if last.ident == "CallContext" || last.ident == "Resume" {
+            return Written::Context;
+        }
     }
     Written::Required
+}
+
+/// The output of a future a function returns, `T` in `impl Future<Output =
+/// T>`: the split form of an async bridge (ADR 0026 #13).
+fn future_output(ty: &Type) -> Option<Type> {
+    let Type::ImplTrait(implementation) = ty else {
+        return None;
+    };
+    implementation.bounds.iter().find_map(|bound| {
+        let syn::TypeParamBound::Trait(bound) = bound else {
+            return None;
+        };
+        let last = bound.path.segments.last()?;
+        if last.ident != "Future" {
+            return None;
+        }
+        let syn::PathArguments::AngleBracketed(args) = &last.arguments else {
+            return None;
+        };
+        args.args.iter().find_map(|arg| match arg {
+            syn::GenericArgument::AssocType(assoc) if assoc.ident == "Output" => {
+                Some(assoc.ty.clone())
+            }
+            _ => None,
+        })
+    })
 }
 
 /// A function's `#[scheme(...)]` options.
@@ -312,6 +348,27 @@ fn function(f: &syn::ImplItemFn, options: Options) -> syn::Result<Tokens> {
     let rt = runtime();
     let ident = &f.sig.ident;
     let name = options.name.unwrap_or_else(|| kebab(&ident.to_string()));
+    // An async bridge: an `async fn`, whose future may borrow nothing, or a
+    // plain one returning `impl Future`, whose synchronous part borrows.
+    let asynchronous = f.sig.asyncness.is_some();
+    let split = match &f.sig.output {
+        ReturnType::Type(_, ty) => future_output(ty),
+        ReturnType::Default => None,
+    };
+    if (asynchronous || split.is_some()) && options.expansion_safe {
+        return Err(Error::new(
+            ident.span(),
+            "an async bridge runs at run time only: it cannot be `expansion_safe`",
+        ));
+    }
+    let borrows_into_future = |span: Span| {
+        Error::new(
+            span,
+            "an `async fn` bridge cannot borrow: its future outlives the call. \
+             Take owned parameters, or write a plain `fn` that takes what the future \
+             needs under the borrow and returns `impl Future<Output = T> + Send + use<>`",
+        )
+    };
     let mut kinds = Vec::new();
     let mut takes = Vec::new();
     let mut uses = Vec::new();
@@ -322,6 +379,9 @@ fn function(f: &syn::ImplItemFn, options: Options) -> syn::Result<Tokens> {
         let v = format_ident!("__v{i}");
         let param = match input {
             FnArg::Receiver(r) => {
+                if asynchronous {
+                    return Err(borrows_into_future(r.span()));
+                }
                 if r.reference.is_none() {
                     return Err(Error::new(
                         r.span(),
@@ -338,7 +398,14 @@ fn function(f: &syn::ImplItemFn, options: Options) -> syn::Result<Tokens> {
                     return Err(Error::new(t.pat.span(), "expected a parameter name"));
                 }
                 let param = classify(&t.ty);
-                if let Param::Owned(ty) = &param {
+                if asynchronous && !matches!(param, Param::Owned(_)) {
+                    return Err(borrows_into_future(t.ty.span()));
+                }
+                if let Param::Owned(ty) = &param
+                    && written_kind(ty) == Written::Context
+                {
+                    // Takes no argument, so goes anywhere.
+                } else if let Param::Owned(ty) = &param {
                     let kind = written_kind(ty);
                     if seen == Written::Rest {
                         return Err(Error::new(
@@ -394,9 +461,19 @@ fn function(f: &syn::ImplItemFn, options: Options) -> syn::Result<Tokens> {
             }
         }
     }
-    let output = match &f.sig.output {
-        ReturnType::Default => quote!(()),
-        ReturnType::Type(_, ty) => quote!(#ty),
+    let output = match (&f.sig.output, &split) {
+        (_, Some(output)) => quote!(#output),
+        (ReturnType::Default, None) => quote!(()),
+        (ReturnType::Type(_, ty), None) => quote!(#ty),
+    };
+    // An async bridge's future is its answer, given later.
+    let (output, call) = if asynchronous || split.is_some() {
+        (
+            quote!(#rt::bridge::Answer<#output>),
+            quote!(#rt::bridge::Answer::later(Self::#ident(#(#uses),*))),
+        )
+    } else {
+        (output, quote!(Self::#ident(#(#uses),*)))
     };
     let mark = if options.expansion_safe {
         let version = options.version.unwrap_or(1);
@@ -419,7 +496,7 @@ fn function(f: &syn::ImplItemFn, options: Options) -> syn::Result<Tokens> {
                 // an earlier one borrowed.
                 let __outcome = __p::guarded(|| -> ::core::result::Result<#output, #rt::Error> {
                     #(#takes)*
-                    Ok(Self::#ident(#(#uses),*))
+                    Ok(#call)
                 });
                 unsafe { __p::release(cx, &__held) };
                 match __outcome {
@@ -454,6 +531,37 @@ mod tests {
         assert!(e.contains("cannot follow an optional"), "{e}");
         let e = bridge(quote! { impl T { fn f(o: Option<i64>, s: &str) {} } }).unwrap_err();
         assert!(e.contains("cannot follow an optional"), "{e}");
+    }
+
+    #[test]
+    fn what_takes_no_argument_goes_anywhere() {
+        bridge(quote! {
+            impl T { fn f(o: Option<i64>, c: CallContext, r: Rest<i64>, d: Resume<i64>) {} }
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn an_async_bridge_borrows_only_in_its_synchronous_part() {
+        bridge(quote! {
+            impl T {
+                async fn f(a: String, c: CallContext) -> i64 { 1 }
+                fn g(&self, s: &str) -> impl Future<Output = i64> + Send + use<> { async { 1 } }
+            }
+        })
+        .unwrap();
+        for borrowing in [
+            quote! { impl T { async fn f(&self) -> i64 { 1 } } },
+            quote! { impl T { async fn f(s: &str) -> i64 { 1 } } },
+        ] {
+            let e = bridge(borrowing).unwrap_err();
+            assert!(e.contains("cannot borrow"), "{e}");
+        }
+        let e = bridge(quote! {
+            impl T { #[scheme(expansion_safe)] async fn f() -> i64 { 1 } }
+        })
+        .unwrap_err();
+        assert!(e.contains("run time only"), "{e}");
     }
 
     #[test]
