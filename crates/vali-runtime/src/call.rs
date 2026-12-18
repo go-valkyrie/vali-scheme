@@ -121,6 +121,10 @@ pub(crate) struct Account {
     /// Whether the root call stopped for fuel because a call in the chain
     /// waited for it: its next poll lets the waiting calls try again.
     handed: AtomicBool,
+    /// The tasks `spawn` started in the chain, which the root call runs
+    /// while its own run waits, and which closing the account cancels
+    /// (ADR 0027 #1 and #3).
+    spawned: Mutex<Vec<crate::futures::Spawned>>,
 }
 
 impl Account {
@@ -136,6 +140,7 @@ impl Account {
             polling: AtomicU64::new(0),
             root: Mutex::new(None),
             handed: AtomicBool::new(false),
+            spawned: Mutex::new(Vec::new()),
         });
         account.set_options(options);
         account
@@ -178,10 +183,20 @@ impl Account {
     }
 
     /// Closes the account, and wakes the calls waiting on it, to fail.
+    /// The tasks spawned in it are cancelled.
     fn close(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
             self.feed();
         }
+        let spawned = std::mem::take(&mut *self.spawned());
+        for task in spawned {
+            task.cancel();
+        }
+    }
+
+    /// The tasks spawned in the chain.
+    pub(crate) fn spawned(&self) -> std::sync::MutexGuard<'_, Vec<crate::futures::Spawned>> {
+        self.spawned.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Notes that a call in the chain waits for fuel, to be woken by `feed`.
@@ -720,6 +735,22 @@ impl<R: Runtime, T> Call<R, T> {
     }
 }
 
+/// The root call's poll, open while it lasts.
+struct RootPoll(Arc<Account>);
+
+impl RootPoll {
+    fn begin(account: &Arc<Account>, waker: &Waker) -> RootPoll {
+        account.begin_poll(waker, crate::isolate::thread_token());
+        RootPoll(Arc::clone(account))
+    }
+}
+
+impl Drop for RootPoll {
+    fn drop(&mut self) {
+        self.0.end_poll();
+    }
+}
+
 impl<R: Runtime, T> Future for Call<R, T> {
     type Output = Result<T, Stopped<R, T>>;
 
@@ -730,13 +761,29 @@ impl<R: Runtime, T> Future for Call<R, T> {
             "a call is polled after it completed"
         );
         std::task::ready!(R::poll_proceed(task));
+        // The root call's poll, its run's and its spawned tasks', spends
+        // one poll budget, measured from here (ADR 0026 #12).
+        let _poll = (!this.run.nested).then(|| RootPoll::begin(&this.run.account, task.waker()));
         let convert = this.result;
         let mut value = None;
         let mut finish = |cx: &mut dyn Scheme, handle: &Handle| {
             value = Some(convert(cx, handle)?);
             Ok(())
         };
-        let polled = std::task::ready!(this.drive.poll_run(&mut this.run, task, &mut finish));
+        let polled = match this.drive.poll_run(&mut this.run, task, &mut finish) {
+            Poll::Ready(polled) => polled,
+            Poll::Pending if !this.owns => return Poll::Pending,
+            // While its own run waits, a root call runs the tasks its chain
+            // spawned (ADR 0027 #1).
+            Poll::Pending => match crate::futures::poll_spawned(&this.run.account, task) {
+                // One failed with an error no handler sees, an exit say,
+                // which ends the call.
+                Err(e) => Err(Stop::Failed(e)),
+                // One ran out of fuel: the host refuels the root.
+                Ok(()) if this.run.account.stop_for_starving() => Err(Stop::OutOfFuel),
+                Ok(()) => return Poll::Pending,
+            },
+        };
         match polled {
             Ok(()) => {
                 *this.run.step.get_mut() = None;
