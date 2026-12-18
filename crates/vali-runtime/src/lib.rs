@@ -53,7 +53,7 @@ mod value;
 mod vm;
 
 pub use bridge::{NativeFunction, NativeLibrary, Obj};
-pub use call::{Call, CallOptions, Callable, Stopped};
+pub use call::{Call, CallOptions, Callable, IntoArgs, SchemeFn, Stopped};
 pub use code::{Code, ModuleId, NativeFn};
 pub use counters::Counters;
 pub use counting::{
@@ -76,6 +76,7 @@ pub use strategy::{Allocate, References, Space, Strategy};
 pub use task::{Paused, Run};
 pub use vali_macros::{bridge, object};
 pub use value::Value;
+pub use vm::Exported;
 
 /// The strategy used when none is named, until M1's measurements choose one.
 pub type DefaultStrategy = NoCollection;

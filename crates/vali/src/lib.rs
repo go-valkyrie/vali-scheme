@@ -12,6 +12,10 @@
 //! Every call into Scheme is a [`Call`], a future: async hosts await it,
 //! and a synchronous host drives it with any executor's `block_on`, such as
 //! `pollster`'s. On [`Smol`], the default runtime, nothing else is needed.
+//! A host reaches a procedure through its handle, with
+//! [`Isolate::callable`], or by the name its library exports it under, with
+//! [`Isolate::callable_named`]; [`Isolate::function`] gives a [`SchemeFn`],
+//! which takes and returns Rust types.
 //!
 //! ```
 //! use vali::{HeapConfig, Isolate};
@@ -39,8 +43,8 @@
 pub use vali_macros::{bridge, object};
 pub use vali_num::{Complex, Integer, Number, Rational};
 pub use vali_runtime::{
-    Call, CallOptions, Callable, Cx, DefaultStrategy, Error, Frame, Handle, HeapConfig, Isolate,
-    Limit, OutOfMemory, Position, Runtime, SchemeError, Smol, Stopped, Value,
+    Call, CallOptions, Callable, Cx, DefaultStrategy, Error, Frame, Handle, HeapConfig, IntoArgs,
+    Isolate, Limit, OutOfMemory, Position, Runtime, SchemeError, SchemeFn, Smol, Stopped, Value,
 };
 
 /// The Tokio runtime, with the `tokio` feature (ADR 0026 #2).
