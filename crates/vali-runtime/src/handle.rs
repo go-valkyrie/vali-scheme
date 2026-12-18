@@ -47,8 +47,9 @@ pub enum Error {
     /// this exit code, which the host may pass on or not. Scheme code
     /// cannot catch it.
     Exit(i32),
-    /// The run entered more procedures than the fuel limit the host set
-    /// (`Cx::set_fuel_limit`, ADR 0009 #21). Scheme code cannot catch it.
+    /// The run used more fuel, procedures entered and backward jumps
+    /// taken, than the limit the host set (`Cx::set_fuel_limit`, ADR 0009
+    /// #21). Scheme code cannot catch it.
     OutOfFuel,
     /// A core primitive panicked, so the isolate may hold a half-updated
     /// object: it is poisoned, and refuses every later call. The host
@@ -258,7 +259,7 @@ impl fmt::Display for Error {
             Error::WrongType { expected } => write!(f, "expected {expected}"),
             Error::OutOfRange => f.write_str("index out of range"),
             Error::Exit(code) => write!(f, "the program exited with code {code}"),
-            Error::OutOfFuel => f.write_str("out of fuel: the run entered more procedures than its limit"),
+            Error::OutOfFuel => f.write_str("out of fuel: the run used more than its limit"),
             Error::Poisoned(what) => write!(f, "the isolate is poisoned: {what}"),
             Error::Scheme(e) => {
                 f.write_str(&e.message)?;

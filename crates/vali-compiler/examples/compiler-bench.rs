@@ -42,7 +42,7 @@ const SOURCE: &str = "
 ";
 
 /// Runs `run` once to warm up, then five times, and prints the best time
-/// and the time per Scheme call.
+/// and the time per unit of fuel: a procedure entered or a backward jump.
 fn time<S: Strategy>(
     cx: &mut Cx<S>,
     label: &str,
@@ -51,7 +51,7 @@ fn time<S: Strategy>(
 ) {
     let before = cx.fuel_used();
     assert_eq!(run(cx), Some(expected), "{label}");
-    let calls = (cx.fuel_used() - before) as f64;
+    let fuel = (cx.fuel_used() - before) as f64;
     let mut best = f64::MAX;
     for _ in 0..5 {
         let start = Instant::now();
@@ -60,10 +60,10 @@ fn time<S: Strategy>(
         assert_eq!(result, Some(expected), "{label}");
     }
     println!(
-        "{label:20} {:8.2} ms  {:10} calls  {:5.1} ns per call",
+        "{label:20} {:8.2} ms  {:10} fuel  {:5.1} ns per unit",
         best * 1e3,
-        calls,
-        best * 1e9 / calls
+        fuel,
+        best * 1e9 / fuel
     );
 }
 

@@ -376,22 +376,6 @@ fn random_instructions(
     code
 }
 
-/// Whether any of `module`'s branches goes backward, which could loop
-/// forever: such a module is validated but not run, since fuel is counted
-/// only as procedures are entered.
-fn loops(module: &Module) -> bool {
-    module.functions.iter().any(|f| {
-        let mut pc = 0;
-        while let Ok((instruction, len)) = Instruction::decode(&f.code, pc) {
-            if instruction.offset().is_some_and(|o| o < 0) {
-                return true;
-            }
-            pc += len;
-        }
-        false
-    })
-}
-
 /// Validates `module`, and if it is valid, runs it under every strategy,
 /// returning whether it ran. An error is a panic in the VM, which includes
 /// the debug assertions that catch silent corruption (a frame whose slot 0
@@ -399,7 +383,9 @@ fn loops(module: &Module) -> bool {
 /// strategy: valid bytecode may fail, never panic, and no strategy may
 /// change the answer.
 pub fn check(module: &Module) -> Result<bool, String> {
-    if validate(module).is_err() || loops(module) {
+    // A module that loops is run too: backward jumps spend fuel, so the
+    // limit ends it.
+    if validate(module).is_err() {
         return Ok(false);
     }
     let outcomes = [

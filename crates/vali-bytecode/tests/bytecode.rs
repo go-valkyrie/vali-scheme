@@ -599,6 +599,21 @@ fn the_validator_rejects_bad_control_flow() {
     I::Return { src: 0 }.encode(code);
     assert!(rejected(&mid_instruction).contains("branch target"));
 
+    // A loop made of a conditional branch would spend no fuel.
+    let mut backward = module_with(3, |_, f| {
+        f.emit(I::Return { src: 0 });
+    });
+    let code = &mut backward.functions[0].code;
+    code.clear();
+    I::IfLt {
+        a: 1,
+        b: 2,
+        offset: -2,
+    }
+    .encode(code);
+    I::Return { src: 0 }.encode(code);
+    assert!(rejected(&backward).contains("only a jump may branch backward"));
+
     let mut garbage = module_with(2, |_, f| {
         f.emit(I::Return { src: 0 });
     });
