@@ -4,10 +4,23 @@
 //! it, and loading it puts that expander in the isolate, with the loader
 //! the host passes, if any. `eval` then expands only the new code, against
 //! the libraries already compiled, fetching any it imports that are not
-//! there yet. A Rust procedure cannot run Scheme code, so `%eval-prepare`
-//! compiles and loads the code and returns thunks: the body of each library
-//! newly loaded, then the code's own. `eval`, in Scheme, calls them in
-//! order, the last in tail position.
+//! there yet.
+//!
+//! Loading happens before expansion, never during it (ADR 0009 #1), and
+//! the fetch may await (ADR 0026 #28), so `eval`, in Scheme, goes in three
+//! steps. `%eval-plan` reads the code and notes what the expander has
+//! compiled. `%eval-fetch`, an async bridge, walks the code's imports with
+//! the host's loader, which may be an [`AsyncLoader`](crate::AsyncLoader),
+//! into sources of its own, keeping the graph and every answer; with a
+//! synchronous loader it answers at once, so `eval` also runs where
+//! nothing can await. `%eval-prepare` takes the graph, its texts added to
+//! the expander's sources, or, if what is compiled changed since the code
+//! was read, walks again over the answers kept; then it expands, compiles
+//! and loads, and returns thunks: the body of each library newly loaded,
+//! then the code's own. If it needs an answer the fetch did not get,
+//! because another evaluation changed what is compiled meanwhile or a
+//! macro made the name of a library a `cond-expand` tests, it returns
+//! `again`, and `eval` fetches what it needs and prepares again.
 //!
 //! Each new library is registered before its body runs, so the libraries
 //! after it can link to it, and marked instantiating until the body returns
@@ -29,21 +42,87 @@
 //! `(import set ...)` adds to its imports. Its definitions are REPL
 //! globals (`expand::repl_global`).
 
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::task::{Context as TaskContext, Poll, Waker};
 
 use vali_bytecode::Arity;
-use vali_runtime::{Cx, Error, Handle, RustObject, Strategy, Value};
+use vali_runtime::bridge::{Answer, Context, FromScheme};
+use vali_runtime::{Cx, Error, Handle, NativeLibrary, RustObject, Strategy, Value};
 use vali_syntax::{SourceId, Span};
 
 use crate::expand::Expander;
-use crate::library::{self, ImportSet};
-use crate::loader::{self, Identity, Loader};
+use crate::library::{self, ImportSet, LibraryName};
+use crate::loader::{self, AsyncLoader, Fetch, Identity, LoadError, Loader, Source};
+
+/// A future `eval`'s loader gives, which an async bridge can hold.
+type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// The host's loader as `eval` keeps it: synchronous or not, its futures
+/// owning what they need.
+pub(crate) trait EvalLoader: Send + Sync {
+    fn load(
+        self: Arc<Self>,
+        name: LibraryName,
+        importer: Option<Identity>,
+    ) -> BoxFuture<Result<Option<Source>, LoadError>>;
+
+    fn include(
+        self: Arc<Self>,
+        path: String,
+        from: Identity,
+    ) -> BoxFuture<Result<Option<String>, LoadError>>;
+}
+
+/// A synchronous loader, whose answers are ready at once.
+pub(crate) struct SyncLoader(pub(crate) Arc<dyn Loader + Send + Sync>);
+
+impl EvalLoader for SyncLoader {
+    fn load(
+        self: Arc<Self>,
+        name: LibraryName,
+        importer: Option<Identity>,
+    ) -> BoxFuture<Result<Option<Source>, LoadError>> {
+        Box::pin(std::future::ready(self.0.load(&name, importer.as_ref())))
+    }
+
+    fn include(
+        self: Arc<Self>,
+        path: String,
+        from: Identity,
+    ) -> BoxFuture<Result<Option<String>, LoadError>> {
+        Box::pin(std::future::ready(self.0.include(&path, &from)))
+    }
+}
+
+/// An asynchronous loader.
+pub(crate) struct AsyncOf<L>(pub(crate) L);
+
+impl<L: AsyncLoader + Send + Sync + 'static> EvalLoader for AsyncOf<L> {
+    fn load(
+        self: Arc<Self>,
+        name: LibraryName,
+        importer: Option<Identity>,
+    ) -> BoxFuture<Result<Option<Source>, LoadError>> {
+        Box::pin(async move { AsyncLoader::load(&self.0, &name, importer.as_ref()).await })
+    }
+
+    fn include(
+        self: Arc<Self>,
+        path: String,
+        from: Identity,
+    ) -> BoxFuture<Result<Option<String>, LoadError>> {
+        Box::pin(async move { AsyncLoader::include(&self.0, &path, &from).await })
+    }
+}
 
 /// What `eval` needs, kept in the isolate.
 pub(crate) struct Evaluator {
     pub(crate) expander: Expander,
     /// The loader for libraries the program did not load.
-    pub(crate) loader: Option<Arc<dyn Loader + Send + Sync>>,
+    pub(crate) loader: Option<Arc<dyn EvalLoader>>,
     /// How many evaluations there have been, to name each one.
     count: usize,
     /// What the interaction environment imports.
@@ -82,9 +161,21 @@ pub(crate) const EVAL_PROCEDURES: &[&str] = &[
     "%environment",
     "%eval-abandon",
     "%eval-instantiated",
+    "%eval-plan",
     "%eval-prepare",
     "%interaction-environment",
 ];
+
+/// The identity `(vali eval fetch)` is registered under.
+pub(crate) const FETCH_IDENTITY: &str = "vali:vali/eval/fetch";
+
+/// `(vali eval fetch)`: `%eval-fetch`, the step of `eval` that may await.
+pub fn fetch_library() -> Arc<NativeLibrary> {
+    static LIBRARY: OnceLock<Arc<NativeLibrary>> = OnceLock::new();
+    Arc::clone(LIBRARY.get_or_init(|| {
+        Arc::new(NativeLibrary::new(&["vali", "eval", "fetch"]).function("%eval-fetch", fetch))
+    }))
+}
 
 /// Binds the procedures `(scheme eval)` is written over in `cx`. They work
 /// once a program that imports `(scheme eval)` is loaded.
@@ -98,7 +189,8 @@ pub(crate) fn install<S: Strategy>(cx: &mut Cx<S>) -> Result<(), Error> {
         },
         environment,
     )?;
-    cx.define_primitive("%eval-prepare", Arity::exactly(2), eval_prepare)?;
+    cx.define_primitive("%eval-plan", Arity::exactly(2), eval_plan)?;
+    cx.define_primitive("%eval-prepare", Arity::exactly(1), eval_prepare)?;
     cx.define_primitive("%eval-instantiated", Arity::exactly(1), eval_instantiated)?;
     cx.define_primitive("%eval-abandon", Arity::exactly(1), eval_abandon)?;
     cx.define_primitive(
@@ -106,6 +198,7 @@ pub(crate) fn install<S: Strategy>(cx: &mut Cx<S>) -> Result<(), Error> {
         Arity::exactly(0),
         interaction_environment,
     )?;
+    cx.register_native_library(FETCH_IDENTITY, fetch_library());
     Ok(())
 }
 
@@ -161,11 +254,80 @@ fn eval_abandon<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Er
     Ok(Value::UNSPECIFIED)
 }
 
-/// `(%eval-prepare expr environment)`: compiles and loads `expr` in
-/// `environment`, with any library it needs that is not loaded yet, and
-/// returns what to call in order, as `(libraries . thunk)`: `libraries`
-/// lists each new library as `(identity . body)`, and `thunk` runs `expr`.
-fn eval_prepare<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Error> {
+/// One evaluation, from planning to loading: a Scheme value, which the
+/// three steps of `eval` pass along.
+struct Plan(Arc<Mutex<Planned>>);
+
+impl RustObject for Plan {
+    const NAME: &'static str = "eval-plan";
+}
+
+struct Planned {
+    /// The code as a program: its imports and body.
+    program: loader::Program,
+    identity: Identity,
+    interactive: bool,
+    /// The names of the libraries the expander had compiled when the code
+    /// was read, which the fetch leaves out.
+    known: HashSet<LibraryName>,
+    loader: Option<Arc<dyn EvalLoader>>,
+    /// The loader's answers so far, and what preparing asked for that the
+    /// fetch did not get.
+    loads: HashMap<(LibraryName, Option<Identity>), Result<Option<Source>, LoadError>>,
+    includes: HashMap<(String, Identity), Result<Option<String>, LoadError>>,
+    missing_loads: Vec<(LibraryName, Option<Identity>)>,
+    missing_includes: Vec<(String, Identity)>,
+    /// The graph the last fetch walked, into sources of its own, for
+    /// preparing to take instead of walking again.
+    walked: Option<(loader::Graph, vali_syntax::Sources)>,
+}
+
+fn lock(plan: &Mutex<Planned>) -> MutexGuard<'_, Planned> {
+    plan.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A plan, as a bridge's parameter.
+struct PlanRef(Arc<Mutex<Planned>>);
+
+impl FromScheme for PlanRef {
+    const EXPECTED: &'static str = "an evaluation plan";
+
+    unsafe fn from_scheme(cx: &mut dyn Context, v: Value) -> Option<Self> {
+        // SAFETY: passed on to the caller; the borrow is released below.
+        unsafe {
+            let object = cx
+                .borrow_object(v, std::any::TypeId::of::<Plan>(), false)
+                .ok()?;
+            let plan = object
+                .as_ref()
+                .as_any()
+                .downcast_ref::<Plan>()
+                .map(|p| PlanRef(Arc::clone(&p.0)));
+            cx.release_object(v);
+            plan
+        }
+    }
+}
+
+/// The isolate's evaluator, taken out of it while a step uses it.
+fn take_evaluator<S: Strategy>(cx: &mut Cx<S>) -> Result<Box<Evaluator>, Error> {
+    let Some(data) = cx.set_evaluator(None) else {
+        return Err(Error::scheme(
+            "eval: this isolate cannot evaluate code: load a program that imports (scheme eval)",
+        ));
+    };
+    data.downcast::<Evaluator>()
+        .map_err(|_| Error::scheme("eval: the isolate's evaluator is not Vali's"))
+}
+
+/// Evaluated code has no source text, so spans would mean nothing.
+fn compile_error(e: crate::CompileError) -> Error {
+    Error::scheme(format!("eval: {}", e.message))
+}
+
+/// `(%eval-plan expr environment)`: reads `expr` as code to evaluate in
+/// `environment`, and gives the plan the next steps follow.
+fn eval_plan<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Error> {
     // SAFETY: arguments are valid values.
     let expr = unsafe { cx.value_datum(args[0], nowhere()) }
         .ok_or_else(|| Error::scheme("eval: expected an expression or definition as data"))?;
@@ -174,16 +336,219 @@ fn eval_prepare<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Er
     let environment = cx
         .with_object(&environment, |e: &mut Environment| e.clone())
         .map_err(|_| Error::scheme("eval: expected an environment"))?;
-    let Some(data) = cx.set_evaluator(None) else {
-        return Err(Error::scheme(
-            "eval: this isolate cannot evaluate code: load a program that imports (scheme eval)",
-        ));
+    let mut evaluator = take_evaluator(cx)?;
+    let planned = plan(cx, &mut evaluator, expr, environment);
+    cx.set_evaluator(Some(evaluator));
+    let plan = cx.object(Plan(Arc::new(Mutex::new(planned?))))?;
+    cx.get(&plan)
+}
+
+fn plan<S: Strategy>(
+    cx: &mut Cx<S>,
+    evaluator: &mut Evaluator,
+    expr: vali_syntax::Datum,
+    environment: Environment,
+) -> Result<Planned, Error> {
+    let interactive = matches!(environment, Environment::Interaction);
+    let mut body = vec![expr];
+    let sets = match environment {
+        Environment::Imports(sets) => sets,
+        Environment::Interaction => {
+            let mut sets = evaluator.interaction.clone();
+            // `(import set ...)` adds to the interaction environment's
+            // imports, once they compile.
+            if let Some(added) = import_form(&body[0]) {
+                sets.extend(added.map_err(compile_error)?);
+                body.clear();
+            }
+            sets
+        }
     };
-    let mut evaluator = data
-        .downcast::<Evaluator>()
-        .map_err(|_| Error::scheme("eval: the isolate's evaluator is not Vali's"))?;
+    evaluator.count += 1;
+    // A library whose body never returned is fetched again, to be loaded
+    // afresh.
+    let known = evaluator
+        .expander
+        .library_names()
+        .filter(|(_, identity)| !cx.is_abandoned(identity))
+        .map(|(name, _)| name.clone())
+        .collect();
+    Ok(Planned {
+        program: loader::Program {
+            libraries: Vec::new(),
+            imports: sets,
+            implicit: false,
+            body,
+            internal: false,
+        },
+        identity: Identity::new(&format!("eval:{}", evaluator.count)),
+        interactive,
+        known,
+        loader: evaluator.loader.clone(),
+        loads: HashMap::new(),
+        includes: HashMap::new(),
+        missing_loads: Vec::new(),
+        missing_includes: Vec::new(),
+        walked: None,
+    })
+}
+
+/// `(%eval-fetch plan)`: asks the loader what the code's imports need, and
+/// what preparing found missing, keeping the answers in the plan. It
+/// answers at once if the loader does.
+fn fetch(plan: PlanRef) -> Answer<Result<(), Error>> {
+    let mut future: BoxFuture<Result<(), Error>> = Box::pin(fetch_plan(plan.0));
+    match future
+        .as_mut()
+        .poll(&mut TaskContext::from_waker(Waker::noop()))
+    {
+        Poll::Ready(done) => Answer::Now(done),
+        Poll::Pending => Answer::Later(future),
+    }
+}
+
+async fn fetch_plan(plan: Arc<Mutex<Planned>>) -> Result<(), Error> {
+    let (program, identity, known, loader, missing_loads, missing_includes) = {
+        let mut planned = lock(&plan);
+        let Some(loader) = planned.loader.clone() else {
+            return Ok(());
+        };
+        (
+            planned.program.clone(),
+            planned.identity.clone(),
+            planned.known.clone(),
+            loader,
+            std::mem::take(&mut planned.missing_loads),
+            std::mem::take(&mut planned.missing_includes),
+        )
+    };
+    let recording = Recording { plan, loader };
+    for (name, importer) in missing_loads {
+        let _ = recording.fetch(&name, importer.as_ref()).await;
+    }
+    for (path, from) in missing_includes {
+        let _ = recording.include(&path, &from).await;
+    }
+    // The walk reads into sources of its own, outside the isolate's lock;
+    // preparing adds them to the expander's. A walk that fails is walked
+    // again there, over the answers kept, which reports the error.
+    let mut sources = vali_syntax::Sources::new();
+    let walked = loader::fetch_with(&program, &identity, &recording, &mut sources, &|name| {
+        known.contains(name)
+    })
+    .await;
+    lock(&recording.plan).walked = walked.ok().map(|graph| (graph, sources));
+    Ok(())
+}
+
+/// The loader as the fetch walks with it, keeping each answer.
+struct Recording {
+    plan: Arc<Mutex<Planned>>,
+    loader: Arc<dyn EvalLoader>,
+}
+
+impl Fetch for Recording {
+    fn fetch(
+        &self,
+        name: &LibraryName,
+        importer: Option<&Identity>,
+    ) -> impl Future<Output = Result<Option<Source>, LoadError>> {
+        let key = (name.clone(), importer.cloned());
+        let kept = lock(&self.plan).loads.get(&key).cloned();
+        let plan = Arc::clone(&self.plan);
+        let loader = Arc::clone(&self.loader);
+        async move {
+            if let Some(kept) = kept {
+                return kept;
+            }
+            let answer = loader.load(key.0.clone(), key.1.clone()).await;
+            lock(&plan).loads.insert(key, answer.clone());
+            answer
+        }
+    }
+
+    fn include(
+        &self,
+        path: &str,
+        from: &Identity,
+    ) -> impl Future<Output = Result<Option<String>, LoadError>> {
+        let key = (path.to_owned(), from.clone());
+        let kept = lock(&self.plan).includes.get(&key).cloned();
+        let plan = Arc::clone(&self.plan);
+        let loader = Arc::clone(&self.loader);
+        async move {
+            if let Some(kept) = kept {
+                return kept;
+            }
+            let answer = loader.include(key.0.clone(), key.1.clone()).await;
+            lock(&plan).includes.insert(key, answer.clone());
+            answer
+        }
+    }
+}
+
+/// The fetch's answers, as a loader to walk with under the isolate's lock:
+/// one it lacks is noted as missing, and answered as no library.
+struct Fetched(Arc<Mutex<Planned>>);
+
+impl Fetched {
+    fn missed(&self) -> bool {
+        let planned = lock(&self.0);
+        !planned.missing_loads.is_empty() || !planned.missing_includes.is_empty()
+    }
+}
+
+impl Loader for Fetched {
+    fn load(
+        &self,
+        name: &LibraryName,
+        importer: Option<&Identity>,
+    ) -> Result<Option<Source>, LoadError> {
+        let mut planned = lock(&self.0);
+        if planned.loader.is_none() {
+            return Ok(None);
+        }
+        let key = (name.clone(), importer.cloned());
+        match planned.loads.get(&key) {
+            Some(answer) => answer.clone(),
+            None => {
+                planned.missing_loads.push(key);
+                Ok(None)
+            }
+        }
+    }
+
+    fn include(&self, path: &str, from: &Identity) -> Result<Option<String>, LoadError> {
+        let mut planned = lock(&self.0);
+        if planned.loader.is_none() {
+            return Ok(None);
+        }
+        let key = (path.to_owned(), from.clone());
+        match planned.includes.get(&key) {
+            Some(answer) => answer.clone(),
+            None => {
+                planned.missing_includes.push(key);
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// `(%eval-prepare plan)`: compiles and loads the code, with any library
+/// it needs that is not loaded yet, and returns what to call in order, as
+/// `(libraries . thunk)`: `libraries` lists each new library as
+/// `(identity . body)`, and `thunk` runs the code. Or `again`, if it needs
+/// an answer the fetch did not get: it is noted for the next fetch.
+fn eval_prepare<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Error> {
+    // SAFETY: arguments are valid values.
+    let plan = unsafe { cx.root(args[0]) };
+    let plan = cx
+        .with_object(&plan, |p: &mut Plan| Arc::clone(&p.0))
+        .map_err(|_| Error::scheme("eval: expected an evaluation plan"))?;
+    let mut evaluator = take_evaluator(cx)?;
     let mut libraries = Vec::new();
-    let thunk = prepare(cx, &mut evaluator, expr, environment, &mut libraries);
+    let fetched = Fetched(plan);
+    let thunk = prepare(cx, &mut evaluator, &fetched, &mut libraries);
     // A bridge that panicked in a macro poisons this isolate as one called
     // here does, and no code sees a condition for it (ADR 0026 #18).
     let panic = match &thunk {
@@ -194,17 +559,22 @@ fn eval_prepare<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Er
     if let Some(panic) = panic {
         return Err(cx.poison_with(panic));
     }
-    let prepared = thunk.and_then(|thunk| {
-        let mut list = Handle::empty_list();
-        for (identity, body) in libraries.iter().rev() {
-            let identity = cx.string(identity)?;
-            let library = cx.cons(&identity, body)?;
-            list = cx.cons(&library, &list)?;
+    let again = fetched.missed();
+    let prepared = match thunk {
+        _ if again => cx.symbol("again").and_then(|s| cx.get(&s)),
+        Err(e) => Err(e),
+        Ok(thunk) => {
+            let mut list = Handle::empty_list();
+            for (identity, body) in libraries.iter().rev() {
+                let identity = cx.string(identity)?;
+                let library = cx.cons(&identity, body)?;
+                list = cx.cons(&library, &list)?;
+            }
+            let prepared = cx.cons(&list, &thunk)?;
+            cx.get(&prepared)
         }
-        let prepared = cx.cons(&list, &thunk)?;
-        cx.get(&prepared)
-    });
-    if prepared.is_err() {
+    };
+    if again || prepared.is_err() {
         // No body will run: nothing may link to these libraries.
         for (identity, _) in &libraries {
             cx.abandon_instantiating(identity);
@@ -213,19 +583,19 @@ fn eval_prepare<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Er
     prepared
 }
 
-/// A loader to fetch with: the host's, or none.
+/// A loader to compile with: the host's, or none.
 pub(crate) struct Fetcher<'a>(pub(crate) Option<&'a (dyn Loader + Send + Sync)>);
 
 impl Loader for Fetcher<'_> {
     fn load(
         &self,
-        name: &library::LibraryName,
+        name: &LibraryName,
         importer: Option<&Identity>,
-    ) -> Result<Option<loader::Source>, loader::LoadError> {
+    ) -> Result<Option<Source>, LoadError> {
         self.0.map_or(Ok(None), |l| l.load(name, importer))
     }
 
-    fn include(&self, path: &str, from: &Identity) -> Result<Option<String>, loader::LoadError> {
+    fn include(&self, path: &str, from: &Identity) -> Result<Option<String>, LoadError> {
         self.0.map_or(Ok(None), |l| l.include(path, from))
     }
 }
@@ -245,73 +615,76 @@ fn import_form(expr: &vali_syntax::Datum) -> Option<Result<Vec<ImportSet>, crate
 fn prepare<S: Strategy>(
     cx: &mut Cx<S>,
     evaluator: &mut Evaluator,
-    expr: vali_syntax::Datum,
-    environment: Environment,
+    fetched: &Fetched,
     libraries: &mut Vec<(String, Handle)>,
 ) -> Result<Handle, Error> {
-    // Evaluated code has no source text, so spans would mean nothing.
-    let compile_error = |e: crate::CompileError| Error::scheme(format!("eval: {}", e.message));
-    let interactive = matches!(environment, Environment::Interaction);
-    let mut body = vec![expr];
-    let sets = match environment {
-        Environment::Imports(sets) => sets,
-        Environment::Interaction => {
-            let mut sets = evaluator.interaction.clone();
-            // `(import set ...)` adds to the interaction environment's
-            // imports, once they compile.
-            if let Some(added) = import_form(&body[0]) {
-                sets.extend(added.map_err(compile_error)?);
-                body.clear();
-            }
-            sets
-        }
+    // The libraries compiled now, which the fetch's walk left out if they
+    // were compiled when the code was read.
+    let known: HashSet<LibraryName> = evaluator
+        .expander
+        .library_names()
+        .filter(|(_, identity)| !cx.is_abandoned(identity))
+        .map(|(name, _)| name.clone())
+        .collect();
+    let (program, identity, interactive, walked) = {
+        let mut planned = lock(&fetched.0);
+        let walked = planned.walked.take().filter(|_| planned.known == known);
+        (
+            planned.program.clone(),
+            planned.identity.clone(),
+            planned.interactive,
+            walked,
+        )
     };
-    evaluator.count += 1;
+    let sets = program.imports.clone();
+    let body = program.body.clone();
     // The macros it runs are held to the caps the host set (ADR 0023).
     evaluator.expander.set_caps(&cx.config());
-    let identity = Identity::new(&format!("eval:{}", evaluator.count));
-    let program = loader::Program {
-        libraries: Vec::new(),
-        imports: sets.clone(),
-        implicit: false,
-        body: body.clone(),
-        internal: false,
-    };
-    let fetcher = Fetcher(evaluator.loader.as_deref());
     let expander = &mut evaluator.expander;
     // Libraries compiled already are not fetched again, so their sources
     // are not read again either.
     let mut sources = std::mem::take(&mut expander.sources);
     // A `cond-expand` in the code, or in a library compiled for it, that
-    // tests a library its source never names asks the loader then.
-    let resolver: crate::expand::Resolver = match &evaluator.loader {
-        Some(loader) => {
-            let loader = Arc::clone(loader);
-            Arc::new(move |name, importer| {
-                matches!(
-                    loader.load(name, Some(&Identity::new(importer))),
-                    Ok(Some(_))
-                )
-            })
+    // tests a library its source never names asks the fetch's answers
+    // then, and if the fetch did not ask, the next fetch does.
+    let asked = Arc::clone(&fetched.0);
+    expander.set_resolver(Some(Arc::new(move |name, importer| {
+        let mut planned = lock(&asked);
+        if planned.loader.is_none() {
+            return Some(false);
         }
-        None => Arc::new(|_, _| false),
+        let key = (name.clone(), Some(Identity::new(importer)));
+        match planned.loads.get(&key) {
+            Some(answer) => Some(matches!(answer, Ok(Some(_)))),
+            None => {
+                planned.missing_loads.push(key);
+                None
+            }
+        }
+    })));
+    let graph = match walked {
+        // Nothing was compiled since the code was read, so the fetch walked
+        // as preparing would: its graph is used, its texts read once.
+        Some((mut graph, walked_sources)) => {
+            graph.move_sources(&sources.absorb(&walked_sources));
+            Ok(graph)
+        }
+        // Otherwise it walks again, over the answers the fetch kept.
+        None => loader::fetch_beyond(
+            &program,
+            &identity,
+            fetched,
+            &mut sources,
+            // A library whose body never returned is fetched again, to be
+            // loaded afresh.
+            &|name| known.contains(name),
+            &loader::Available::new(),
+        ),
     };
-    expander.set_resolver(Some(resolver));
-    let graph = loader::fetch_beyond(
-        &program,
-        &identity,
-        &fetcher,
-        &mut sources,
-        // A library whose body never returned is fetched again, to be
-        // loaded afresh.
-        &|name| {
-            expander
-                .library_identity(name)
-                .is_some_and(|identity| !cx.is_abandoned(identity))
-        },
-        &loader::Available::new(),
-    );
     expander.sources = sources;
+    if fetched.missed() {
+        return Err(Error::scheme("eval: fetching again"));
+    }
     let graph = graph.map_err(compile_error)?;
     expander.add_includes(graph.includes);
     // Answers hold for one evaluation: the loader may serve more
@@ -350,10 +723,20 @@ fn prepare<S: Strategy>(
             expander.add_native(library_identity, Arc::clone(native));
             cx.register_native_library(library_identity, Arc::clone(native));
         }
+        let mark = expander.mark();
         for name in names {
             expander.name_next(name);
         }
-        let module = crate::compile_library(expander, library).map_err(compile_error)?;
+        let module = match crate::compile_library(expander, library) {
+            Ok(module) => module,
+            Err(e) => {
+                // It compiles again, whole, once the fetch has the answer
+                // it stopped for, or the next evaluation asks for it.
+                expander.forget_failed_library(mark);
+                expander.take_needed();
+                return Err(compile_error(e));
+            }
+        };
         if cx.library(library_identity).is_none() {
             // One the isolate has already keeps the interface it was
             // loaded with.
@@ -378,7 +761,12 @@ fn prepare<S: Strategy>(
         expander.program(identity.as_str(), &sets, false, &body, false)
     };
     expander.optimise = true;
+    // A test the fetch had no answer for stopped expansion: nothing loads.
+    expander.take_needed();
     let loaded = body.map_err(compile_error).and_then(|body| {
+        if fetched.missed() {
+            return Err(Error::scheme("eval: fetching again"));
+        }
         if crate::uses_syntax(&body) {
             crate::merge_syntax_data(cx, expander.syntax_data())?;
         }

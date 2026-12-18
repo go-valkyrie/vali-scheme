@@ -188,7 +188,7 @@ impl<L: Loader + Sync> AsyncLoader for L {
 }
 
 /// What fetching needs from a loader of either kind.
-trait Fetch {
+pub(crate) trait Fetch {
     fn fetch(
         &self,
         name: &LibraryName,
@@ -400,6 +400,11 @@ const NATIVE: &[(
         &["vali", "async", "primitives"],
         "vali:vali/async/primitives",
         vali_runtime::futures::library,
+    ),
+    (
+        &["vali", "eval", "fetch"],
+        crate::eval::FETCH_IDENTITY,
+        crate::eval::fetch_library,
     ),
 ];
 

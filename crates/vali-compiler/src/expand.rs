@@ -292,7 +292,10 @@ pub(crate) fn repl_global(name: &str) -> String {
 }
 
 /// Asks a loader whether it has a library, for the identity importing it.
-pub(crate) type Resolver = Arc<dyn Fn(&LibraryName, &str) -> bool + Send + Sync>;
+/// Whether a library is available to an importer's `cond-expand`, or
+/// `None` if the answer is not at hand yet: expansion notes it as needed,
+/// as with no resolver.
+pub(crate) type Resolver = Arc<dyn Fn(&LibraryName, &str) -> Option<bool> + Send + Sync>;
 
 pub(crate) struct Expander {
     pub(crate) vars: Vec<VarInfo>,
@@ -501,7 +504,12 @@ impl Expander {
             }
             return None;
         };
-        let found = resolver(name, importer);
+        let Some(found) = resolver(name, importer) else {
+            if self.needed.is_none() {
+                self.needed = Some((name.clone(), importer.to_owned()));
+            }
+            return None;
+        };
         self.available.insert(name.clone(), found);
         Some(found)
     }
@@ -682,11 +690,11 @@ impl Expander {
         self.by_name.contains_key(name)
     }
 
-    /// The identity of the library compiled under `name`, if there is one.
-    pub(crate) fn library_identity(&self, name: &LibraryName) -> Option<&str> {
+    /// Each name a library is compiled under, with its identity.
+    pub(crate) fn library_names(&self) -> impl Iterator<Item = (&LibraryName, &str)> {
         self.by_name
-            .get(name)
-            .map(|&unit| self.units[unit].identity.as_str())
+            .iter()
+            .map(|(name, &unit)| (name, self.units[unit].identity.as_str()))
     }
 
     /// The compiled module of `unit`, if it has one, to load another
