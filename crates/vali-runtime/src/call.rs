@@ -106,6 +106,10 @@ pub(crate) struct Account {
     /// those that are, woken as the root call is driven again.
     starving: AtomicBool,
     starved: Mutex<Vec<Waker>>,
+    /// The tasks `spawn` started in the chain, which the root call runs
+    /// while its own run waits, and which closing the account cancels
+    /// (ADR 0027 #1 and #3).
+    spawned: Mutex<Vec<crate::futures::Spawned>>,
 }
 
 impl Account {
@@ -117,6 +121,7 @@ impl Account {
             closed: AtomicBool::new(false),
             starving: AtomicBool::new(false),
             starved: Mutex::new(Vec::new()),
+            spawned: Mutex::new(Vec::new()),
         });
         account.set_options(options);
         account
@@ -159,10 +164,20 @@ impl Account {
     }
 
     /// Closes the account, and wakes the calls waiting on it, to fail.
+    /// The tasks spawned in it are cancelled.
     fn close(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
             self.feed();
         }
+        let spawned = std::mem::take(&mut *self.spawned());
+        for task in spawned {
+            task.cancel();
+        }
+    }
+
+    /// The tasks spawned in the chain.
+    pub(crate) fn spawned(&self) -> std::sync::MutexGuard<'_, Vec<crate::futures::Spawned>> {
+        self.spawned.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Notes that a call in the chain waits for fuel, to be woken by `feed`.
@@ -639,7 +654,20 @@ impl<R: Runtime, T> Future for Call<R, T> {
             value = Some(convert(cx, handle)?);
             Ok(())
         };
-        let polled = std::task::ready!(this.drive.poll_run(&mut this.run, task, &mut finish));
+        let polled = match this.drive.poll_run(&mut this.run, task, &mut finish) {
+            Poll::Ready(polled) => polled,
+            Poll::Pending if !this.owns => return Poll::Pending,
+            // While its own run waits, a root call runs the tasks its chain
+            // spawned (ADR 0027 #1).
+            Poll::Pending => match crate::futures::poll_spawned(&this.run.account, task) {
+                // One failed with an error no handler sees, an exit say,
+                // which ends the call.
+                Err(e) => Err(Stop::Failed(e)),
+                // One ran out of fuel: the host refuels the root.
+                Ok(()) if this.run.account.starving() => Err(Stop::OutOfFuel),
+                Ok(()) => return Poll::Pending,
+            },
+        };
         match polled {
             Ok(()) => {
                 this.run.step = None;
