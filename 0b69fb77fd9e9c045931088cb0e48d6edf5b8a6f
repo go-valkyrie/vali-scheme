@@ -18,6 +18,24 @@
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     },
     {
+      "unresolved": false,
+      "key": {
+        "uuid": "6bc852c0_cb594251",
+        "filename": "crates/vali-runtime/src/isolate.rs",
+        "patchSetId": 1
+      },
+      "lineNbr": 342,
+      "author": {
+        "id": 1004381
+      },
+      "writtenOn": "2026-12-18T18:48:06Z",
+      "side": 1,
+      "message": "Fixed: the root call\u0027s poll records where it began in the account, and each run it drives on its thread takes what is left of the budget (`Account::poll_left`). A run driven elsewhere still measures its own. Test: `async_bridges::ready_bridges_end_the_poll_at_its_budget` (no pause on patch set 1, about 20 now).",
+      "parentUuid": "69b0a731_0bf57527",
+      "revId": "0b69fb77fd9e9c045931088cb0e48d6edf5b8a6f",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
       "unresolved": true,
       "key": {
         "uuid": "f699a11c_7c1b5d1d",
@@ -31,6 +49,24 @@
       "writtenOn": "2026-12-18T17:14:22Z",
       "side": 1,
       "message": "Likely bug, by reading only: a `call_in` child that runs out of fuel while another task drives it stores only its own waker here, so the root call is never woken to report `OutOfFuel`. `Account::starve` keeps only the child\u0027s waker; the root\u0027s needs waking too (or the account needs to hold it) so the host learns it must refuel.",
+      "revId": "0b69fb77fd9e9c045931088cb0e48d6edf5b8a6f",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "028beb1c_fe059478",
+        "filename": "crates/vali-runtime/src/isolate.rs",
+        "patchSetId": 1
+      },
+      "lineNbr": 412,
+      "author": {
+        "id": 1004381
+      },
+      "writtenOn": "2026-12-18T18:48:06Z",
+      "side": 1,
+      "message": "Fixed: the account keeps the root call\u0027s waker from its last poll, and `starve` wakes it. The root stops with `OutOfFuel` once (`stop_for_starving`). Its next poll, refuelled or not, lets the waiting calls try again. Test: `async_bridges::a_callback_elsewhere_that_runs_out_wakes_its_call`, whose callback is driven by a thread of its own (it timed out on patch set 1).",
+      "parentUuid": "f699a11c_7c1b5d1d",
       "revId": "0b69fb77fd9e9c045931088cb0e48d6edf5b8a6f",
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     }
