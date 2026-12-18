@@ -75,6 +75,15 @@ pub enum Error {
     /// Scheme code raised an error. Until Scheme has conditions, errors
     /// unwind to the host with a backtrace.
     Scheme(Box<SchemeError>),
+    /// Source text did not compile: a program, or what it imports (ADR
+    /// 0028 #4).
+    Compile(Box<vali_syntax::Diagnostic>),
+}
+
+impl From<vali_syntax::Diagnostic> for Error {
+    fn from(diagnostic: vali_syntax::Diagnostic) -> Error {
+        Error::Compile(Box::new(diagnostic))
+    }
 }
 
 /// Which cap an [`Error::LimitExceeded`] reached.
@@ -294,6 +303,7 @@ impl fmt::Display for Error {
                 "the isolate does not count fuel: make it with HeapConfig::metered to limit it",
             ),
             Error::Poisoned(what) => write!(f, "the isolate is poisoned: {what}"),
+            Error::Compile(diagnostic) => diagnostic.fmt(f),
             Error::Scheme(e) => {
                 f.write_str(&e.message)?;
                 for frame in &e.backtrace {

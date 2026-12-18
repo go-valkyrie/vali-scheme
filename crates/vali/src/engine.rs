@@ -3,7 +3,7 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use vali_compiler::{Cache, Chain, CompileError, Identity, LibraryName, Loader, Program};
+use vali_compiler::{Cache, Chain, Identity, LibraryName, Loader, Program};
 use vali_runtime::bridge::FromScheme;
 use vali_runtime::{
     Call, Callable, DefaultStrategy, Error, HeapConfig, IntoArgs, Runtime, SchemeFn, Smol, Strategy,
@@ -88,19 +88,20 @@ impl Default for Engine {
 impl<S: Strategy, R: Runtime> Engine<S, R> {
     /// Compiles the program `source`, with the libraries it imports from
     /// the engine's loaders and Vali's own, and from the cache if it has one.
-    pub fn compile(&self, source: &str) -> Result<Program, CompileError> {
+    /// An error that it does not compile is [`Error::Compile`].
+    pub fn compile(&self, source: &str) -> Result<Program, Error> {
         self.compile_as(source, &Identity::new("program"))
     }
 
     /// As [`Engine::compile`], for a program whose identity is `identity`:
     /// what its errors and backtraces name it, and what a loader decides
     /// its includes by.
-    pub fn compile_as(&self, source: &str, identity: &Identity) -> Result<Program, CompileError> {
+    pub fn compile_as(&self, source: &str, identity: &Identity) -> Result<Program, Error> {
         let loader = &*self.shared.loader;
-        match &self.shared.cache {
-            Some(cache) => vali_compiler::compile_program_cached(source, identity, loader, cache),
-            None => vali_compiler::compile_program(source, identity, loader),
-        }
+        Ok(match &self.shared.cache {
+            Some(cache) => vali_compiler::compile_program_cached(source, identity, loader, cache)?,
+            None => vali_compiler::compile_program(source, identity, loader)?,
+        })
     }
 
     /// A fresh isolate, its primitives installed, whose `eval` finds

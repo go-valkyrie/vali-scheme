@@ -113,7 +113,7 @@ pub mod ports {
 
 /// Where source text comes from, for errors and tools (ADR 0014).
 pub mod diag {
-    pub use vali_syntax::{Location, SourceId, Sources, Span};
+    pub use vali_syntax::{Diagnostic, Location, SourceId, Sources, Span};
 }
 
 /// Loading libraries (ADR 0009): the loaders a host gives the compiler,
@@ -130,8 +130,8 @@ pub mod load {
 #[cfg(feature = "eval")]
 pub mod compile {
     pub use vali_compiler::{
-        Artifacts, CompileError, Program, compile_program, compile_program_cached,
-        compile_program_with, load, load_with, standard_libraries,
+        Artifacts, Program, compile_program, compile_program_cached, compile_program_with, load,
+        load_with, standard_libraries,
     };
 }
 
