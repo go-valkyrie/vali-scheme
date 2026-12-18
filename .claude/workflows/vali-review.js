@@ -112,7 +112,7 @@ Context gathered for you:
 - It relies on: ${brief.relies_on.join('; ')}
 - Related work: ${brief.related_work}
 
-Probing: when something looks off, check it by running it, never in this working tree. Make a scratch dir with \`mktemp -d\`. For Scheme behaviour, follow the "Probe what looks wrong" section of .claude/skills/gerrit-review/SKILL.md. For a Rust claim, write a tiny cargo crate there.
+Probing: when something looks off, check it by running it, never in this working tree. Make a scratch dir with \`mktemp -d\`. For Scheme behaviour, and for shell scripts, CI workflows and other tooling, follow the "Probe what looks wrong" section of .claude/skills/gerrit-review/SKILL.md. For a Rust claim, write a tiny cargo crate there.
 
 Report every finding you can point to. Severity decides blocking vs not_blocking vs nit; it never decides whether you report it. Give it only in the severity field, never in problem, evidence or fix: a skeptic grades each finding without seeing yours.
 
@@ -131,7 +131,7 @@ const DIMENSIONS = [
   },
   {
     key: 'prober',
-    code: 'Probe it: build the change in a scratch copy and run it. Try the edges, adversarial inputs, and the values real programs would use but its tests do not. Time anything whose cost could grow at N, 4N and 16N and say how it grows. Report what you ran and what it printed.',
+    code: 'Probe it: build the change in a scratch copy and run it. Try the edges, adversarial inputs, and the values real programs would use but its tests do not. Time anything whose cost could grow at N, 4N and 16N and say how it grows. List every failure path the change adds or touches (each external call and what it can return, each argument it parses, each error it reports) and run each one at least once; for shell scripts and tooling, run shellcheck -x, try the argument orders and misspellings, and stub any network call with a local server that answers success, a 4xx, a 5xx and nothing, as SKILL.md describes. Check that each message printed is true on the path that prints it. Report what you ran and what it printed, and list the failure paths you ran as checked lines.',
     design: 'Probe its Rust claims in a scratch cargo crate: do the traits, blanket impls and bounds it describes compile and stay coherent; is a future it says is Send actually Send (and !Send where it says so); can each signature it shows be written in stable Rust; does an API sketch type-check when stubbed out? Report the code you compiled and the compiler output.',
   },
   {
