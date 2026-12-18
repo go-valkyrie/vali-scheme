@@ -35,6 +35,8 @@ pub struct Port {
     /// Whether `read` has passed a `#!fold-case` directive, and no
     /// `#!no-fold-case` since: it folds what it reads next (R7RS 2.1).
     fold_case: bool,
+    /// Where reading had got to when the readers were last charged.
+    billed: usize,
 }
 
 #[derive(Debug)]
@@ -47,6 +49,15 @@ enum Data {
 
 impl RustObject for Port {
     const NAME: &'static str = "port";
+
+    /// What was read since the last charge, as copying as many bytes
+    /// costs: a reader's cost is only known once it has read.
+    fn take_fuel(&mut self) -> u64 {
+        let at = self.position();
+        let read = at.saturating_sub(self.billed);
+        self.billed = at;
+        crate::costs::per(read, crate::costs::COPIED)
+    }
 
     fn write(&self, out: &mut String) {
         let direction = if self.input { "input" } else { "output" };
@@ -88,6 +99,7 @@ impl Port {
             open: true,
             sink: None,
             fold_case: false,
+            billed: 0,
             data: Data::Text {
                 text: text.into(),
                 at: 0,
@@ -102,6 +114,7 @@ impl Port {
             open: true,
             sink: None,
             fold_case: false,
+            billed: 0,
             data: Data::Text {
                 text: String::new(),
                 at: 0,
@@ -116,6 +129,7 @@ impl Port {
             open: true,
             sink: None,
             fold_case: false,
+            billed: 0,
             data: Data::Binary { bytes, at: 0 },
         }
     }
@@ -127,6 +141,7 @@ impl Port {
             open: true,
             sink: None,
             fold_case: false,
+            billed: 0,
             data: Data::Binary {
                 bytes: Vec::new(),
                 at: 0,
@@ -236,6 +251,22 @@ impl Port {
         match (&mut self.data, !self.input && self.open) {
             (Data::Binary { bytes, .. }, true) => Ok(bytes),
             _ => Err("expected an open binary output port".into()),
+        }
+    }
+
+    /// How many bytes of input are left to read: none for an output port.
+    fn unread(&self) -> usize {
+        match (&self.data, self.input) {
+            (Data::Text { text, at }, true) => text.len() - at,
+            (Data::Binary { bytes, at }, true) => bytes.len() - at,
+            _ => 0,
+        }
+    }
+
+    /// Where reading has got to, in bytes.
+    fn position(&self) -> usize {
+        match &self.data {
+            Data::Text { at, .. } | Data::Binary { at, .. } => *at,
         }
     }
 
@@ -566,9 +597,22 @@ pub(crate) fn write_to<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Va
 /// `(%read port)`: the next datum from a textual input port, or the
 /// end-of-file object.
 pub(crate) fn read<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Error> {
-    let read = cx
-        .with_port("read", args[0], Port::read_datum)?
-        .map_err(|e| Error::read_error(format!("read: {e}")))?;
+    // Parsing is charged too: what the datum took, or all that was left
+    // if it failed, which reading may have scanned and consumes nothing.
+    let (read, fuel) = cx.with_port("read", args[0], |port| {
+        let before = port.unread();
+        let read = port.read_datum();
+        let parsed = match read {
+            Ok(_) => before - port.unread(),
+            Err(_) => before,
+        };
+        (
+            read,
+            port.take_fuel() + crate::costs::per(parsed, crate::costs::HASHED),
+        )
+    })?;
+    cx.charge_after(fuel);
+    let read = read.map_err(|e| Error::read_error(format!("read: {e}")))?;
     match read {
         Read::Value(datum) => cx.datum_raw(&datum),
         Read::Eof => Ok(Value::EOF),

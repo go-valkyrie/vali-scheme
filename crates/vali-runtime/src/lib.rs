@@ -19,6 +19,7 @@ pub mod bridge;
 mod call;
 mod code;
 mod continuations;
+mod costs;
 mod counters;
 mod counting;
 mod cx;
@@ -55,7 +56,7 @@ mod trampoline;
 mod value;
 mod vm;
 
-pub use bridge::{NativeFunction, NativeLibrary, Obj};
+pub use bridge::{CostArgs, NativeFunction, NativeLibrary, Obj};
 pub use call::{Call, CallContext, CallOptions, Callable, IntoArgs, SchemeFn, Stopped};
 pub use code::{Code, ModuleId, NativeFn};
 pub use counters::Counters;
