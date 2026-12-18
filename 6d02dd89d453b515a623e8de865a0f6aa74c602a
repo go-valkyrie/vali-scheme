@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "ed097f24_31201534",
+        "filename": "crates/vali-compiler/src/eval.rs",
+        "patchSetId": 1
+      },
+      "lineNbr": 642,
+      "author": {
+        "id": 1040172
+      },
+      "writtenOn": "2026-12-18T17:14:10Z",
+      "side": 1,
+      "message": "Regression (confirmed by probe): a fetched library whose body uses a macro that expands to `cond-expand` now fails with \"x is not bound\", where the parent (fbb6223) returns `missing` for the same input.\n\nThe `cond-expand` only appears after macro expansion, so the fetch\u0027s walk never sees it and its library test is answered through this resolver instead. I haven\u0027t pinned down exactly where the body ends up linked without its binding, but this is the path the failing case goes through. A test in `async_eval.rs` with a macro that expands to `cond-expand` testing a library the loader serves would hold it.",
+      "revId": "6d02dd89d453b515a623e8de865a0f6aa74c602a",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    }
+  ]
+}
