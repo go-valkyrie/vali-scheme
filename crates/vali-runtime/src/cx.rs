@@ -58,6 +58,9 @@ pub struct Cx<S: Strategy> {
     /// Libraries unregistered because their bodies never returned, which
     /// the next `eval` that imports them loads afresh.
     pub(crate) abandoned: std::collections::HashSet<Box<str>>,
+    /// The libraries `eval` registered whose bodies have not returned, by
+    /// any task, and the calls waiting for them (ADR 0026 #29).
+    pub(crate) instantiating: HashMap<Box<str>, crate::instantiating::Instantiating>,
     /// The identity of each library by the name a program imported it
     /// under, written as `library_key` writes it, so a host names a library
     /// as its source does (ADR 0026 #5).
@@ -257,6 +260,7 @@ impl<S: Strategy> Cx<S> {
             extra_features: Vec::new(),
             libraries: HashMap::new(),
             abandoned: Default::default(),
+            instantiating: HashMap::new(),
             library_names: HashMap::new(),
             interfaces: HashMap::new(),
             awaitable: false,

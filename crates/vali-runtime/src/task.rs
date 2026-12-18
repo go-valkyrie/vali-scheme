@@ -176,7 +176,42 @@ pub(crate) struct Parked {
     pub(crate) task: Task,
     /// Set when its [`Paused`] is dropped: the isolate tears the run down
     /// at its next entry (ADR 0026 #23).
-    pub(crate) closed: Arc<AtomicBool>,
+    pub(crate) closed: Arc<Closed>,
+}
+
+/// Whether a paused run's [`Paused`] was dropped, and the wakers of the
+/// calls waiting for the libraries it is instantiating, which wake to have
+/// the run torn down (ADR 0026 #29).
+#[derive(Default)]
+pub(crate) struct Closed {
+    flag: AtomicBool,
+    wakers: std::sync::Mutex<Vec<std::task::Waker>>,
+}
+
+impl Closed {
+    pub(crate) fn load(&self, order: Ordering) -> bool {
+        self.flag.load(order)
+    }
+
+    /// Sets it, waking the calls waiting for it.
+    pub(crate) fn store(&self, closed: bool, order: Ordering) {
+        self.flag.store(closed, order);
+        if closed {
+            let wakers =
+                std::mem::take(&mut *self.wakers.lock().unwrap_or_else(|e| e.into_inner()));
+            for waker in wakers {
+                waker.wake();
+            }
+        }
+    }
+
+    /// Wakes `waker` once it is set.
+    pub(crate) fn wake_when_closed(&self, waker: &std::task::Waker) {
+        let mut wakers = self.wakers.lock().unwrap_or_else(|e| e.into_inner());
+        if !wakers.iter().any(|w| w.will_wake(waker)) {
+            wakers.push(waker.clone());
+        }
+    }
 }
 
 /// A run that paused because its fuel ran out, its task parked in the
@@ -192,7 +227,7 @@ pub(crate) struct Parked {
 pub struct Paused {
     pub(crate) slot: usize,
     /// `None` once the run is claimed back by `resume`.
-    pub(crate) closed: Option<Arc<AtomicBool>>,
+    pub(crate) closed: Option<Arc<Closed>>,
     /// For a run paused at an async bridge, the future it waits on, until
     /// it resolves.
     pub(crate) awaiting: Option<Awaiting>,
@@ -201,7 +236,7 @@ pub struct Paused {
 impl Paused {
     /// Takes the run back to resume it, so dropping this does not discard
     /// it.
-    pub(crate) fn claim(mut self) -> (usize, Arc<AtomicBool>) {
+    pub(crate) fn claim(mut self) -> (usize, Arc<Closed>) {
         let closed = self.closed.take().expect("a paused run is claimed once");
         (self.slot, closed)
     }
