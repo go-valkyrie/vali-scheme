@@ -9,6 +9,7 @@ mod bridges;
 mod cache;
 mod calls;
 mod compile;
+mod costs;
 mod futures;
 mod hostile;
 mod lazy;

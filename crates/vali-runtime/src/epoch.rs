@@ -41,7 +41,7 @@ impl<S: Strategy> Cx<S> {
             return Vec::new();
         }
         // SAFETY: passed on to the caller.
-        let mut roots = unsafe { self.frame_roots(fp) };
+        let mut roots = unsafe { self.frame_roots(fp, None) };
         roots.extend(self.control_values().filter(|v| v.is_pointer()));
         roots
     }
@@ -62,9 +62,15 @@ impl<S: Strategy> Cx<S> {
                 // callers and keeps the bridge in slot 0 (`frame_slots`);
                 // or in the entry frame, which holds nothing live.
                 unsafe {
-                    match pending.delivery {
-                        Some(Delivery::Entry) => {}
-                        _ => roots.extend(self.frame_roots(pending.fp)),
+                    match (pending.delivery, pending.retry) {
+                        (Some(Delivery::Entry), _) => {}
+                        // Paused before tail-calling a Rust procedure
+                        // (ADR 0026 #8): its frame holds it and the
+                        // arguments.
+                        (_, Some(crate::task::Retry::TailCall { argc })) => {
+                            roots.extend(self.frame_roots(pending.fp, Some(1 + argc)))
+                        }
+                        _ => roots.extend(self.frame_roots(pending.fp, None)),
                     }
                 }
             }
@@ -79,12 +85,12 @@ impl<S: Strategy> Cx<S> {
     /// # Safety
     ///
     /// As for `stack_roots`.
-    unsafe fn frame_roots(&self, mut fp: *mut u64) -> Vec<Value> {
+    unsafe fn frame_roots(&self, mut fp: *mut u64, innermost: Option<usize>) -> Vec<Value> {
         let mut roots = Vec::new();
         // SAFETY: frames link to their callers up to the entry frame, and
         // each frame's slot 0 holds its closure.
         unsafe {
-            let mut limit = self.frame_slots(fp);
+            let mut limit = innermost.unwrap_or_else(|| self.frame_slots(fp));
             // In the segment being walked: the lowest word any frame's
             // slots reach, and where the scanned words end, which are those
             // of its innermost frame: the others' lie above.

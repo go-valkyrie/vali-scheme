@@ -49,6 +49,16 @@ pub trait RustObject: Any + Send {
         out.push_str(Self::NAME);
         out.push('>');
     }
+
+    /// Fuel the method call that just returned measured as it ran, beyond
+    /// what its library declared before it: taken, so the next call starts
+    /// from nothing. For a method whose work is only known once it is
+    /// done, such as a reader's; a metered isolate charges it after the
+    /// call, and a run that cannot afford it pauses at its next check (ADR
+    /// 0026 #8). None by default.
+    fn take_fuel(&mut self) -> u64 {
+        0
+    }
 }
 
 /// A Rust object with its type erased, as the table keeps it and bridges'
@@ -61,11 +71,17 @@ pub trait ErasedObject: Any + Send {
     fn as_any(&self) -> &dyn Any;
     /// It, to downcast and change.
     fn as_any_mut(&mut self) -> &mut dyn Any;
+    /// [`RustObject::take_fuel`].
+    fn take_measured_fuel(&mut self) -> u64;
 }
 
 impl<T: RustObject> ErasedObject for T {
     fn write_to(&self, out: &mut String) {
         self.write(out);
+    }
+
+    fn take_measured_fuel(&mut self) -> u64 {
+        <T as RustObject>::take_fuel(self)
     }
 
     fn as_any(&self) -> &dyn Any {
