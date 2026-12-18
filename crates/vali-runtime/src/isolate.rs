@@ -168,6 +168,7 @@ impl<S: Strategy, R: Runtime> From<Cx<S>> for Isolate<S, R> {
     /// The isolate whose context `cx` is.
     fn from(mut cx: Cx<S>) -> Isolate<S, R> {
         let metered = cx.limits.metered;
+        cx.runtime = Some(crate::runtime::RuntimeId::of::<R>());
         let fuel_used = cx.fuel_counter();
         Isolate {
             shared: Arc::new_cyclic(|shared: &std::sync::Weak<Shared<S>>| {

@@ -370,6 +370,8 @@ fn function(f: &syn::ImplItemFn, options: Options) -> syn::Result<Tokens> {
         )
     };
     let mut kinds = Vec::new();
+    // The runtimes owned parameters belong to, as `Callable<R>` does.
+    let mut runtimes = Vec::new();
     let mut takes = Vec::new();
     let mut uses = Vec::new();
     // The last kind seen, by the parameter's written type: see `written_kind`.
@@ -455,6 +457,7 @@ fn function(f: &syn::ImplItemFn, options: Options) -> syn::Result<Tokens> {
             }
             Param::Owned(ty) => {
                 kinds.push(quote!(<#ty as #rt::bridge::Param>::KIND));
+                runtimes.push(quote!(<#ty as #rt::bridge::Param>::runtime()));
                 takes
                     .push(quote! { let #a = unsafe { __p::take::<#ty>(cx, args, &mut __next) }?; });
                 uses.push(quote!(#a));
@@ -485,6 +488,7 @@ fn function(f: &syn::ImplItemFn, options: Options) -> syn::Result<Tokens> {
         .raw(
             #name,
             #rt::bridge::__private::arity(#name, &[#(#kinds),*]),
+            &[#(#runtimes),*],
             |cx: &mut dyn #rt::bridge::Context, args: &[#rt::Value]| {
                 use #rt::bridge::__private as __p;
                 let mut __next = 0usize;
