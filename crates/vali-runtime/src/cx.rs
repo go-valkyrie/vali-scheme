@@ -55,9 +55,6 @@ pub struct Cx<S: Strategy> {
     pub(crate) extra_features: Vec<Box<str>>,
     /// Loaded libraries, by identity, which imports link to.
     pub(crate) libraries: HashMap<Box<str>, crate::code::ModuleId>,
-    /// Libraries `eval` registered whose bodies have not returned yet
-    /// (`Cx::register_instantiating`).
-    pub(crate) instantiating: Vec<Box<str>>,
     /// Libraries unregistered because their bodies never returned, which
     /// the next `eval` that imports them loads afresh.
     pub(crate) abandoned: std::collections::HashSet<Box<str>>,
@@ -73,6 +70,12 @@ pub struct Cx<S: Strategy> {
     pub(crate) natives: Vec<Box<Code<S>>>,
     /// The task running, or to run next: its stack and dynamic state.
     pub(crate) task: Task,
+    /// The tasks whose runs paused, each in the slot its
+    /// [`Paused`](crate::Paused) names (ADR 0026 #21).
+    pub(crate) parked: Vec<Option<crate::task::Parked>>,
+    /// The stack words the parked tasks hold, which count against the
+    /// stack limit with the current task's.
+    pub(crate) parked_stack_words: usize,
     /// Where debuggers find this isolate's interpreter (`crate::debug`).
     pub(crate) debug: crate::debug::Registered,
     /// The most words a task's stack may take.
@@ -88,7 +91,8 @@ pub struct Cx<S: Strategy> {
     #[cfg(feature = "counters")]
     pub(crate) counters: crate::Counters,
     /// The most fuel the isolate may use, if limited.
-    pub(crate) fuel_limit: Option<u64>,
+    /// `u64::MAX` for none, so checking it is one comparison.
+    pub(crate) fuel_limit: u64,
     /// The syntax objects that heap objects of type `Syntax` index.
     pub(crate) syntaxes: crate::syntax::SyntaxTable,
     /// The limits the host set (ADR 0023).
@@ -203,13 +207,14 @@ impl<S: Strategy> Cx<S> {
             primitives_installed: false,
             extra_features: Vec::new(),
             libraries: HashMap::new(),
-            instantiating: Vec::new(),
             abandoned: Default::default(),
             pool: Default::default(),
             symbols: HashMap::new(),
             keywords: HashMap::new(),
             natives: Vec::new(),
             task: Task::new(),
+            parked: Vec::new(),
+            parked_stack_words: 0,
             debug: crate::debug::Registered::new(),
             max_stack_words: crate::stack::MAX_STACK_WORDS,
             running: false,
@@ -217,7 +222,7 @@ impl<S: Strategy> Cx<S> {
             fuel_used: 0,
             #[cfg(feature = "counters")]
             counters: crate::Counters::default(),
-            fuel_limit: None,
+            fuel_limit: u64::MAX,
             syntaxes: Default::default(),
             limits: Limits::new(config),
             host_data: None,

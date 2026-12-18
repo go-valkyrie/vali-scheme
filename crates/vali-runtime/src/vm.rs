@@ -12,7 +12,8 @@
 //! the loop checks only what instructions must check at run time: types,
 //! bounds, arity, and the stack limit.
 
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use std::cell::UnsafeCell;
 use vali_abi::{Header, Tag, TypeCode, data};
@@ -28,6 +29,7 @@ use crate::handle::{Error, Handle, SchemeError};
 use crate::page::OutOfMemory;
 use crate::stack::{SEGMENT_WORDS, Segment, View};
 use crate::strategy::Strategy;
+use crate::task::{Parked, Paused, Pending, Run, Task};
 use crate::trampoline::{self, Link};
 use crate::value::Value;
 use std::ffi::c_void;
@@ -130,8 +132,18 @@ struct EnterState<S: Strategy> {
     entry: *mut u64,
     limit: *mut u64,
     argc: usize,
-    result: Option<Result<Value, Error>>,
+    /// Where a paused run resumes, for a resumed one.
+    pending: Option<Pending>,
+    result: Option<Result<Ran, Error>>,
     panic: Option<Box<dyn std::any::Any + Send>>,
+}
+
+/// How a run left the VM, short of failing.
+pub(crate) enum Ran {
+    /// The procedure the host called returned this value.
+    Returned(Value),
+    /// The run paused here, its frames intact (ADR 0026 #19).
+    Paused(Pending),
 }
 
 /// Runs the VM from inside the trampoline, and restores the trampoline's
@@ -153,7 +165,8 @@ unsafe extern "C-unwind" fn body<S: Strategy>(state: *mut c_void) {
     // SAFETY: `cx` is the context that called `execute`, borrowed for its
     // duration.
     let cx = unsafe { &mut *state.cx };
-    let (entry, limit, argc) = (state.entry, state.limit, state.argc);
+    let (entry, limit, argc, pending) =
+        (state.entry, state.limit, state.argc, state.pending.take());
     // Tell debuggers this thread runs Scheme code now, and not any more
     // once it stops, even by a panic (`interpret` keeps `fp` and `pc` there
     // current from then on).
@@ -168,7 +181,7 @@ unsafe extern "C-unwind" fn body<S: Strategy>(state: *mut c_void) {
     }
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: `execute` set up the entry frame.
-        unsafe { cx.interpret(&link, entry, limit, argc) }
+        unsafe { cx.interpret(&link, entry, limit, argc, pending) }
     }));
     // SAFETY: as above.
     unsafe { (*debug).fp.store(0, Ordering::Relaxed) };
@@ -370,6 +383,10 @@ enum Next {
     },
     /// Something was raised.
     Raise(Error),
+    /// The run resumes where it paused.
+    Resume,
+    /// The run pauses here, out of fuel.
+    Pause,
 }
 
 #[derive(Clone, Copy)]
@@ -670,13 +687,13 @@ impl<S: Strategy> Cx<S> {
     /// it (ADR 0026 #29).
     pub fn register_instantiating(&mut self, identity: &str, module: ModuleId) {
         self.register_library(identity, module);
-        self.instantiating.push(identity.into());
+        self.task.instantiating.push(identity.into());
     }
 
     /// Notes that the body of the library `identity`, registered with
     /// [`register_instantiating`](Cx::register_instantiating), returned.
     pub fn instantiated(&mut self, identity: &str) {
-        self.instantiating.retain(|i| &**i != identity);
+        self.task.instantiating.retain(|i| &**i != identity);
     }
 
     /// Unregisters the library `identity` if its body has not returned,
@@ -684,8 +701,13 @@ impl<S: Strategy> Cx<S> {
     /// links to it, and [`is_abandoned`](Cx::is_abandoned) tells `eval` to
     /// load it afresh.
     pub fn abandon_instantiating(&mut self, identity: &str) {
-        if let Some(at) = self.instantiating.iter().position(|i| &**i == identity) {
-            let identity = self.instantiating.remove(at);
+        if let Some(at) = self
+            .task
+            .instantiating
+            .iter()
+            .position(|i| &**i == identity)
+        {
+            let identity = self.task.instantiating.remove(at);
             self.libraries.remove(&identity);
             self.abandoned.insert(identity);
         }
@@ -788,12 +810,16 @@ impl<S: Strategy> Cx<S> {
     /// and the continuations that hold their frames, and the continuation
     /// below the stack.
     pub(crate) fn control_values(&self) -> impl Iterator<Item = Value> + '_ {
-        self.task
-            .catches
+        Self::task_control_values(&self.task)
+    }
+
+    /// The values `task` holds besides its frames, as `control_values`.
+    pub(crate) fn task_control_values(task: &Task) -> impl Iterator<Item = Value> + '_ {
+        task.catches
             .iter()
             .flat_map(|c| [c.handler, c.record])
-            .chain([self.task.below])
-            .chain(self.task.dynamic)
+            .chain([task.below])
+            .chain(task.dynamic)
     }
 
     /// The value of a loaded module's variable, if it has one.
@@ -1313,7 +1339,25 @@ impl<S: Strategy> Cx<S> {
         Error::Scheme(e)
     }
 
+    /// Runs `procedure` with `args` to the end: a pause, which only running
+    /// out of fuel makes, ends the run there with [`Error::OutOfFuel`].
     fn execute(&mut self, procedure: Value, args: &[Value]) -> Result<Value, Error> {
+        self.tear_down_closed();
+        match self.run_vm(Some((procedure, args)))? {
+            Ran::Returned(value) => Ok(value),
+            Ran::Paused(pending) => {
+                self.task.pending = Some(pending);
+                self.end_paused();
+                Err(Error::OutOfFuel)
+            }
+        }
+    }
+
+    /// Enters the VM in the current task: calling `procedure` with `args`
+    /// if `start` gives them, or else resuming the task's paused run. A run
+    /// that returns or fails is finished (`finish_task`); one that pauses
+    /// keeps its frames in the task, with where it stopped.
+    fn run_vm(&mut self, start: Option<(Value, &[Value])>) -> Result<Ran, Error> {
         if let Some(what) = &self.poisoned {
             return Err(Error::Poisoned(what.clone()));
         }
@@ -1322,6 +1366,51 @@ impl<S: Strategy> Cx<S> {
                 "calling Scheme from inside Scheme code is not supported yet",
             ));
         }
+        let (entry, limit, argc, pending) = match start {
+            Some((procedure, args)) => {
+                let (entry, limit) = self.set_up_entry(procedure, args)?;
+                (entry, limit, args.len(), None)
+            }
+            None => {
+                let pending = self.task.pending.take().expect("a paused run");
+                (pending.top, pending.limit, 0, Some(pending))
+            }
+        };
+        self.running = true;
+        let mut state = EnterState {
+            record: std::ptr::null_mut(),
+            cx: self as *mut Cx<S>,
+            entry,
+            limit,
+            argc,
+            pending,
+            result: None,
+            panic: None,
+        };
+        // SAFETY: `body` restores the trampoline's record before returning,
+        // and the entry frame is set up as `interpret` expects: fresh, or
+        // as the paused run left it.
+        unsafe { trampoline::enter(&raw mut state as *mut c_void, body::<S>) };
+        self.running = false;
+        // A panic in the VM itself leaves the same state as an error would,
+        // so the next call starts clean instead of resuming dead frames.
+        if !matches!(state.result, Some(Ok(Ran::Paused(_)))) {
+            self.finish_task();
+        }
+        if let Some(panic) = state.panic {
+            std::panic::resume_unwind(panic);
+        }
+        state.result.expect("the VM ran")
+    }
+
+    /// Sets up the entry frame of a new run of the current task, calling
+    /// `procedure` with `args`, and returns its frame pointer and its
+    /// segment's limit.
+    fn set_up_entry(
+        &mut self,
+        procedure: Value,
+        args: &[Value],
+    ) -> Result<(*mut u64, *mut u64), Error> {
         if args.len() > usize::from(u8::MAX) {
             return Err(Error::scheme("too many arguments"));
         }
@@ -1352,36 +1441,184 @@ impl<S: Strategy> Cx<S> {
                 self.store(entry, 4 + i, arg);
             }
         }
-        self.running = true;
-        let mut state = EnterState {
-            record: std::ptr::null_mut(),
-            cx: self as *mut Cx<S>,
-            entry,
-            limit,
-            argc: args.len(),
-            result: None,
-            panic: None,
-        };
-        // SAFETY: `body` restores the trampoline's record before returning,
-        // and the entry frame is set up as `interpret` expects.
-        unsafe { trampoline::enter(&raw mut state as *mut c_void, body::<S>) };
-        self.running = false;
-        // No frame runs now, so no register points into a module freed
-        // while it did.
-        self.instances.empty_graveyard();
-        // A panic in the VM itself leaves the same state as an error would,
-        // so the next call starts clean instead of resuming dead frames.
+        Ok((entry, limit))
+    }
+
+    /// Ends the current task's run, which returned or failed: resets what
+    /// it left (`finish_run`), and unregisters the libraries it left
+    /// instantiating (#70, ADR 0026 #29).
+    fn finish_task(&mut self) {
         self.finish_run();
-        // A library whose body the run left unfinished, by failing or by
-        // escaping it, is not left registered half set up (#70).
-        for identity in std::mem::take(&mut self.instantiating) {
+        for identity in std::mem::take(&mut self.task.instantiating) {
             self.libraries.remove(&identity);
             self.abandoned.insert(identity);
         }
-        if let Some(panic) = state.panic {
-            std::panic::resume_unwind(panic);
+        // No frame of any task is live now, so no register points into a
+        // module freed while one was.
+        if self.parked.iter().all(Option::is_none) {
+            self.instances.empty_graveyard();
         }
-        state.result.expect("the VM ran")
+    }
+
+    /// Ends the current task's paused run without running more of it, as a
+    /// failed run ends: its frames are released, and no `dynamic-wind`
+    /// after-thunk runs (ADR 0026 #23).
+    fn end_paused(&mut self) {
+        if let Some(pending) = self.task.pending.take() {
+            // SAFETY: a paused run stops between two instructions of a
+            // bytecode function, whose frame links to its callers.
+            unsafe { self.release_frames(pending.fp, pending.frame_slots, std::ptr::null_mut()) };
+        }
+        self.finish_task();
+    }
+
+    /// Calls `procedure` with `args`, as [`Cx::call`] does, except that
+    /// running out of fuel pauses the run, handing it back as
+    /// [`Run::Paused`], where `call` ends it. The isolate's fuel limit
+    /// ([`Cx::set_fuel_limit`]) is the only pause point until async calls
+    /// exist (ADR 0026).
+    #[doc(hidden)]
+    pub fn start(&mut self, procedure: &Handle, args: &[Handle]) -> Result<Run, Error> {
+        self.tear_down_closed();
+        let procedure = self.get(procedure)?;
+        let args = args
+            .iter()
+            .map(|a| self.get(a))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ran = self.run_vm(Some((procedure, &args)))?;
+        Ok(self.ran(ran, Task::new()))
+    }
+
+    /// Runs a paused run on from where it stopped, in its own task, with
+    /// the dynamic state it had. If the fuel limit is still reached, it
+    /// pauses again at the next function entry or backward jump.
+    #[doc(hidden)]
+    pub fn resume(&mut self, paused: Paused) -> Result<Run, Error> {
+        if let Some(what) = &self.poisoned {
+            return Err(Error::Poisoned(what.clone()));
+        }
+        if self.running {
+            return Err(Error::scheme(
+                "calling Scheme from inside Scheme code is not supported yet",
+            ));
+        }
+        self.tear_down_closed();
+        let (slot, closed) = paused.claim();
+        let parked = match self.parked.get_mut(slot) {
+            Some(entry)
+                if entry
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(&p.closed, &closed)) =>
+            {
+                entry.take().expect("checked")
+            }
+            _ => {
+                closed.store(true, Ordering::Release);
+                return Err(Error::scheme("the paused run belongs to another isolate"));
+            }
+        };
+        self.parked_stack_words -= parked.task.stack_words;
+        let idle = std::mem::replace(&mut self.task, parked.task);
+        match self.run_vm(None) {
+            Ok(ran) => Ok(self.ran(ran, idle)),
+            Err(e) => {
+                self.task = idle;
+                Err(e)
+            }
+        }
+    }
+
+    /// What the host gets from a run that returned or paused, with `idle`
+    /// the task to make current again: the returned value rooted, or the
+    /// paused task parked.
+    fn ran(&mut self, ran: Ran, idle: Task) -> Run {
+        match ran {
+            Ran::Returned(value) => {
+                // A resumed task is done with; the idle one keeps its
+                // segment for the next run.
+                if self.task.stack.is_empty() || !idle.stack.is_empty() {
+                    self.task = idle;
+                }
+                // SAFETY: the VM returns valid values.
+                let value = unsafe { self.root(value) };
+                // Every return to the host is a safepoint.
+                if S::COUNTS {
+                    self.epoch(&[]);
+                }
+                Run::Returned(value)
+            }
+            Ran::Paused(pending) => Run::Paused(self.park(pending, idle)),
+        }
+    }
+
+    /// Parks the current task, paused at `pending`, and makes `idle` the
+    /// current task.
+    fn park(&mut self, pending: Pending, idle: Task) -> Paused {
+        self.task.pending = Some(pending);
+        // A paused task keeps no spare segment (ADR 0026 #21).
+        if let Some(spare) = self.task.spare.take() {
+            self.task.stack_words -= spare.words();
+        }
+        let task = std::mem::replace(&mut self.task, idle);
+        self.parked_stack_words += task.stack_words;
+        let closed = Arc::new(AtomicBool::new(false));
+        let parked = Some(Parked {
+            task,
+            closed: Arc::clone(&closed),
+        });
+        let slot = match self.parked.iter().position(Option::is_none) {
+            Some(slot) => {
+                self.parked[slot] = parked;
+                slot
+            }
+            None => {
+                self.parked.push(parked);
+                self.parked.len() - 1
+            }
+        };
+        Paused {
+            slot,
+            closed: Some(closed),
+        }
+    }
+
+    /// Tears down the parked runs whose [`Paused`] was dropped, each as a
+    /// failed run ends (ADR 0026 #23). Not while Scheme code runs, which
+    /// holds the current task.
+    pub(crate) fn tear_down_closed(&mut self) {
+        if self.running {
+            return;
+        }
+        let mut torn = false;
+        for slot in 0..self.parked.len() {
+            let closed = self.parked[slot]
+                .as_ref()
+                .is_some_and(|p| p.closed.load(Ordering::Acquire));
+            if !closed {
+                continue;
+            }
+            let parked = self.parked[slot].take().expect("checked");
+            self.parked_stack_words -= parked.task.stack_words;
+            // A poisoned heap may be half updated: its counts are left as
+            // they are, and the stack only freed.
+            if self.poisoned.is_some() {
+                continue;
+            }
+            let idle = std::mem::replace(&mut self.task, parked.task);
+            self.end_paused();
+            self.task = idle;
+            torn = true;
+        }
+        if torn && S::COUNTS {
+            self.epoch(&[]);
+        }
+    }
+
+    /// How many runs are paused, their tasks parked, counting those whose
+    /// [`Paused`] was dropped until the isolate tears them down.
+    #[doc(hidden)]
+    pub fn paused_runs(&self) -> usize {
+        self.parked.iter().flatten().count()
     }
 
     /// Resets what a run leaves behind, however it ended: waiting catches,
@@ -1418,7 +1655,8 @@ impl<S: Strategy> Cx<S> {
                 if let Some(spare) = spare {
                     self.task.stack_words -= spare.words();
                 }
-                if self.task.stack_words + words > self.max_stack_words {
+                // Parked tasks' stacks count too (ADR 0026 #21).
+                if self.task.stack_words + self.parked_stack_words + words > self.max_stack_words {
                     return Err(Error::scheme(format!(
                         "stack overflow: the stack would exceed {} bytes",
                         self.max_stack_words * 8
@@ -1650,7 +1888,7 @@ impl<S: Strategy> Cx<S> {
     /// from when it was made, or no limit. Past it, a run ends with
     /// [`Error::OutOfFuel`], which Scheme code cannot catch (ADR 0009 #21).
     pub fn set_fuel_limit(&mut self, limit: Option<u64>) {
-        self.fuel_limit = limit;
+        self.fuel_limit = limit.unwrap_or(u64::MAX);
     }
 
     /// Sets the most memory the stack may take, in bytes. Deep recursion
@@ -1783,9 +2021,8 @@ impl<S: Strategy> Cx<S> {
             self.counters.largest_frame = self.counters.largest_frame.max(slots as u64);
         }
         code.calls.fetch_add(1, Ordering::Relaxed);
-        if self.fuel_limit.is_some_and(|limit| self.fuel_used > limit) {
-            return Err(Error::OutOfFuel);
-        }
+        // Past the fuel limit, the caller pauses the run once the frame is
+        // set up (`out_of_fuel`).
         Ok(())
     }
 
@@ -1947,24 +2184,31 @@ impl<S: Strategy> Cx<S> {
     }
 
     /// Runs until the entry frame at `top` receives its result, keeping the
-    /// trampoline's frame record in `link` pointing at the current frame.
+    /// trampoline's frame record in `link` pointing at the current frame,
+    /// or until the run pauses, out of fuel after a function entry or a
+    /// backward jump, leaving its frames as they are (ADR 0026 #19).
     ///
     /// # Safety
     ///
-    /// `top` must be the entry frame at the top of the stack segment ending
-    /// at `limit`, with the procedure in its slot 3 and `argc` arguments
-    /// after it.
+    /// `top` must be the entry frame at the top of the current task's first
+    /// stack segment. Either `pending` is where the task's run paused, or
+    /// the segment ends at `limit`, with the procedure in the entry frame's
+    /// slot 3 and `argc` arguments after it.
     unsafe fn interpret(
         &mut self,
         link: &Link,
         top: *mut u64,
         mut limit: *mut u64,
         argc: usize,
-    ) -> Result<Value, Error> {
+        pending: Option<Pending>,
+    ) -> Result<Ran, Error> {
         let mut fp = top;
         // SAFETY: `top` is the entry frame's frame pointer, inside the
-        // segment.
-        unsafe { *top = link.host_cfa };
+        // segment. A resumed run's may be sealed in a continuation by now:
+        // its bottom frame, if live, is rewritten instead (`Next::Resume`).
+        if pending.is_none() {
+            unsafe { *top = link.host_cfa };
+        }
         // Read before the first instruction only by a backtrace.
         let mut pc: usize = 0;
         let mut code: *const u32 = std::ptr::null();
@@ -1979,11 +2223,15 @@ impl<S: Strategy> Cx<S> {
         // slot 0 still holds a closure of it (`check_frame`).
         #[cfg(debug_assertions)]
         let mut running: *const Code<S> = std::ptr::null();
-        let mut next = Next::Call {
-            direct: false,
-            base: 0,
-            argc,
-            resume: ENTRY,
+        let mut next = if pending.is_some() {
+            Next::Resume
+        } else {
+            Next::Call {
+                direct: false,
+                base: 0,
+                argc,
+                resume: ENTRY,
+            }
         };
         // Ordinary frames return into their caller's own marker stub; these
         // two are shared.
@@ -1997,6 +2245,32 @@ impl<S: Strategy> Cx<S> {
         // to count out as it leaves; while the entry pseudo-frame is the
         // innermost, how many of its words from slot 3 hold values.
         let mut frame_slots = argc + 1;
+        // A resumed run starts with the registers it paused with, and its
+        // code reloaded (`Next::Resume`).
+        if let Some(paused) = pending {
+            (fp, pc, limit, frame_slots) = (paused.fp, paused.pc, paused.limit, paused.frame_slots);
+            // The host's stack may not be the one the run paused on: the
+            // bottom frame, if it is live, takes this one's words, for
+            // unwinders.
+            // SAFETY: frames link to their callers, up to the bottom frame or
+            // to one whose caller is sealed.
+            unsafe {
+                let mut frame = fp;
+                loop {
+                    let position = *frame.add(2);
+                    if position == ENTRY {
+                        *frame = link.host_fp;
+                        *frame.add(1) = link.host_return;
+                        *frame.add(3) = link.host_cfa;
+                        break;
+                    }
+                    if position & UNDERFLOW != 0 {
+                        break;
+                    }
+                    frame = *frame as *mut u64;
+                }
+            }
+        }
 
         // SAFETY (for the whole loop): the validator checked every slot,
         // constant, variable, function and branch operand; frames are set up
@@ -2073,8 +2347,37 @@ impl<S: Strategy> Cx<S> {
                         }
                     };
                 }
+                // Past the fuel limit, pause between two instructions: the
+                // frames stay as they are, and the registers go in the
+                // task (ADR 0026 #19). Only at a safepoint, after a function
+                // entry set up its frame or a backward jump.
+                macro_rules! pause_if_out_of_fuel {
+                    () => {
+                        if self.fuel_used > self.fuel_limit {
+                            std::hint::cold_path();
+                            next = Next::Pause;
+                            continue 'run;
+                        }
+                    };
+                }
                 // The call machinery: set up the frame `next` asks for.
                 match next {
+                    Next::Pause => {
+                        return Ok(Ran::Paused(Pending {
+                            fp,
+                            pc,
+                            limit,
+                            frame_slots,
+                            top,
+                        }));
+                    }
+                    Next::Resume => {
+                        let resumed = self
+                            .procedure_code(slot(fp, 0))
+                            .expect("a paused frame's slot 0 holds its closure");
+                        link_to!(fp, stub_of!(*fp.add(2), resumed));
+                        switch_to!(resumed);
+                    }
                     Next::Underflow {
                         caller,
                         position,
@@ -2168,6 +2471,7 @@ impl<S: Strategy> Cx<S> {
                         link_to!(fp, stub_of!(position, code));
                         pc = 0;
                         switch_to!(code);
+                        pause_if_out_of_fuel!();
                     }
                     Next::Raise(error) => {
                         self.debug_at(fp, pc);
@@ -2325,7 +2629,7 @@ impl<S: Strategy> Cx<S> {
                                 self.discard(fp, frame_slots, top);
                                 next = self.resume_into(k, value);
                                 if let Next::Return(value) = next {
-                                    return Ok(value);
+                                    return Ok(Ran::Returned(value));
                                 }
                                 continue;
                             }
@@ -2368,7 +2672,7 @@ impl<S: Strategy> Cx<S> {
                                 }
                                 if resume == ENTRY {
                                     self.release_slots(fp, base + 3, base + 3 + frame_slots);
-                                    return Ok(result);
+                                    return Ok(Ran::Returned(result));
                                 }
                                 if resume & CATCH != 0 {
                                     self.catch_returned();
@@ -2467,6 +2771,7 @@ impl<S: Strategy> Cx<S> {
                                 link_to!(fp, stub_of!(position, callee));
                                 pc = 0;
                                 switch_to!(callee);
+                                pause_if_out_of_fuel!();
                             }
                         }
                     }
@@ -2559,7 +2864,7 @@ impl<S: Strategy> Cx<S> {
                                 self.discard(fp, frame_slots, top);
                                 next = self.resume_into(k, value);
                                 if let Next::Return(value) = next {
-                                    return Ok(value);
+                                    return Ok(Ran::Returned(value));
                                 }
                                 continue;
                             }
@@ -2677,6 +2982,7 @@ impl<S: Strategy> Cx<S> {
                                 link_to!(fp, stub_of!(*fp.add(2), callee));
                                 pc = 0;
                                 switch_to!(callee);
+                                pause_if_out_of_fuel!();
                             }
                         }
                     }
@@ -2703,7 +3009,7 @@ impl<S: Strategy> Cx<S> {
                             if S::PRECISE {
                                 S::release(self.heap_mut(), value);
                             }
-                            return Ok(value);
+                            return Ok(Ran::Returned(value));
                         }
                         let caller = *fp as *mut u64;
                         // One test for the rare cases.
@@ -2943,17 +3249,15 @@ impl<S: Strategy> Cx<S> {
                             // bounded too (ADR 0026 #8), and it is a
                             // safepoint. The validator lets no other
                             // instruction branch backward.
+                            pc = (pc + 1).wrapping_add_signed(offset as isize);
                             if offset < 0 {
                                 self.fuel_used += 1;
-                                if self.fuel_limit.is_some_and(|limit| self.fuel_used > limit) {
-                                    fail!(Error::OutOfFuel);
-                                }
+                                pause_if_out_of_fuel!();
                                 if S::COUNTS && S::epoch_due(self.heap()) {
                                     let roots = self.stack_roots(fp);
                                     self.epoch(&roots);
                                 }
                             }
-                            pc = (pc + 1).wrapping_add_signed(offset as isize);
                         }
                         Opcode::If => branch!(slot(fp, a).is_true()),
                         Opcode::IfEq => branch!(slot(fp, a) == slot(fp, b)),

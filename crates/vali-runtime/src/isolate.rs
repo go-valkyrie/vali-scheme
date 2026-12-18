@@ -13,8 +13,9 @@
 //! strategy-erased view, [`bridge::Context`](crate::bridge::Context).
 //!
 //! Within the isolate, Scheme code runs as tasks (ADR 0008 #2): each has
-//! its own stack and dynamic state, and they share everything else. Today
-//! an isolate has one task.
+//! its own stack and dynamic state, and they share everything else. A run
+//! that pauses keeps its task parked in the isolate until it is resumed or
+//! dropped (ADR 0026 #19 to #23).
 
 use crate::cx::Cx;
 use crate::handle::{Error, Handle};

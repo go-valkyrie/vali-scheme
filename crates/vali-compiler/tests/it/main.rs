@@ -11,5 +11,6 @@ mod lazy;
 mod libraries;
 mod limits;
 mod lower;
+mod pausing;
 mod repl;
 mod scaling;
