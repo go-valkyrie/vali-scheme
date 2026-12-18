@@ -59,7 +59,7 @@ Precedent for the alternative is broad. Racket runs threads concurrently within 
 
 - **The Scheme API for parallelism:** spawning an isolate, channels between isolates (blocking, or Concurrent ML-style events as Racket's are), collective operations in the style of MPI (broadcast, scatter, gather, reduce), and what can be sent: data, records whose type both isolates know, and possibly procedures whose code is shared and which capture nothing mutable.
 - **The shared-memory API:** shared bytevectors with atomic operations, as JavaScript's `SharedArrayBuffer` and `Atomics` provide, and possibly concurrent tables later.
-- **The details of scheduling the tasks of an isolate.** Direction, from ADR 0026 #33: tasks switch where they await or block, and are also preempted by the same fuel counter that bounds a poll, at calls and backward jumps. What remains is listed in that record.
+- **The details of scheduling the tasks of an isolate.** Direction, from ADR 0026 #33: tasks switch where they await or block, and are also preempted by the same fuel counter that bounds a poll, at calls and backward jumps. ADR 0027 settles the rest.
 - **How resource limits are set when one program runs as several isolates:** a budget per isolate, or one shared by a group.
 
 ## References
