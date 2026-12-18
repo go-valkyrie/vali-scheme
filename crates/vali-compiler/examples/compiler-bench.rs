@@ -43,15 +43,17 @@ const SOURCE: &str = "
 
 /// Runs `run` once to warm up, then five times, and prints the best time
 /// and the time per unit of fuel: a procedure entered or a backward jump.
+/// The isolate is metered, so the times include counting the fuel, as
+/// they would under a fuel limit or a poll budget (ADR 0026 #8, #12).
 fn time<S: Strategy>(
     cx: &mut Cx<S>,
     label: &str,
     expected: i64,
     mut run: impl FnMut(&mut Cx<S>) -> Option<i64>,
 ) {
-    let before = cx.fuel_used();
+    let before = cx.fuel_used().expect("a metered isolate");
     assert_eq!(run(cx), Some(expected), "{label}");
-    let fuel = (cx.fuel_used() - before) as f64;
+    let fuel = (cx.fuel_used().expect("a metered isolate") - before) as f64;
     let mut best = f64::MAX;
     for _ in 0..5 {
         let start = Instant::now();
@@ -94,7 +96,10 @@ fn main() {
 }
 
 fn bench<S: Strategy>(module: vali_bytecode::Module) {
-    let mut cx = Cx::<S>::new(&HeapConfig::default());
+    let mut cx = Cx::<S>::new(&HeapConfig {
+        metered: true,
+        ..Default::default()
+    });
     cx.install_primitives().unwrap();
     let id = cx.load(module).unwrap();
     cx.run(id).unwrap();

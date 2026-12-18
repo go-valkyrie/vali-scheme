@@ -869,18 +869,38 @@ fn count_down(m: &mut ModuleBuilder) -> u32 {
 /// so a contified loop runs out of fuel like any other (#69).
 #[test]
 fn backward_jumps_spend_fuel() {
-    let mut cx = cx();
+    let mut cx = Cx::<NoCollection>::new(&HeapConfig {
+        metered: true,
+        ..Default::default()
+    });
     let m = module("count-down", |m| vec![("count-down", count_down(m))]);
     let count_down = procedure(&mut cx, m, "count-down");
-    let before = cx.fuel_used();
+    let before = cx.fuel_used().unwrap();
     let result = cx.call(&count_down, &[int(100)]).unwrap();
     assert_eq!(result.as_fixnum(), Some(0));
     // One entry, and one jump each time round.
-    assert_eq!(cx.fuel_used() - before, 101);
+    assert_eq!(cx.fuel_used().unwrap() - before, 101);
 
-    cx.set_fuel_limit(Some(cx.fuel_used() + 50));
+    cx.set_fuel_limit(Some(cx.fuel_used().unwrap() + 50))
+        .unwrap();
     assert_eq!(
         cx.call(&count_down, &[int(100)]).err(),
         Some(Error::OutOfFuel)
     );
+}
+
+/// An isolate counts fuel only if it is metered: an unmetered one, the
+/// default, reports none and refuses a limit, rather than ignoring it
+/// (ADR 0026 #8).
+#[test]
+fn unmetered_isolates_count_no_fuel() {
+    let mut cx = cx();
+    let m = module("count-down", |m| vec![("count-down", count_down(m))]);
+    let count_down = procedure(&mut cx, m, "count-down");
+    let result = cx.call(&count_down, &[int(100)]).unwrap();
+    assert_eq!(result.as_fixnum(), Some(0));
+    assert_eq!(cx.fuel_used(), None);
+    assert_eq!(cx.set_fuel_limit(Some(1_000)), Err(Error::NotMetered));
+    assert_eq!(cx.set_fuel_limit(None), Ok(()));
+    assert!(!cx.config().metered);
 }

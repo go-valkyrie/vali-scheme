@@ -53,6 +53,11 @@ pub struct HeapConfig {
     /// The most runtime syntax objects an isolate may hold at once, counting
     /// the ones whose heap object has not been freed (ADR 0023).
     pub max_syntaxes: Option<usize>,
+    /// Whether the isolate counts fuel, one unit for each procedure entered
+    /// and each backward jump taken, so that a fuel limit can bound its
+    /// runs (ADR 0026 #8). Off by default: an unmetered isolate counts
+    /// nothing, and refuses a fuel limit with `Error::NotMetered`.
+    pub metered: bool,
 }
 
 /// Hands out pages and large objects, counts them against the heap's limit,

@@ -90,8 +90,9 @@ pub struct Cx<S: Strategy> {
     /// What it has done, counted (the `counters` feature).
     #[cfg(feature = "counters")]
     pub(crate) counters: crate::Counters,
-    /// The most fuel the isolate may use, if limited.
-    /// `u64::MAX` for none, so checking it is one comparison.
+    /// The most fuel the isolate may use, or `u64::MAX` for no limit, so
+    /// checking it is one comparison. Always `u64::MAX` in an unmetered
+    /// isolate.
     pub(crate) fuel_limit: u64,
     /// The syntax objects that heap objects of type `Syntax` index.
     pub(crate) syntaxes: crate::syntax::SyntaxTable,
@@ -134,6 +135,8 @@ pub(crate) struct Limits {
     max_bytes: Option<usize>,
     pub(crate) max_symbols: Option<usize>,
     pub(crate) max_syntaxes: Option<usize>,
+    /// Whether the isolate counts fuel (ADR 0026 #8).
+    pub(crate) metered: bool,
 }
 
 impl Limits {
@@ -142,6 +145,7 @@ impl Limits {
             max_bytes: config.max_bytes,
             max_symbols: config.max_symbols,
             max_syntaxes: config.max_syntaxes,
+            metered: config.metered,
         }
     }
 }
@@ -299,6 +303,7 @@ impl<S: Strategy> Cx<S> {
             max_bytes: self.limits.max_bytes,
             max_symbols: self.limits.max_symbols,
             max_syntaxes: self.limits.max_syntaxes,
+            metered: self.limits.metered,
         }
     }
 

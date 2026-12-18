@@ -145,9 +145,11 @@ fn run_with<S: Strategy>(m: &vali_bytecode::Module) -> Result<String, String> {
     let r = catch_unwind(AssertUnwindSafe(|| {
         let mut cx = Cx::<S>::new(&HeapConfig {
             max_bytes: Some(256 << 20),
+            metered: true,
             ..Default::default()
         });
-        cx.set_fuel_limit(Some(5_000_000));
+        cx.set_fuel_limit(Some(5_000_000))
+            .expect("a metered isolate");
         cx.set_max_stack_bytes(8 << 20);
         let id = cx.load(m.clone()).map_err(|e| format!("load: {e}"))?;
         let out = match cx.run(id) {
