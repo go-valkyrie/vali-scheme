@@ -33,7 +33,7 @@ use std::sync::Arc;
 use vali::cache::Cache;
 use vali::load::Identity;
 use vali::strategy::DeferredHeadered;
-use vali::{Engine, Error, HeapConfig, Repl};
+use vali::{Engine, Error, Repl};
 
 use args::{CacheCommand, Command, HELP, Options};
 use host::Host;
@@ -298,10 +298,12 @@ fn repl(options: Options) -> ExitCode {
         options.grants,
         vec!["vali".to_owned()],
     );
-    let repl = match pollster::block_on(Repl::<DeferredHeadered>::new(
-        &HeapConfig::default(),
-        Some(Arc::new(host)),
-    )) {
+    let engine = Engine::builder()
+        .strategy::<DeferredHeadered>()
+        .prebuilt(std::env::var_os("VALI_NO_PREBUILT").is_none())
+        .loader(host)
+        .build();
+    let repl = match pollster::block_on(engine.repl()) {
         Ok(repl) => repl,
         Err(e) => {
             eprintln!("vali: {e}");
@@ -332,13 +334,10 @@ fn repl(options: Options) -> ExitCode {
         }
         let result = pollster::block_on(repl.eval(&input));
         input.clear();
-        // What the code wrote to the console comes first.
-        let (output, error_output) = repl
-            .isolate()
-            .with(|cx| Ok((cx.take_output(), cx.take_error_output())))
-            .unwrap_or_default();
-        print!("{output}");
-        eprint!("{error_output}");
+        // What the code wrote went to standard output as it wrote it; a
+        // last line without a newline waits in its buffer, so it is
+        // flushed before an error goes to standard error after it.
+        let _ = std::io::stdout().flush();
         match result {
             Ok(values) => {
                 for value in values {
