@@ -34,7 +34,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::task::{Context, Poll, Waker};
 
-use crate::call::{CallState, Callable, Drive, Step, Stop};
+use crate::bridge::FromScheme;
+use crate::call::{CallArgs, CallState, Callable, Drive, Finish, IntoArgs, SchemeFn, Step, Stop};
 use crate::cx::Cx;
 use crate::handle::{Error, Handle};
 use crate::page::HeapConfig;
@@ -89,6 +90,53 @@ impl<S: Strategy, R: Runtime> Isolate<S, R> {
             Arc::clone(&self.shared) as Arc<dyn Drive>,
             procedure.clone(),
         )
+    }
+
+    /// The procedure the library imported as `library` exports as `name`,
+    /// prepared as [`Isolate::callable`] prepares one: `&["app",
+    /// "handlers"]` for `(app handlers)`, as a program imports it (ADR 0026
+    /// #5). An error if no library of the isolate's has that name, it does
+    /// not export `name`, or that is not a procedure.
+    pub fn callable_named(&self, library: &[&str], name: &str) -> Result<Callable<R>, Error> {
+        let procedure = self.with(|cx| cx.exported_procedure(library, name))?;
+        Ok(self.callable(&procedure))
+    }
+
+    /// The procedure the library imported as `library` exports as `name`,
+    /// with Rust types for its arguments, a tuple, and its result (ADR 0026
+    /// #5). An error as for [`Isolate::callable_named`], or if the
+    /// procedure does not take that many arguments.
+    ///
+    /// ```no_run
+    /// # use vali_runtime::{Error, Isolate};
+    /// # async fn serve(isolate: Isolate) -> Result<(), Error> {
+    /// let handle = isolate.function::<(String,), i64>(&["app", "handlers"], "handle")?;
+    /// let status = handle.call(("/index".to_owned(),)).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn function<Args: IntoArgs, Ret: FromScheme>(
+        &self,
+        library: &[&str],
+        name: &str,
+    ) -> Result<SchemeFn<Args, Ret, R>, Error> {
+        let procedure = self.with(|cx| {
+            let procedure = cx.exported_procedure(library, name)?;
+            check_arity(cx, &procedure, Args::COUNT, name)?;
+            Ok(procedure)
+        })?;
+        Ok(SchemeFn::new(self.callable(&procedure)))
+    }
+
+    /// `procedure`, a handle of this isolate, with Rust types for its
+    /// arguments and result: as [`Isolate::function`], for a procedure the
+    /// host already holds.
+    pub fn function_of<Args: IntoArgs, Ret: FromScheme>(
+        &self,
+        procedure: &Handle,
+    ) -> Result<SchemeFn<Args, Ret, R>, Error> {
+        self.with(|cx| check_arity(cx, procedure, Args::COUNT, "the procedure"))?;
+        Ok(SchemeFn::new(self.callable(procedure)))
     }
 
     /// The fuel the isolate has used, in all of its calls (ADR 0026 #11),
@@ -256,7 +304,12 @@ impl<S: Strategy> Drive for Shared<S> {
         self.metered
     }
 
-    fn poll_run(&self, run: &mut CallState, task: &mut Context<'_>) -> Poll<Result<Handle, Stop>> {
+    fn poll_run(
+        &self,
+        run: &mut CallState,
+        task: &mut Context<'_>,
+        finish: Finish<'_>,
+    ) -> Poll<Result<(), Stop>> {
         let mut cx = match std::task::ready!(self.poll_enter(task.waker())) {
             Ok(cx) => cx,
             Err(e) => return Poll::Ready(Err(Stop::Failed(e))),
@@ -281,14 +334,20 @@ impl<S: Strategy> Drive for Shared<S> {
         };
         cx.set_run_deadline(deadline);
         let ran = match run.take() {
-            Step::Start { procedure, args } => cx.start(&procedure, &args),
+            Step::Start { procedure, args } => {
+                let args = match args {
+                    CallArgs::Handles(args) => Ok(args),
+                    CallArgs::Rust(convert) => convert(&mut *cx),
+                };
+                args.and_then(|args| cx.start(&procedure, &args))
+            }
             Step::Resume(paused) => cx.resume(paused),
         };
         run.used += cx.fuel_counter() - base;
         cx.set_run_deadline(None);
         match ran {
             Err(e) => Poll::Ready(Err(Stop::Failed(e))),
-            Ok(Run::Returned(value)) => Poll::Ready(Ok(value)),
+            Ok(Run::Returned(value)) => Poll::Ready(finish(&mut *cx, &value).map_err(Stop::Failed)),
             Ok(Run::Paused(paused)) => {
                 let out_of_fuel =
                     options.fuel.is_some_and(|fuel| run.used > fuel) || cx.past_fuel_cap();
@@ -312,3 +371,20 @@ const _: fn() = || {
     fn send_sync<T: Send + Sync>() {}
     send_sync::<Isolate<crate::NoCollection>>();
 };
+
+/// An error unless `procedure`, called `name`, takes `count` arguments.
+fn check_arity<S: Strategy>(
+    cx: &Cx<S>,
+    procedure: &Handle,
+    count: usize,
+    name: &str,
+) -> Result<(), Error> {
+    if cx.accepts(procedure, count)? {
+        Ok(())
+    } else {
+        Err(Error::scheme(format!(
+            "{name} does not take {count} argument{}",
+            if count == 1 { "" } else { "s" }
+        )))
+    }
+}

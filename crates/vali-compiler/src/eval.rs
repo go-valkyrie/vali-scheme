@@ -317,6 +317,10 @@ fn prepare<S: Strategy>(
     }
     for (library, names) in graph.libraries.iter().zip(names) {
         let library_identity = library.identity.as_str();
+        // The host can name it as the code did (ADR 0026 #5).
+        for name in &names {
+            cx.name_library(&name.parts(), library_identity);
+        }
         // A library compiled before keeps its unit, under any new names.
         if let Some(unit) = expander.unit_of(library_identity) {
             for name in names {
@@ -341,6 +345,10 @@ fn prepare<S: Strategy>(
             expander.name_next(name);
         }
         let module = crate::compile_library(expander, library).map_err(compile_error)?;
+        cx.set_interface(
+            library_identity,
+            expander.exported_interface(library_identity),
+        );
         if cx.library(library_identity).is_none() {
             let id = cx.load_converted(module)?;
             cx.register_instantiating(library_identity, id);
