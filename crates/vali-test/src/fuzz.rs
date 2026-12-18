@@ -431,9 +431,10 @@ fn run<S: Strategy>(module: &Module) -> Result<(&'static str, String), String> {
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         let mut cx = Cx::<S>::new(&HeapConfig {
             max_bytes: Some(64 << 20),
+            metered: true,
             ..Default::default()
         });
-        cx.set_fuel_limit(Some(10_000));
+        cx.set_fuel_limit(Some(10_000)).expect("a metered isolate");
         cx.set_max_stack_bytes(1 << 20);
         let mut outcome = String::from("not loaded");
         if let Ok(id) = cx.load(module.clone()) {

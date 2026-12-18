@@ -51,6 +51,9 @@ pub enum Error {
     /// taken, than the limit the host set (`Cx::set_fuel_limit`, ADR 0009
     /// #21). Scheme code cannot catch it.
     OutOfFuel,
+    /// The host asked for a fuel limit on an isolate that does not count
+    /// fuel: one made without `HeapConfig::metered` (ADR 0026 #8).
+    NotMetered,
     /// A core primitive panicked, so the isolate may hold a half-updated
     /// object: it is poisoned, and refuses every later call. The host
     /// should drop it. Scheme code cannot catch this, and no Scheme code
@@ -240,7 +243,11 @@ impl Error {
     pub(crate) fn reaches_handlers(&self) -> bool {
         match self {
             Error::Scheme(e) => !e.escaping,
-            Error::OutOfMemory | Error::Exit(_) | Error::OutOfFuel | Error::Poisoned(_) => false,
+            Error::OutOfMemory
+            | Error::Exit(_)
+            | Error::OutOfFuel
+            | Error::NotMetered
+            | Error::Poisoned(_) => false,
             _ => true,
         }
     }
@@ -260,6 +267,9 @@ impl fmt::Display for Error {
             Error::OutOfRange => f.write_str("index out of range"),
             Error::Exit(code) => write!(f, "the program exited with code {code}"),
             Error::OutOfFuel => f.write_str("out of fuel: the run used more than its limit"),
+            Error::NotMetered => f.write_str(
+                "the isolate does not count fuel: make it with HeapConfig::metered to limit it",
+            ),
             Error::Poisoned(what) => write!(f, "the isolate is poisoned: {what}"),
             Error::Scheme(e) => {
                 f.write_str(&e.message)?;

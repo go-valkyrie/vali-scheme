@@ -23,7 +23,7 @@ The caps for 1 and 2 must hold under every memory strategy, `NoCollection` inclu
    | `max_bytes` | Heap pages and large objects (ADR 0009 item 21), plus the Rust-side bytes of symbols, keywords and syntax objects (item 3) | unlimited |
    | `max_symbols` | Interned symbols and keywords together, including those the isolate interns for itself (item 7) | unlimited |
    | `max_syntaxes` | Runtime syntax objects alive at once | unlimited |
-   | `metered` | Whether fuel is counted, which fuel limits and the isolate-wide fuel cap need (ADR 0026 #8); an unmetered isolate refuses them with `Error::NotMetered`. Not built yet (ADR 0026 step one) | `false` |
+   | `metered` | Whether fuel is counted, which fuel limits and the isolate-wide fuel cap need (ADR 0026 #8); an unmetered isolate refuses them with `Error::NotMetered` | `false` |
    | `scope_bit_set_bytes` | Scope bit-set memory, shared by everything the isolate or a build expands | 256 MiB, today's `BIT_SET_BUDGET` |
 
    Fuel stays a per-call option (ADR 0026 #9), since a host sets it per run and not per isolate; the isolate-wide fuel switch is the `metered` row.

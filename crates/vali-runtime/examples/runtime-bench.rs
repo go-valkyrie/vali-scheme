@@ -313,15 +313,17 @@ fn remainder(_cx: &mut Cx<NoCollection>, args: &[Value]) -> Result<Value, Error>
 
 /// Runs `run` once to warm up, then five times, and prints the best time
 /// and the time per unit of fuel: a procedure entered or a backward jump.
+/// The isolate is metered, so the times include counting the fuel, as
+/// they would under a fuel limit or a poll budget (ADR 0026 #8, #12).
 fn time(
     cx: &mut Cx<NoCollection>,
     label: &str,
     expected: i64,
     mut run: impl FnMut(&mut Cx<NoCollection>) -> Option<i64>,
 ) {
-    let before = cx.fuel_used();
+    let before = cx.fuel_used().expect("a metered isolate");
     assert_eq!(run(cx), Some(expected), "{label}");
-    let fuel = (cx.fuel_used() - before) as f64;
+    let fuel = (cx.fuel_used().expect("a metered isolate") - before) as f64;
     let mut best = f64::MAX;
     for _ in 0..5 {
         let start = Instant::now();
@@ -338,7 +340,10 @@ fn time(
 }
 
 fn main() {
-    let mut cx = Cx::<NoCollection>::new(&HeapConfig::default());
+    let mut cx = Cx::<NoCollection>::new(&HeapConfig {
+        metered: true,
+        ..Default::default()
+    });
     // SAFETY: both return only fixnums and errors, and keep nothing.
     unsafe { cx.define_native("length", Arity::exactly(1), length) }.unwrap();
     unsafe { cx.define_native("remainder", Arity::exactly(2), remainder) }.unwrap();

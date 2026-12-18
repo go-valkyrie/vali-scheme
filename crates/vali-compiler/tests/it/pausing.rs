@@ -40,7 +40,10 @@ const PROGRAM: &str = r#"(import (scheme base))
 fn program<S: Strategy>() -> (Cx<S>, vali_runtime::ModuleId) {
     let program = compile_program(PROGRAM, &Identity::new("pausing"), &NoLibraries)
         .unwrap_or_else(|e| panic!("{}", e.message));
-    let mut cx = Cx::<S>::new(&HeapConfig::default());
+    let mut cx = Cx::<S>::new(&HeapConfig {
+        metered: true,
+        ..Default::default()
+    });
     cx.install_primitives().unwrap();
     let id = vali_compiler::load(&mut cx, program).unwrap();
     cx.run(id).unwrap();
@@ -60,7 +63,8 @@ fn start<S: Strategy>(
     step: u64,
 ) -> Run {
     let procedure = cx.variable(id, name).unwrap();
-    cx.set_fuel_limit(Some(cx.fuel_used() + step));
+    cx.set_fuel_limit(Some(cx.fuel_used().unwrap() + step))
+        .unwrap();
     cx.start(&procedure, args).unwrap()
 }
 
@@ -79,9 +83,10 @@ fn finish<S: Strategy>(
             Run::Returned(value) => return (cx.write_string(&value).unwrap(), pauses),
             Run::Paused(paused) => {
                 pauses += 1;
-                cx.set_fuel_limit(None);
+                cx.set_fuel_limit(None).unwrap();
                 between(cx);
-                cx.set_fuel_limit(Some(cx.fuel_used() + step));
+                cx.set_fuel_limit(Some(cx.fuel_used().unwrap() + step))
+                    .unwrap();
                 run = cx.resume(paused).unwrap();
             }
         }
@@ -164,7 +169,7 @@ fn interleaved<S: Strategy>() {
         panic!("{}: expected a pause", S::NAME);
     };
     assert_eq!(cx.paused_runs(), 2);
-    cx.set_fuel_limit(None);
+    cx.set_fuel_limit(None).unwrap();
     let b = cx.resume(b).unwrap();
     let (b, _) = finish(&mut cx, b, 100, |_| {});
     let a = cx.resume(a).unwrap();
@@ -192,7 +197,7 @@ fn discarded<S: Strategy>() {
     };
     drop(paused);
     assert_eq!(cx.paused_runs(), 1, "{}", S::NAME);
-    cx.set_fuel_limit(None);
+    cx.set_fuel_limit(None).unwrap();
     let work = cx.variable(id, "work").unwrap();
     let result = cx.call(&work, &[int(10)]).unwrap();
     assert_eq!(result.as_fixnum(), Some(55), "{}", S::NAME);
@@ -210,10 +215,11 @@ fn dropping_a_paused_run_discards_it() {
 fn calls_still_run_out_of_fuel() {
     let (mut cx, id) = program::<PreciseHeadered>();
     let work = cx.variable(id, "work").unwrap();
-    cx.set_fuel_limit(Some(cx.fuel_used() + 100));
+    cx.set_fuel_limit(Some(cx.fuel_used().unwrap() + 100))
+        .unwrap();
     assert_eq!(cx.call(&work, &[int(1000)]).err(), Some(Error::OutOfFuel));
     assert_eq!(cx.paused_runs(), 0);
-    cx.set_fuel_limit(None);
+    cx.set_fuel_limit(None).unwrap();
     assert_eq!(cx.call(&work, &[int(10)]).unwrap().as_fixnum(), Some(55));
 }
 

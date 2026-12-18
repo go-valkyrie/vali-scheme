@@ -181,7 +181,16 @@ unsafe extern "C-unwind" fn body<S: Strategy>(state: *mut c_void) {
     }
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: `execute` set up the entry frame.
-        unsafe { cx.interpret(&link, entry, limit, argc, pending) }
+        unsafe {
+            // A metered isolate counts fuel at every entry and backward
+            // jump; an unmetered one runs a copy of the loop that checks
+            // nothing (ADR 0026 #12).
+            if cx.limits.metered {
+                cx.interpret::<true>(&link, entry, limit, argc, pending)
+            } else {
+                cx.interpret::<false>(&link, entry, limit, argc, pending)
+            }
+        }
     }));
     // SAFETY: as above.
     unsafe { (*debug).fp.store(0, Ordering::Relaxed) };
@@ -1862,9 +1871,11 @@ impl<S: Strategy> Cx<S> {
     }
 
     /// The fuel used so far: one unit for each Scheme procedure entered
-    /// and each backward jump taken (ADR 0009 #21, ADR 0026 #8).
-    pub fn fuel_used(&self) -> u64 {
-        self.fuel_used
+    /// and each backward jump taken (ADR 0009 #21, ADR 0026 #8). `None` in
+    /// an isolate that is not metered (`HeapConfig::metered`), which counts
+    /// nothing.
+    pub fn fuel_used(&self) -> Option<u64> {
+        self.limits.metered.then_some(self.fuel_used)
     }
 
     /// What the isolate has done since it was made or last reset, with the
@@ -1887,8 +1898,14 @@ impl<S: Strategy> Cx<S> {
     /// Sets how much fuel the isolate may use ([`Cx::fuel_used`]), counting
     /// from when it was made, or no limit. Past it, a run ends with
     /// [`Error::OutOfFuel`], which Scheme code cannot catch (ADR 0009 #21).
-    pub fn set_fuel_limit(&mut self, limit: Option<u64>) {
+    /// A limit on an isolate that is not metered is refused with
+    /// [`Error::NotMetered`], not ignored (ADR 0026 #8).
+    pub fn set_fuel_limit(&mut self, limit: Option<u64>) -> Result<(), Error> {
+        if limit.is_some() && !self.limits.metered {
+            return Err(Error::NotMetered);
+        }
         self.fuel_limit = limit.unwrap_or(u64::MAX);
+        Ok(())
     }
 
     /// Sets the most memory the stack may take, in bytes. Deep recursion
@@ -1971,13 +1988,19 @@ impl<S: Strategy> Cx<S> {
 
     /// Sets up a bytecode function's frame at `fp`, which the caller has
     /// made sure fits: checks the arity, fills omitted optional arguments,
-    /// builds the rest list, and clears the other slots.
+    /// builds the rest list, and clears the other slots. Spends a unit of
+    /// fuel if `COUNTS`.
     ///
     /// # Safety
     ///
     /// `fp` must point to a frame whose slots 0 to `argc` hold the closure
     /// and arguments.
-    unsafe fn enter(&mut self, code: &Code<S>, fp: *mut u64, argc: usize) -> Result<(), Error> {
+    unsafe fn enter<const COUNTS: bool>(
+        &mut self,
+        code: &Code<S>,
+        fp: *mut u64,
+        argc: usize,
+    ) -> Result<(), Error> {
         let Kind::Bytecode { slots, .. } = *code.kind() else {
             unreachable!("only bytecode functions are entered");
         };
@@ -2014,7 +2037,9 @@ impl<S: Strategy> Cx<S> {
                 set(fp, i, Value::UNSPECIFIED);
             }
         }
-        self.fuel_used += 1;
+        if COUNTS {
+            self.fuel_used += 1;
+        }
         #[cfg(feature = "counters")]
         {
             self.counters.calls += 1;
@@ -2186,7 +2211,8 @@ impl<S: Strategy> Cx<S> {
     /// Runs until the entry frame at `top` receives its result, keeping the
     /// trampoline's frame record in `link` pointing at the current frame,
     /// or until the run pauses, out of fuel after a function entry or a
-    /// backward jump, leaving its frames as they are (ADR 0026 #19).
+    /// backward jump, leaving its frames as they are (ADR 0026 #19). Only
+    /// with `COUNTS`, a metered isolate's, does it spend fuel and pause.
     ///
     /// # Safety
     ///
@@ -2194,7 +2220,10 @@ impl<S: Strategy> Cx<S> {
     /// stack segment. Either `pending` is where the task's run paused, or
     /// the segment ends at `limit`, with the procedure in the entry frame's
     /// slot 3 and `argc` arguments after it.
-    unsafe fn interpret(
+    // Each copy has one caller, `body`; inlined there, the two together
+    // laid out the loop so badly that pair-scan ran 40% slower.
+    #[inline(never)]
+    unsafe fn interpret<const COUNTS: bool>(
         &mut self,
         link: &Link,
         top: *mut u64,
@@ -2353,7 +2382,7 @@ impl<S: Strategy> Cx<S> {
                 // entry set up its frame or a backward jump.
                 macro_rules! pause_if_out_of_fuel {
                     () => {
-                        if self.fuel_used > self.fuel_limit {
+                        if COUNTS && self.fuel_used > self.fuel_limit {
                             std::hint::cold_path();
                             next = Next::Pause;
                             continue 'run;
@@ -2463,7 +2492,7 @@ impl<S: Strategy> Cx<S> {
                         *callee_fp.add(2) = position;
                         self.store(callee_fp, 0, hook);
                         self.store(callee_fp, 1, condition);
-                        self.enter(code, callee_fp, 1)?;
+                        self.enter::<COUNTS>(code, callee_fp, 1)?;
                         if S::PRECISE {
                             frame_slots = needed;
                         }
@@ -2739,7 +2768,7 @@ impl<S: Strategy> Cx<S> {
                                     *callee_fp.add(1) = current_stub;
                                 }
                                 *callee_fp.add(2) = position;
-                                if let Err(e) = self.enter(callee, callee_fp, argc) {
+                                if let Err(e) = self.enter::<COUNTS>(callee, callee_fp, argc) {
                                     if position != ENTRY && position & BOUNDARY != 0 {
                                         // The error is raised in the
                                         // caller: drop the new segment.
@@ -2971,7 +3000,7 @@ impl<S: Strategy> Cx<S> {
                                         *link.record = fp as u64;
                                     }
                                 }
-                                attempt!(self.enter(callee, fp, argc));
+                                attempt!(self.enter::<COUNTS>(callee, fp, argc));
                                 if S::PRECISE {
                                     // What the old function's frame had
                                     // past the new one's is dead.
@@ -3251,7 +3280,9 @@ impl<S: Strategy> Cx<S> {
                             // instruction branch backward.
                             pc = (pc + 1).wrapping_add_signed(offset as isize);
                             if offset < 0 {
-                                self.fuel_used += 1;
+                                if COUNTS {
+                                    self.fuel_used += 1;
+                                }
                                 pause_if_out_of_fuel!();
                                 if S::COUNTS && S::epoch_due(self.heap()) {
                                     let roots = self.stack_roots(fp);

@@ -3330,15 +3330,18 @@ fn frames_beyond_256_slots_use_wide_forms() {
 }
 
 /// Compiles `source` and runs it under strategy `S` with a fuel limit of
-/// `fuel`.
+/// `fuel`, on a metered isolate.
 fn run_fuelled<S: Strategy>(source: &str, fuel: u64) -> Result<i64, Error> {
     let program =
         vali_compiler::compile_internal_program(source, &Identity::new("test"), &NoLibraries)
             .unwrap_or_else(|e| panic!("{source}\n{e}"));
-    let mut cx = Cx::<S>::new(&HeapConfig::default());
+    let mut cx = Cx::<S>::new(&HeapConfig {
+        metered: true,
+        ..Default::default()
+    });
     cx.install_primitives()?;
     let id = vali_compiler::load(&mut cx, program)?;
-    cx.set_fuel_limit(Some(cx.fuel_used() + fuel));
+    cx.set_fuel_limit(Some(cx.fuel_used().expect("metered") + fuel))?;
     let result = cx.run(id)?;
     Ok(result.as_fixnum().expect("a fixnum"))
 }
