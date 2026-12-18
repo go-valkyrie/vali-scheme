@@ -90,10 +90,16 @@ pub struct Cx<S: Strategy> {
     /// What it has done, counted (the `counters` feature).
     #[cfg(feature = "counters")]
     pub(crate) counters: crate::Counters,
-    /// The most fuel the isolate may use, or `u64::MAX` for no limit, so
-    /// checking it is one comparison. Always `u64::MAX` in an unmetered
-    /// isolate.
+    /// The value of `fuel_used` past which the run pauses: the soonest of
+    /// `fuel_cap` and `run_deadline`, or `u64::MAX` for neither, so
+    /// checking it is one comparison (ADR 0026 #12).
     pub(crate) fuel_limit: u64,
+    /// The most fuel the isolate may use, in all, or `u64::MAX` for no
+    /// limit: always that in an unmetered isolate (ADR 0026 #11).
+    pub(crate) fuel_cap: u64,
+    /// Where the current run pauses besides the cap: its call's own limit,
+    /// or the end of its poll budget (ADR 0026 #9, #12), or `u64::MAX`.
+    pub(crate) run_deadline: u64,
     /// The syntax objects that heap objects of type `Syntax` index.
     pub(crate) syntaxes: crate::syntax::SyntaxTable,
     /// The limits the host set (ADR 0023).
@@ -227,6 +233,8 @@ impl<S: Strategy> Cx<S> {
             #[cfg(feature = "counters")]
             counters: crate::Counters::default(),
             fuel_limit: u64::MAX,
+            fuel_cap: u64::MAX,
+            run_deadline: u64::MAX,
             syntaxes: Default::default(),
             limits: Limits::new(config),
             host_data: None,

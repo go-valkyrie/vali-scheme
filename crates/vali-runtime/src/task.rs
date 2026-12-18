@@ -90,8 +90,8 @@ pub(crate) struct Parked {
     pub(crate) closed: Arc<AtomicBool>,
 }
 
-/// A run that paused because the isolate's fuel ran out, its task parked
-/// in the isolate: [`Cx::resume`](crate::Cx::resume) runs it on, and
+/// A run that paused because its fuel ran out, its task parked in the
+/// isolate, which a [`Call`](crate::Call) holds: [`Cx::resume`](crate::Cx::resume) runs it on, and
 /// dropping it discards the run, which the isolate tears down at its next
 /// entry, running no `dynamic-wind` after-thunk (ADR 0026 #10 and #23).
 ///

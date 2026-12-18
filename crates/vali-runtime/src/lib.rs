@@ -8,10 +8,14 @@
 //!   the raw object API. One thread at a time uses it (ADR 0008).
 //! - [`Handle`]: how Rust code holds Scheme values. Handles are `Send`,
 //!   `Sync` and `'static`, and are used through their isolate's context.
+//! - [`Isolate`]: what a host holds, shared by its clones, generic over a
+//!   [`Runtime`]; every call into Scheme from it is a [`Call`], a future
+//!   (ADR 0026).
 
 mod asan;
 mod bitwise;
 pub mod bridge;
+mod call;
 mod code;
 mod continuations;
 mod counters;
@@ -36,6 +40,7 @@ mod primitives;
 mod printer;
 mod read;
 mod records;
+pub mod runtime;
 mod rust_objects;
 mod stack;
 mod strategy;
@@ -48,6 +53,7 @@ mod value;
 mod vm;
 
 pub use bridge::{NativeFunction, NativeLibrary, Obj};
+pub use call::{Call, CallOptions, Callable, Stopped};
 pub use code::{Code, ModuleId, NativeFn};
 pub use counters::Counters;
 pub use counting::{
@@ -62,6 +68,9 @@ pub use page::{
     Bump, HeapConfig, LARGE_OBJECT_BYTES, OutOfMemory, PAGE_BYTES, PAGE_HEADER_BYTES, PageSource,
 };
 pub use primitives::{features, primitive_names};
+#[cfg(feature = "tokio")]
+pub use runtime::Tokio;
+pub use runtime::{Runtime, Smol};
 pub use rust_objects::RustObject;
 pub use strategy::{Allocate, References, Space, Strategy};
 pub use task::{Paused, Run};

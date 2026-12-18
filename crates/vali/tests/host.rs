@@ -54,13 +54,14 @@ fn a_host_runs_a_program_that_uses_its_bridges() {
         &Counters,
     )
     .unwrap();
-    let mut isolate: Isolate = Isolate::new(&HeapConfig::default());
-    let result = isolate
+    let isolate: Isolate = Isolate::new(&HeapConfig::default());
+    let body = isolate
         .with(|cx| {
             let id = vali::compile::load(cx, program)?;
-            let result = cx.run(id)?;
-            cx.write_string(&result)
+            cx.module_body(id)
         })
         .unwrap();
+    let result = pollster::block_on(isolate.callable(&body).call([])).unwrap();
+    let result = isolate.with(|cx| cx.write_string(&result)).unwrap();
     assert_eq!(result, "42");
 }

@@ -1,16 +1,17 @@
 //! The REPL: the interaction environment persisting from one input to the
 //! next.
 
+use pollster::block_on;
 use vali_compiler::Repl;
 use vali_runtime::{DeferredHeadered, HeapConfig, PreciseSideCounts, Strategy};
 
 /// Runs `inputs` in order in a fresh REPL under strategy `S`, returning
 /// what each printed, or its error.
 fn session<S: Strategy>(inputs: &[&str]) -> Vec<Result<Vec<String>, String>> {
-    let mut repl = Repl::<S>::new(&HeapConfig::default(), None).expect("a REPL");
+    let repl = block_on(Repl::<S>::new(&HeapConfig::default(), None)).expect("a REPL");
     inputs
         .iter()
-        .map(|input| repl.eval(input).map_err(|e| e.to_string()))
+        .map(|input| block_on(repl.eval(input)).map_err(|e| e.to_string()))
         .collect()
 }
 
@@ -257,9 +258,12 @@ impl vali_compiler::Loader for Helped {
 #[test]
 fn a_library_first_imported_in_an_input_keeps_its_local_macros() {
     let loader = std::sync::Arc::new(Helped);
-    let mut repl =
-        Repl::<DeferredHeadered>::new(&HeapConfig::default(), Some(loader)).expect("a REPL");
-    let mut eval = |input: &str| repl.eval(input).map_err(|e| e.to_string());
+    let repl = block_on(Repl::<DeferredHeadered>::new(
+        &HeapConfig::default(),
+        Some(loader),
+    ))
+    .expect("a REPL");
+    let eval = |input: &str| block_on(repl.eval(input)).map_err(|e| e.to_string());
     assert_eq!(eval("(import (test helped))"), Ok(vec![]));
     assert_eq!(eval("(m 5)"), Ok(vec!["(helped 5)".to_owned()]));
     assert_eq!(

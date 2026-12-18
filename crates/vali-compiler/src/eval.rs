@@ -723,29 +723,34 @@ mod tests {
     /// to their closures. A long run of either keeps the modules loaded
     /// bounded.
     fn repl_inputs_are_freed<S: Strategy>() {
-        let mut repl = crate::Repl::<S>::new(&HeapConfig::default(), None).unwrap();
-        let loaded = |repl: &mut crate::Repl<S>| {
-            repl.isolate().with(|cx| {
-                cx.collect_garbage();
-                cx.loaded_modules()
-            })
+        use pollster::block_on;
+        let repl = block_on(crate::Repl::<S>::new(&HeapConfig::default(), None)).unwrap();
+        let loaded = |repl: &crate::Repl<S>| {
+            repl.isolate()
+                .with(|cx| {
+                    cx.collect_garbage();
+                    Ok(cx.loaded_modules())
+                })
+                .unwrap()
         };
-        repl.eval("(define (f x) (+ x 1))").unwrap();
-        let baseline = loaded(&mut repl);
+        let slots =
+            |repl: &crate::Repl<S>| repl.isolate().with(|cx| Ok(cx.module_slots())).unwrap();
+        block_on(repl.eval("(define (f x) (+ x 1))")).unwrap();
+        let baseline = loaded(&repl);
         for i in 0..4_000 {
-            assert_eq!(repl.eval("(+ 1 2)").unwrap(), ["3"]);
-            repl.eval(&format!("(let ((x {i})) (+ x 1))")).unwrap();
+            assert_eq!(block_on(repl.eval("(+ 1 2)")).unwrap(), ["3"]);
+            block_on(repl.eval(&format!("(let ((x {i})) (+ x 1))"))).unwrap();
         }
-        let slots = repl.isolate().with(|cx| cx.module_slots());
-        assert!(slots < 3_000, "{slots} slots");
-        assert_eq!(loaded(&mut repl), baseline);
+        let used = slots(&repl);
+        assert!(used < 3_000, "{used} slots");
+        assert_eq!(loaded(&repl), baseline);
         for i in 0..4_000 {
-            repl.eval(&format!("(define (f x) (+ x {i}))")).unwrap();
+            block_on(repl.eval(&format!("(define (f x) (+ x {i}))"))).unwrap();
         }
-        let slots = repl.isolate().with(|cx| cx.module_slots());
-        assert!(slots < 3_000, "{slots} slots");
-        assert_eq!(repl.eval("(f 1)").unwrap(), ["4000"]);
-        assert_eq!(loaded(&mut repl), baseline);
+        let used = slots(&repl);
+        assert!(used < 3_000, "{used} slots");
+        assert_eq!(block_on(repl.eval("(f 1)")).unwrap(), ["4000"]);
+        assert_eq!(loaded(&repl), baseline);
     }
 
     #[test]
