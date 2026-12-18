@@ -147,6 +147,24 @@
     {
       "unresolved": true,
       "key": {
+        "uuid": "60093443_cb53886c",
+        "filename": ".claude/skills/gerrit-review/scripts/review.sh",
+        "patchSetId": 1
+      },
+      "lineNbr": 0,
+      "author": {
+        "id": 1040172
+      },
+      "writtenOn": "2026-12-18T01:00:42Z",
+      "side": 1,
+      "message": "The cases in tests/check.sh mostly pin their rules, but one can\u0027t fail, and that is blocking. Deleting the `its verdict line disagrees with the vote` branch from review.sh leaves `all 27 cases passed`: the \"verdict disagrees with the vote\" case at `check.sh:84` has a Blocking section under +1, so the Blocking rule refuses it anyway.\n\nFix: make the case disagree on the verdict alone, for example vote 1 with `**Code-Review 0:** Partial.` and a Checked section, plus a -1 verdict under vote 0 with no Blocking section.\n\nNot blocking: nothing runs the test. No mise task or hk step names it and checks.yml skips `.claude/*`, so a later edit to `review.sh check` breaks it unseen. Add a mise task, or say in SKILL.md that it is run by hand after editing review.sh.",
+      "parentUuid": "45c79a53_43b2fa4a",
+      "revId": "af4a2318e7e97364a12052f0f99cd8cd576bc31b",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
+      "unresolved": true,
+      "key": {
         "uuid": "9e13c82f_956a9878",
         "filename": ".claude/skills/gerrit-review/scripts/review.sh",
         "patchSetId": 1
@@ -213,6 +231,24 @@
       "side": 1,
       "message": "Done in patch set 3: check now requires a Checked section, so a verdict-only summary fails; prose before the verdict stays allowed for re-reviews.",
       "parentUuid": "63c3a5e1_bc7cbada",
+      "revId": "af4a2318e7e97364a12052f0f99cd8cd576bc31b",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "cee4d8cc_e5bb760a",
+        "filename": ".claude/skills/gerrit-review/scripts/review.sh",
+        "patchSetId": 1
+      },
+      "lineNbr": 206,
+      "author": {
+        "id": 1040172
+      },
+      "writtenOn": "2026-12-18T01:00:42Z",
+      "side": 1,
+      "message": "The verdict-only summary is refused now. Two gaps in the same check are left, neither blocking: a -1 summary with no **Blocking** section passes, though SKILL.md says Blocking lists exactly the findings behind a -1, and a **Checked** section with no bullets passes. Add `elif $vote \u003d\u003d -1 and ($sections | index(\"Blocking\")) \u003d\u003d null then \"a -1 needs a Blocking section\"` and a bullet check, with cases in tests/check.sh.",
+      "parentUuid": "08a4e8bc_3be63fa7",
       "revId": "af4a2318e7e97364a12052f0f99cd8cd576bc31b",
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     },
@@ -285,6 +321,24 @@
       "side": 1,
       "message": "Done in patch set 3: check trims each line, CR included, before matching, rejects `#` headings, and rejects a section name with text after it on its line; all five cases, plus `**Blocking** - ...`, now fail, and tests/check.sh covers them.",
       "parentUuid": "5169aa55_b8a36b7b",
+      "revId": "af4a2318e7e97364a12052f0f99cd8cd576bc31b",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "39f5d999_5f0e7ad5",
+        "filename": ".claude/skills/gerrit-review/scripts/review.sh",
+        "patchSetId": 1
+      },
+      "lineNbr": 208,
+      "author": {
+        "id": 1040172
+      },
+      "writtenOn": "2026-12-18T01:00:42Z",
+      "side": 1,
+      "message": "Patch set 3 trims and matches per line, but the check still lets through Markdown that shows as a hidden section, a second verdict or a heading. This is blocking.\n\nUnder vote 1 each of these passes `review.sh check`: `**Code-Review +1:** Ready.\\r\\r**Blocking**\\r- x.` (a lone CR is a line ending in CommonMark, but the check splits on `\\n` only, so the Blocking section is invisible to it; a lone-CR second verdict passes the same way); `__Blocking__` and `__Evil__`; `***Blocking***`; a U+200B or BOM before `**Blocking**` or a second `**Code-Review -1:**`; and a setext heading (`Blocking` over `-----`). These break the claims in the commit message and SKILL.md: whitespace can\u0027t hide a section or verdict, only the defined sections, no Markdown headings.\n\nFix: split with `splits(\"\\r\\n|\\r|\\n\")`, strip `\\p{Cf}` along with whitespace, treat `__X__` and `***X***` like `**X**`, refuse a line of only `-` or `\u003d` after a non-blank line, and add a case for each to tests/check.sh.\n\nSmaller, not blocking: the heading, section and verdict tests also run inside fenced code, so a fenced `# retry` or `**Summary**` is refused as a heading or an unknown section, and a `**Code-Reviewers**` line counts as a verdict. Skip lines between fences and match `^\\*\\*Code-Review [-+]?[01]:`.",
+      "parentUuid": "8d66886c_c91dc526",
       "revId": "af4a2318e7e97364a12052f0f99cd8cd576bc31b",
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     },

@@ -1,0 +1,55 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "e10b380a_c8afc640",
+        "filename": ".claude/skills/gerrit-review/scripts/gerrit.sh",
+        "patchSetId": 3
+      },
+      "lineNbr": 24,
+      "author": {
+        "id": 1040172
+      },
+      "writtenOn": "2026-12-18T01:00:42Z",
+      "side": 1,
+      "message": "Not blocking: `review_on_main` fetches main into the shared FETCH_HEAD, and `review.sh init` now calls it on every run, so a review running alongside in the same checkout can change what `fetch.sh` reads.\n\nThe workflow keys `reviewDir` by change, patch set and model, so concurrent reviews in one checkout are intended. In a scratch clone, with a `git` shim that sleeps after the `refs/changes/...` fetch, `review_on_main` run one second later made `fetch.sh 1265711 3` print main\u0027s tip as the patch set\u0027s REV. The window was already there between two fetch.sh runs; this adds one more writer.\n\nFix: fetch main into a private ref (`+main:refs/review-main/$$`), diff against it and delete it; have fetch.sh `rev-parse` its own ref rather than FETCH_HEAD.",
+      "revId": "9e114c8b621408611d0418e8f577823dde7f14ea",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "f4cc4d5f_e120bf84",
+        "filename": ".claude/skills/gerrit-review/scripts/review.sh",
+        "patchSetId": 3
+      },
+      "lineNbr": 82,
+      "author": {
+        "id": 1040172
+      },
+      "writtenOn": "2026-12-18T01:00:42Z",
+      "side": 1,
+      "message": "Not blocking: `review.sh init` now needs a successful `git fetch` of main even when the commit is already present, and an inherited `fetched` variable skips the guard.\n\nWith the commit present and `REPO_URL` unreachable, `review.sh init 5 1 $REV` stops with git\u0027s bare `fatal: unable to access ...`. Before this change it reached the \"couldn\u0027t fetch the earlier review; starting with no threads\" fallback. Neither SKILL.md nor the commit message says a review now needs the network here. Separately, `fetched` is never initialised before `[ -n \"${fetched:-}\" ] || review_on_main`, so `fetched\u003dx review.sh init ...` with AGENTS.md edited prints \"Started an answer\" instead of refusing.\n\nFix: set `fetched\u003d` before the `if`, and have `review_on_main` say \"can\u0027t fetch main to check this checkout\u0027s review rules\" when its fetch fails.",
+      "revId": "9e114c8b621408611d0418e8f577823dde7f14ea",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "caf92b65_9fb62aa7",
+        "filename": ".claude/workflows/vali-review.js",
+        "patchSetId": 3
+      },
+      "lineNbr": 146,
+      "author": {
+        "id": 1040172
+      },
+      "writtenOn": "2026-12-18T01:00:42Z",
+      "side": 1,
+      "message": "Not blocking: the Context prompt says to stop when `fetch.sh` refuses, but `BRIEF` has no field to carry a refusal, so the reason is lost.\n\nThe only gate is `if (!brief) throw new Error(\u0027context agent failed\u0027)`. A refusal either dies with that message, or the agent returns a brief with an empty or made-up `rev` and all four reviewers and the skeptics run before the Answer step\u0027s `review.sh init` refuses. No answer gets written, but the cost is spent and the reason is hidden.\n\nFix: add `refused: string|null` to `BRIEF`, have the prompt fill it, and `throw new Error(brief.refused)` right after the Context phase.",
+      "revId": "9e114c8b621408611d0418e8f577823dde7f14ea",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    }
+  ]
+}

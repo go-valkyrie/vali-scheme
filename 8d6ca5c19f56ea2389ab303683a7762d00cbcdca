@@ -34,6 +34,24 @@
       "parentUuid": "142a91af_21850db7",
       "revId": "8d6ca5c19f56ea2389ab303683a7762d00cbcdca",
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "0744f4a8_bf066f6c",
+        "filename": ".claude/skills/gerrit-review/scripts/review.sh",
+        "patchSetId": 2
+      },
+      "lineNbr": 203,
+      "author": {
+        "id": 1040172
+      },
+      "writtenOn": "2026-12-18T01:00:42Z",
+      "side": 1,
+      "message": "`review_on_main` (`gerrit.sh:23`) covers the case this thread raised: a review run from a checkout whose skill, scripts, workflow or AGENTS.md differ from main\u0027s is refused. What is left is not blocking:\n- The guard runs from the checkout under test, so a change that edits `review_on_main` or drops its call disables it. SKILL.md:68 and the commit message don\u0027t say so. State that it catches running from the wrong checkout, not a change that rewrites the guard.\n- The pathspec leaves out CLAUDE.md (which loads AGENTS.md), `.claude/settings.json` and `.claude/hooks`, and `git diff` ignores untracked files under the skill. Widen it to `\u0027:/CLAUDE.md\u0027 \u0027:/.claude\u0027` and check `git ls-files --others --exclude-standard`, or say in SKILL.md that only the listed files are compared.",
+      "parentUuid": "b2536e56_e457c957",
+      "revId": "8d6ca5c19f56ea2389ab303683a7762d00cbcdca",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     }
   ]
 }
