@@ -1,6 +1,6 @@
 # 0027. Tasks and SRFI 18 threads
 
-- **Status:** Accepted, partly built (#1 to #3)
+- **Status:** Accepted, partly built (#1 to #3, #5)
 - **Date:** 2026-12-17
 - **Related:** 0004 (frames and continuations), 0008 (threading model), 0009 (capabilities), 0023 (resource limits), 0026 (async integration)
 
@@ -35,6 +35,8 @@ SRFI 18, read for this record:
    *As built:* the account keeps the chain's spawned tasks, each a call made in the root's context with a waker of its own that marks it ready. While the root call's own run waits, its poll runs each ready task once, until it pauses, in the order they were spawned; a task that ends settles its future. A task that runs out of fuel waits, as any call in the root's context does, and the root stops for the host to refuel it. An error no handler sees in a spawned task, an exit or a poisoned isolate, ends the call. Closing the account, as the root returns, fails or is dropped, cancels the tasks left.
 4. **When every task of a call is blocked and none waits on Rust, a deadlock condition is raised in the call's own task,** where a `guard` can recover. Tasks blocked on a mutex, a condition variable or a join count as blocked; one waiting on a bridge's future or a timer does not. A call whose own task has returned has no tasks left (#3).
 5. **A task's slice is 1,024 units, counted only while another task is ready,** about 20 µs at the calibrated unit (0026 #8), and `CallOptions` gains `slice: Option<u64>`. The slice is one more deadline of the fuel counter (0026 #12), so the VM's checks do not change, and a call with one ready task runs as it did. `thread-yield!` is `(yield)` within the call: the next ready task runs, and the poll returns only if none is.
+
+   *As built:* the slice counts while the chain has spawned tasks that have not ended, ready or not, which is simpler to know than readiness and costs a lone busy task a switch to nothing every slice. `CallOptions::slice` is `None` for the default, `DEFAULT_SLICE`, and `Some(u64::MAX)` turns preemption off. A task spawned during a run that counts fuel brings the run's deadline in at once; one that does not, in an isolate that is not metered and a call with no deadline, pauses once at `spawn`, so its next poll counts. `(yield)` still returns from the poll after the spawned tasks have run, not at once to the next ready task.
 6. **A spawned task inherits as SRFI 18 says:** the creator's parameterization, an empty `dynamic-wind` stack, and the initial exception handler. What it does not catch ends it and is kept on its future: `await` re-raises it as it is, as for a lazy future; `thread-join!` raises an `uncaught-exception` with it as the reason, or a `terminated-thread-exception` for a task `thread-terminate!` ended.
 7. **Mutexes and condition variables are records with a queue of waiting task ids,** and blocking parks the task, as awaiting does, until a `mutex-unlock!` or `condition-variable-signal!` makes it ready. A mutex whose owner ends is abandoned, and the next `mutex-lock!` takes it and raises an `abandoned-mutex-exception`, as SRFI 18 says.
 8. **Continuations stay refused across tasks** (0026 #25). Lifting the refusal is its own change, once a continuation carries what a task now holds for it.

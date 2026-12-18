@@ -13,7 +13,7 @@ use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
@@ -41,7 +41,15 @@ pub struct CallOptions {
     /// await (ADR 0026 #12). It counts in an unmetered isolate too, for the
     /// call's own polls.
     pub poll_budget: Option<u64>,
+    /// How much fuel a task may spend before another of the call's tasks
+    /// runs, while the call has tasks `spawn` started, or `None`, the
+    /// default of [`DEFAULT_SLICE`] (ADR 0027 #5). It counts in an
+    /// unmetered isolate too; `Some(u64::MAX)` turns preemption off.
+    pub slice: Option<u64>,
 }
+
+/// A task's slice when [`CallOptions::slice`] is `None`: about 20 µs.
+pub const DEFAULT_SLICE: u64 = 1024;
 
 /// Converts a returned value to a call's result, under the isolate's lock.
 pub(crate) type Finish<'a> = &'a mut dyn FnMut(&mut dyn Scheme, &Handle) -> Result<(), Error>;
@@ -99,6 +107,10 @@ pub(crate) struct Account {
     fuel: AtomicU64,
     /// The poll budget, `u64::MAX` for none.
     poll_budget: AtomicU64,
+    /// The slice, `u64::MAX` for none.
+    slice: AtomicU64,
+    /// How many tasks `spawn` started in the chain have not ended.
+    live: AtomicUsize,
     /// Set once the root call has completed or been dropped: the calls in
     /// its context fail with `CallClosed` from then on.
     closed: AtomicBool,
@@ -121,6 +133,10 @@ pub(crate) struct Account {
     /// Whether the root call stopped for fuel because a call in the chain
     /// waited for it: its next poll lets the waiting calls try again.
     handed: AtomicBool,
+    /// Whether the root call's own run spent its last poll's budget: the
+    /// spawned tasks go first in the next, so a budget smaller than a
+    /// slice cannot keep them from running.
+    spawned_first: AtomicBool,
     /// The tasks `spawn` started in the chain, which the root call runs
     /// while its own run waits, and which closing the account cancels
     /// (ADR 0027 #1 and #3).
@@ -133,6 +149,8 @@ impl Account {
             used: AtomicU64::new(0),
             fuel: AtomicU64::new(u64::MAX),
             poll_budget: AtomicU64::new(u64::MAX),
+            slice: AtomicU64::new(DEFAULT_SLICE),
+            live: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             starving: AtomicBool::new(false),
             starved: Mutex::new(Vec::new()),
@@ -140,6 +158,7 @@ impl Account {
             polling: AtomicU64::new(0),
             root: Mutex::new(None),
             handed: AtomicBool::new(false),
+            spawned_first: AtomicBool::new(false),
             spawned: Mutex::new(Vec::new()),
         });
         account.set_options(options);
@@ -151,6 +170,7 @@ impl Account {
         CallOptions {
             fuel: some(self.fuel.load(Ordering::Relaxed)),
             poll_budget: some(self.poll_budget.load(Ordering::Relaxed)),
+            slice: Some(self.slice.load(Ordering::Relaxed)).filter(|&n| n != DEFAULT_SLICE),
         }
     }
 
@@ -159,6 +179,28 @@ impl Account {
             |to: &AtomicU64, n: Option<u64>| to.store(n.unwrap_or(u64::MAX), Ordering::Relaxed);
         store(&self.fuel, options.fuel);
         store(&self.poll_budget, options.poll_budget);
+        self.slice
+            .store(options.slice.unwrap_or(DEFAULT_SLICE), Ordering::Relaxed);
+    }
+
+    /// The fuel a task may spend before another runs: the slice, while the
+    /// chain has spawned tasks that have not ended.
+    pub(crate) fn slice(&self) -> Option<u64> {
+        (self.live.load(Ordering::Acquire) > 0).then(|| self.slice.load(Ordering::Relaxed))
+    }
+
+    /// The slice, whether or not the chain has spawned tasks.
+    pub(crate) fn slice_fuel(&self) -> u64 {
+        self.slice.load(Ordering::Relaxed)
+    }
+
+    /// Counts tasks spawned, positive, or ended, negative.
+    pub(crate) fn count_tasks(&self, by: isize) {
+        if by >= 0 {
+            self.live.fetch_add(by as usize, Ordering::AcqRel);
+        } else {
+            self.live.fetch_sub(by.unsigned_abs(), Ordering::AcqRel);
+        }
     }
 
     /// The fuel the chain has used, metered or not.
@@ -189,6 +231,7 @@ impl Account {
             self.feed();
         }
         let spawned = std::mem::take(&mut *self.spawned());
+        self.count_tasks(-(spawned.len() as isize));
         for task in spawned {
             task.cancel();
         }
@@ -218,6 +261,24 @@ impl Account {
         self.poll_start.store(self.used(), Ordering::Relaxed);
         self.polling.store(thread, Ordering::Release);
         *self.root.lock().unwrap_or_else(|e| e.into_inner()) = Some(waker.clone());
+    }
+
+    /// Whether the root call's poll, which the current thread is in, has
+    /// spent its budget.
+    pub(crate) fn poll_spent(&self) -> bool {
+        self.options()
+            .poll_budget
+            .is_some_and(|budget| self.poll_left(budget, crate::isolate::thread_token()) == Some(0))
+    }
+
+    /// Notes that the root call's own run spent its poll's budget.
+    pub(crate) fn root_spent_poll(&self) {
+        self.spawned_first.store(true, Ordering::Release);
+    }
+
+    /// Whether the spawned tasks go first in this poll, once.
+    pub(crate) fn take_spawned_first(&self) -> bool {
+        self.spawned_first.swap(false, Ordering::AcqRel)
     }
 
     /// Notes that the root call's poll has returned.
@@ -702,6 +763,19 @@ impl<R: Runtime, T> Call<R, T> {
     }
 }
 
+/// Runs the tasks spawned in `account` that are ready: `None` if the call
+/// goes on, or why it stops.
+fn run_spawned(account: &Account, task: &mut Context<'_>) -> Option<Result<(), Stop>> {
+    match crate::futures::poll_spawned(account, task) {
+        // One failed with an error no handler sees, an exit say, which ends
+        // the call.
+        Err(e) => Some(Err(Stop::Failed(e))),
+        // One ran out of fuel: the host refuels the root.
+        Ok(()) if account.stop_for_starving() => Some(Err(Stop::OutOfFuel)),
+        Ok(()) => None,
+    }
+}
+
 /// The root call's poll, open while it lasts.
 struct RootPoll(Arc<Account>);
 
@@ -737,18 +811,29 @@ impl<R: Runtime, T> Future for Call<R, T> {
             value = Some(convert(cx, handle)?);
             Ok(())
         };
-        let polled = match this.drive.poll_run(&mut this.run, task, &mut finish) {
-            Poll::Ready(polled) => polled,
-            Poll::Pending if !this.owns => return Poll::Pending,
-            // While its own run waits, a root call runs the tasks its chain
-            // spawned (ADR 0027 #1).
-            Poll::Pending => match crate::futures::poll_spawned(&this.run.account, task) {
-                // One failed with an error no handler sees, an exit say,
-                // which ends the call.
-                Err(e) => Err(Stop::Failed(e)),
-                // One ran out of fuel: the host refuels the root.
-                Ok(()) if this.run.account.stop_for_starving() => Err(Stop::OutOfFuel),
-                Ok(()) => return Poll::Pending,
+        // After a poll whose budget its own run spent, a root call runs the
+        // tasks its chain spawned first.
+        let first = if this.owns && this.run.account.take_spawned_first() {
+            run_spawned(&this.run.account, task)
+        } else {
+            None
+        };
+        let polled = match first {
+            Some(stopped) => stopped,
+            None => match this.drive.poll_run(&mut this.run, task, &mut finish) {
+                Poll::Ready(polled) => polled,
+                Poll::Pending if !this.owns => return Poll::Pending,
+                // While its own run waits, a root call runs the tasks its
+                // chain spawned (ADR 0027 #1).
+                Poll::Pending => {
+                    if this.run.account.poll_spent() {
+                        this.run.account.root_spent_poll();
+                    }
+                    match run_spawned(&this.run.account, task) {
+                        Some(stopped) => stopped,
+                        None => return Poll::Pending,
+                    }
+                }
             },
         };
         match polled {
