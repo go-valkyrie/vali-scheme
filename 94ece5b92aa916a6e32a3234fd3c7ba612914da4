@@ -16,6 +16,24 @@
       "message": "Question: Apple Silicon uses 128-byte cache lines. Was 64 measured there, or would `-align-all-functions\u003d7` do better on aarch64-apple-darwin?",
       "revId": "94ece5b92aa916a6e32a3234fd3c7ba612914da4",
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "dc6d45fc_010b600e",
+        "filename": ".cargo/config.toml",
+        "patchSetId": 1
+      },
+      "lineNbr": 8,
+      "author": {
+        "id": 1004381
+      },
+      "writtenOn": "2026-12-18T20:11:48Z",
+      "side": 1,
+      "message": "Measured on an Apple M5 (128-byte lines): 64 stays.\n\nTwo release vali-bench builds of the same commit, `-align-all-functions\u003d6` and `\u003d7`, each in its own target dir, timed alternately for 3 rounds of 11 runs. Geometric mean over the 16 benchmarks: 128 is 0.3% slower, within noise. The only consistent difference goes the other way: pair-walk is 2.6% slower at 128, every round. queens and mutate-list are 1.6% and 3.3% slower in 2 of 3 rounds. pair-scan comes out at 171.0 against 172.1 ms.\n\nAt 64, one `interpret` instance starts at 64 mod 128 (the rest at 0); at 128 all start at 0. That half-line offset costs nothing measurable. What this change is for, the same alignment in both builds of an A/B, 64 already gives. 128 also grows the binary by 3% (9.9 against 9.6 MB).",
+      "parentUuid": "5323e5eb_bb732bfc",
+      "revId": "94ece5b92aa916a6e32a3234fd3c7ba612914da4",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     }
   ]
 }
