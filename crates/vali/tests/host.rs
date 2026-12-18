@@ -222,3 +222,27 @@ fn output_goes_where_the_engine_says() {
     pollster::block_on(isolate.run(program).unwrap()).unwrap();
     assert_eq!(isolate.with(|cx| Ok(cx.take_output())).unwrap(), "42");
 }
+
+/// The engine's REPL imports the engine's libraries, and writes where its
+/// isolates write.
+#[test]
+fn the_repl_uses_the_engine() {
+    let out = Shared::default();
+    let engine = Engine::builder()
+        .loader(Libraries::new().native(counters()))
+        .output({
+            let out = out.clone();
+            move || out.clone()
+        })
+        .build();
+    let repl = pollster::block_on(engine.repl()).unwrap();
+    let shown = pollster::block_on(repl.eval(
+        "(import (host counters))
+         (define c (make-counter 1))
+         (display (counter-add! c 2))
+         (counter-add! c)",
+    ))
+    .unwrap();
+    assert_eq!(shown, ["4"]);
+    assert_eq!(out.text(), "3");
+}
