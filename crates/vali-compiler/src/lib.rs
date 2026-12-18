@@ -32,6 +32,7 @@ pub use loader::{AsyncLoader, Identity, LoadError, Loader, Source};
 pub use repl::Repl;
 
 use std::fmt;
+use std::sync::Arc;
 
 use vali_bytecode::{Converted, Module};
 use vali_syntax::{Datum, Span};
@@ -663,6 +664,18 @@ pub fn load<S: vali_runtime::Strategy>(
     load_inner(cx, program, None)
 }
 
+/// As [`load_with`], with an asynchronous loader: `eval` awaits it to
+/// fetch what evaluated code imports, before expanding (ADR 0026 #28), so
+/// only a run a [`Call`](vali_runtime::Call) drives can evaluate code
+/// that imports a library the loader is slow to give.
+pub fn load_with_async<S: vali_runtime::Strategy>(
+    cx: &mut vali_runtime::Cx<S>,
+    program: Program,
+    loader: impl AsyncLoader + Send + Sync + 'static,
+) -> Result<vali_runtime::ModuleId, vali_runtime::Error> {
+    load_inner(cx, program, Some(Arc::new(eval::AsyncOf(loader))))
+}
+
 /// As [`load`], keeping `loader` for `eval`: evaluated code that imports a
 /// library not loaded yet fetches it there, and what it includes is read
 /// there too.
@@ -671,7 +684,7 @@ pub fn load_with<S: vali_runtime::Strategy>(
     program: Program,
     loader: std::sync::Arc<dyn Loader + Send + Sync>,
 ) -> Result<vali_runtime::ModuleId, vali_runtime::Error> {
-    load_inner(cx, program, Some(loader))
+    load_inner(cx, program, Some(Arc::new(eval::SyncLoader(loader))))
 }
 
 /// Merges a program's syntax data for run time into the isolate's, so the
@@ -704,7 +717,7 @@ pub(crate) fn merge_syntax_data<S: vali_runtime::Strategy>(
 fn load_inner<S: vali_runtime::Strategy>(
     cx: &mut vali_runtime::Cx<S>,
     mut program: Program,
-    loader: Option<std::sync::Arc<dyn Loader + Send + Sync>>,
+    loader: Option<Arc<dyn eval::EvalLoader>>,
 ) -> Result<vali_runtime::ModuleId, vali_runtime::Error> {
     phase::install(cx)?;
     if let Some(Evaluator(mut evaluator)) = program.evaluator.take() {

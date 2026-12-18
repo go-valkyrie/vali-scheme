@@ -177,6 +177,18 @@ pub(crate) async fn fetch_async_seeded(
     walk(program, identity, &loader, sources, &|_| false, seed).await
 }
 
+/// As `fetch_beyond`, with any loader that fetches, awaiting it: what
+/// `eval` fetches with before it expands (ADR 0026 #28).
+pub(crate) async fn fetch_with(
+    program: &Program,
+    identity: &Identity,
+    loader: &impl Fetch,
+    sources: &mut vali_syntax::Sources,
+    known: &impl Fn(&LibraryName) -> bool,
+) -> Result<Graph> {
+    walk(program, identity, loader, sources, known, &Available::new()).await
+}
+
 /// Whether the loader has the library `name`, for `importer`, as the
 /// walk before expansion decides for a name written out in the source: it
 /// does if the library is Vali's, the program's own, or one the loader
@@ -852,6 +864,64 @@ pub(super) fn order(found: Vec<Library>, by_name: HashMap<LibraryName, usize>) -
         includes: Includes::new(),
         available: Available::new(),
     })
+}
+
+impl Graph {
+    /// Moves every span into the sources `map` says its source went to, as
+    /// `Sources::absorb` gives it: for a graph walked into sources of its
+    /// own, whose texts were then added to the expander's.
+    pub(crate) fn move_sources(
+        &mut self,
+        map: &HashMap<vali_syntax::SourceId, vali_syntax::SourceId>,
+    ) {
+        let moved = |span: &mut Span| {
+            if let Some(&to) = map.get(&span.source) {
+                span.source = to;
+            }
+        };
+        for library in &mut self.libraries {
+            let Some(form) = &mut library.form else {
+                continue;
+            };
+            moved(&mut form.span);
+            for spec in form.exports.iter_mut().chain(&mut form.publishes) {
+                moved(&mut spec.span);
+            }
+            for set in &mut form.imports {
+                let mut set = set;
+                loop {
+                    match set {
+                        ImportSet::Library(_, span) => {
+                            if let Some(span) = span {
+                                moved(span);
+                            }
+                            break;
+                        }
+                        ImportSet::Only(inner, _)
+                        | ImportSet::Except(inner, _)
+                        | ImportSet::Prefix(inner, _)
+                        | ImportSet::Rename(inner, _) => set = inner,
+                    }
+                }
+            }
+            // Iteratively, so deep data cannot overflow the stack.
+            let mut stack: Vec<&mut Datum> = form.body.iter_mut().collect();
+            while let Some(datum) = stack.pop() {
+                moved(&mut datum.span);
+                match &mut datum.kind {
+                    DatumKind::List { items, tail } => {
+                        stack.extend(items.iter_mut());
+                        if let Some(tail) = tail {
+                            stack.push(tail);
+                        }
+                    }
+                    DatumKind::Vector(items) => stack.extend(items.iter_mut()),
+                    DatumKind::Labelled(_, inner) => stack.push(inner),
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
