@@ -1,0 +1,321 @@
+//! The engine and the isolates it makes (ADR 0028 #2, #5 and #6).
+
+use std::marker::PhantomData;
+use std::sync::Arc;
+
+use vali_compiler::{Cache, Chain, CompileError, Identity, LibraryName, Loader, Program};
+use vali_runtime::bridge::FromScheme;
+use vali_runtime::{
+    Call, Callable, DefaultStrategy, Error, HeapConfig, IntoArgs, Runtime, SchemeFn, Smol, Strategy,
+};
+
+/// What compiling needs, shared by the isolates made from it: the loaders
+/// that serve libraries beyond Vali's own, the cache, and how each isolate
+/// is set up. It is `Clone`, `Send` and `Sync`; its clones share it.
+///
+/// ```
+/// use vali::Engine;
+/// use vali::load::Libraries;
+///
+/// let engine = Engine::builder()
+///     .loader(Libraries::new().scheme(
+///         "(app main)",
+///         "(define-library (app main) (import (scheme base)) (export double)
+///            (begin (define (double x) (* 2 x))))",
+///     ))
+///     .build();
+/// let isolate = engine.isolate()?;
+/// pollster::block_on(isolate.run(engine.compile("(import (app main))")?)?)?;
+/// let double = isolate.function::<(i64,), i64>("(app main)", "double")?;
+/// assert_eq!(pollster::block_on(double.call((21,)))?, 42);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub struct Engine<S: Strategy = DefaultStrategy, R: Runtime = Smol> {
+    shared: Arc<Shared>,
+    types: PhantomData<fn() -> (S, R)>,
+}
+
+struct Shared {
+    loader: Arc<Chain>,
+    cache: Option<Cache>,
+    heap: HeapConfig,
+}
+
+impl<S: Strategy, R: Runtime> Clone for Engine<S, R> {
+    fn clone(&self) -> Engine<S, R> {
+        Engine {
+            shared: Arc::clone(&self.shared),
+            types: PhantomData,
+        }
+    }
+}
+
+impl<S: Strategy, R: Runtime> std::fmt::Debug for Engine<S, R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("loader", &self.shared.loader)
+            .field("heap", &self.shared.heap)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Engine {
+    /// An engine with Vali's own libraries only, on the default strategy
+    /// and runtime.
+    pub fn new() -> Engine {
+        Engine::builder().build()
+    }
+
+    /// A builder, on the default strategy and runtime until it is told
+    /// otherwise.
+    pub fn builder() -> Builder {
+        Builder {
+            loader: Chain::new(),
+            cache: None,
+            heap: HeapConfig::default(),
+            prebuilt: true,
+            types: PhantomData,
+        }
+    }
+}
+
+impl Default for Engine {
+    fn default() -> Engine {
+        Engine::new()
+    }
+}
+
+impl<S: Strategy, R: Runtime> Engine<S, R> {
+    /// Compiles the program `source`, with the libraries it imports from
+    /// the engine's loaders and Vali's own, and from the cache if it has one.
+    pub fn compile(&self, source: &str) -> Result<Program, CompileError> {
+        self.compile_as(source, &Identity::new("program"))
+    }
+
+    /// As [`Engine::compile`], for a program whose identity is `identity`:
+    /// what its errors and backtraces name it, and what a loader decides
+    /// its includes by.
+    pub fn compile_as(&self, source: &str, identity: &Identity) -> Result<Program, CompileError> {
+        let loader = &*self.shared.loader;
+        match &self.shared.cache {
+            Some(cache) => vali_compiler::compile_program_cached(source, identity, loader, cache),
+            None => vali_compiler::compile_program(source, identity, loader),
+        }
+    }
+
+    /// A fresh isolate, its primitives installed, whose `eval` finds
+    /// libraries through the engine's loaders.
+    pub fn isolate(&self) -> Result<Isolate<S, R>, Error> {
+        let isolate = vali_runtime::Isolate::<S, R>::new(&self.shared.heap);
+        isolate.with(|cx| cx.install_primitives())?;
+        Ok(Isolate {
+            isolate,
+            loader: Arc::clone(&self.shared.loader),
+        })
+    }
+
+    /// The loaders, as compiling asks them.
+    pub fn loader(&self) -> Arc<dyn Loader + Send + Sync> {
+        self.shared.loader.clone()
+    }
+}
+
+impl<S: Strategy, R: Runtime> std::fmt::Debug for Builder<S, R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Builder")
+            .field("loader", &self.loader)
+            .field("heap", &self.heap)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Configures an [`Engine`].
+pub struct Builder<S: Strategy = DefaultStrategy, R: Runtime = Smol> {
+    loader: Chain,
+    cache: Option<Cache>,
+    heap: HeapConfig,
+    prebuilt: bool,
+    types: PhantomData<fn() -> (S, R)>,
+}
+
+impl<S: Strategy, R: Runtime> Builder<S, R> {
+    /// Whether to load Vali's own libraries from the artifacts compiled
+    /// when Vali was built, with the `prebuilt` feature: yes by default.
+    /// Without them, each is compiled from source, more slowly, when a
+    /// program first imports it. The choice is the process's: the first
+    /// engine built with them installs them for every engine after it.
+    pub fn prebuilt(mut self, prebuilt: bool) -> Builder<S, R> {
+        self.prebuilt = prebuilt;
+        self
+    }
+
+    /// Serves libraries from `loader` too, asked after the loaders already
+    /// given; Vali's own libraries come first, and no loader shadows them.
+    pub fn loader(mut self, loader: impl Loader + Send + Sync + 'static) -> Builder<S, R> {
+        self.loader = self.loader.with(loader);
+        self
+    }
+
+    /// As [`Builder::loader`], for a loader the host keeps a share of.
+    pub fn shared_loader(mut self, loader: Arc<dyn Loader + Send + Sync>) -> Builder<S, R> {
+        self.loader = self.loader.with_shared(loader);
+        self
+    }
+
+    /// Keeps compiled libraries in `cache`, between runs (ADR 0001 #10).
+    pub fn cache(mut self, cache: Cache) -> Builder<S, R> {
+        self.cache = Some(cache);
+        self
+    }
+
+    /// Makes isolates count fuel, so calls may be given a limit
+    /// (`CallOptions::fuel`).
+    pub fn metered(mut self) -> Builder<S, R> {
+        self.heap.metered = true;
+        self
+    }
+
+    /// Sets up each isolate's heap by `heap`.
+    pub fn heap(mut self, heap: HeapConfig) -> Builder<S, R> {
+        self.heap = heap;
+        self
+    }
+
+    /// Makes isolates with the memory strategy `S2` (ADR 0003).
+    pub fn strategy<S2: Strategy>(self) -> Builder<S2, R> {
+        Builder {
+            loader: self.loader,
+            cache: self.cache,
+            heap: self.heap,
+            prebuilt: self.prebuilt,
+            types: PhantomData,
+        }
+    }
+
+    /// Makes isolates whose async work runs on `R2` (ADR 0026 #2).
+    pub fn runtime<R2: Runtime>(self) -> Builder<S, R2> {
+        Builder {
+            loader: self.loader,
+            cache: self.cache,
+            heap: self.heap,
+            prebuilt: self.prebuilt,
+            types: PhantomData,
+        }
+    }
+
+    /// The engine. With the `prebuilt` feature, it loads Vali's own
+    /// libraries from their artifacts, compiled when Vali was built.
+    pub fn build(self) -> Engine<S, R> {
+        #[cfg(feature = "prebuilt")]
+        if self.prebuilt {
+            vali_stdlib::install();
+        }
+        #[cfg(not(feature = "prebuilt"))]
+        let _ = self.prebuilt;
+        Engine {
+            shared: Arc::new(Shared {
+                loader: Arc::new(self.loader),
+                cache: self.cache,
+                heap: self.heap,
+            }),
+            types: PhantomData,
+        }
+    }
+}
+
+/// An isolate made by an [`Engine`]: a heap and the libraries loaded into
+/// it (ADR 0008), a handle its clones share across threads. It derefs to
+/// the runtime's isolate, for what it offers beyond this.
+pub struct Isolate<S: Strategy = DefaultStrategy, R: Runtime = Smol> {
+    isolate: vali_runtime::Isolate<S, R>,
+    loader: Arc<Chain>,
+}
+
+impl<S: Strategy, R: Runtime> Clone for Isolate<S, R> {
+    fn clone(&self) -> Isolate<S, R> {
+        Isolate {
+            isolate: self.isolate.clone(),
+            loader: Arc::clone(&self.loader),
+        }
+    }
+}
+
+impl<S: Strategy, R: Runtime> std::fmt::Debug for Isolate<S, R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Isolate").finish_non_exhaustive()
+    }
+}
+
+impl<S: Strategy, R: Runtime> std::ops::Deref for Isolate<S, R> {
+    type Target = vali_runtime::Isolate<S, R>;
+
+    fn deref(&self) -> &vali_runtime::Isolate<S, R> {
+        &self.isolate
+    }
+}
+
+impl<S: Strategy, R: Runtime> Isolate<S, R> {
+    /// Loads `program` and gives the call that runs its body, as every
+    /// way into Scheme is (ADR 0026 #4). The libraries it needs that the
+    /// isolate has not loaded are loaded and their bodies run first, as
+    /// this returns.
+    pub fn run(&self, program: Program) -> Result<Call<R>, Error> {
+        let loader: Arc<dyn Loader + Send + Sync> = self.loader.clone();
+        let body = self.isolate.with(|cx| {
+            let id = vali_compiler::load_with(cx, program, loader)?;
+            cx.module_body(id)
+        })?;
+        Ok(self.isolate.callable(&body).call([]))
+    }
+
+    /// The procedure `library` exports as `name`, with Rust types for its
+    /// arguments, a tuple, and its result. `library` is `"(app main)"` or
+    /// `&["app", "main"]`.
+    pub fn function<Args: IntoArgs, Ret: FromScheme>(
+        &self,
+        library: impl LibraryRef,
+        name: &str,
+    ) -> Result<SchemeFn<Args, Ret, R>, Error> {
+        let parts = library.parts()?;
+        let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+        self.isolate.function(&parts, name)
+    }
+
+    /// The procedure `library` exports as `name`, untyped.
+    pub fn callable_named(
+        &self,
+        library: impl LibraryRef,
+        name: &str,
+    ) -> Result<Callable<R>, Error> {
+        let parts = library.parts()?;
+        let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+        self.isolate.callable_named(&parts, name)
+    }
+}
+
+/// A library's name, as a host writes it: its Scheme text, `"(app main)"`,
+/// or its parts, `&["app", "main"]`.
+pub trait LibraryRef {
+    /// The name's parts, numbers written as numbers.
+    fn parts(&self) -> Result<Vec<String>, Error>;
+}
+
+impl LibraryRef for &str {
+    fn parts(&self) -> Result<Vec<String>, Error> {
+        LibraryName::parse(self)
+            .map(|name| name.parts())
+            .ok_or_else(|| Error::scheme(format!("{self:?} is not a library name")))
+    }
+}
+
+impl LibraryRef for &[&str] {
+    fn parts(&self) -> Result<Vec<String>, Error> {
+        Ok(self.iter().map(|s| (*s).to_owned()).collect())
+    }
+}
+
+impl<const N: usize> LibraryRef for &[&str; N] {
+    fn parts(&self) -> Result<Vec<String>, Error> {
+        Ok(self.iter().map(|s| (*s).to_owned()).collect())
+    }
+}

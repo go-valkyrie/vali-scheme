@@ -33,7 +33,7 @@ use std::sync::Arc;
 use vali::cache::Cache;
 use vali::load::Identity;
 use vali::strategy::DeferredHeadered;
-use vali::{Error, HeapConfig, Isolate, Repl};
+use vali::{Engine, Error, HeapConfig, Repl};
 
 use args::{CacheCommand, Command, HELP, Options};
 use host::Host;
@@ -233,11 +233,15 @@ fn run(file: &str, args: Vec<String>, options: Options) -> ExitCode {
         Ok(prepared) => prepared,
         Err(code) => return code,
     };
-    let compiled = match &cache {
-        Some(cache) => vali::compile::compile_program_cached(&source, &identity, &*host, cache),
-        None => vali::compile::compile_program(&source, &identity, &*host),
-    };
-    let program = match compiled {
+    let mut engine = Engine::builder()
+        .strategy::<DeferredHeadered>()
+        .prebuilt(std::env::var_os("VALI_NO_PREBUILT").is_none())
+        .shared_loader(host);
+    if let Some(cache) = cache {
+        engine = engine.cache(cache);
+    }
+    let engine = engine.build();
+    let program = match engine.compile_as(&source, &identity) {
         Ok(program) => program,
         Err(e) => {
             eprintln!("vali: {e}");
@@ -245,27 +249,29 @@ fn run(file: &str, args: Vec<String>, options: Options) -> ExitCode {
         }
     };
     trace_cache(&program.cache);
-    let isolate = Isolate::<DeferredHeadered>::new(&HeapConfig::default());
-    let body = isolate.with(|cx| {
-        cx.install_primitives()?;
-        // What standard input holds is what the program reads, unless
-        // someone is typing it.
+    let isolate = match engine.isolate() {
+        Ok(isolate) => isolate,
+        Err(e) => {
+            eprintln!("vali: error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // What standard input holds is what the program reads, unless someone
+    // is typing it.
+    let given = isolate.with(|cx| {
         if !std::io::stdin().is_terminal() {
             let mut input = Vec::new();
             if std::io::stdin().read_to_end(&mut input).is_ok() {
                 cx.give_input(&String::from_utf8_lossy(&input))?;
             }
         }
-        let id = vali::compile::load_with(cx, program, host)?;
-        cx.module_body(id)
+        Ok(())
     });
     // The program runs as a call, driven here: the CLI has no runtime of
     // its own, and Smol's reactor needs none (ADR 0026 #4).
-    let result = body.and_then(|body| {
-        pollster::block_on(isolate.callable(&body).call([]))
-            .map(|_| ())
-            .map_err(Error::from)
-    });
+    let result = given
+        .and_then(|()| isolate.run(program))
+        .and_then(|call| pollster::block_on(call).map(|_| ()).map_err(Error::from));
     let (output, error_output) = isolate
         .with(|cx| Ok((cx.take_output(), cx.take_error_output())))
         .unwrap_or_default();

@@ -1,6 +1,6 @@
 # 0028. The embedding API
 
-- **Status:** Accepted, not built
+- **Status:** Accepted, partly built (#2, #3, #5, #6)
 - **Date:** 2026-12-18
 - **Related:** 0001 (artifacts and the cache), 0008 (threading model), 0009 (capabilities and loaders), 0014 (diagnostics), 0016 (bridges), 0026 (async integration)
 
@@ -65,6 +65,8 @@ let greet = isolate.function::<(String,), String>("(app main)", "greet")?;
 ```
 
 The work goes in this order: the engine and loaders, the error, then output.
+
+*As built (#2, #3, #5 and #6):* `vali::Engine` and its `Builder`, with `loader`, `shared_loader`, `cache`, `metered`, `heap`, `strategy`, `runtime` and `prebuilt(bool)`, for a host such as the CLI that honours `VALI_NO_PREBUILT`; the prebuilt libraries stay a process-wide choice, the first engine built with them installing them. `Engine::compile` and `compile_as` compile with the engine's loaders and cache; `Engine::isolate` makes a `vali::Isolate`, which derefs to the runtime's, now `vali::raw::Isolate`. `Isolate::run` loads a program and gives the `Call` of its body; the libraries it needs are still loaded and their bodies run as `run` returns, synchronously and unmetered, until loading is split so they can run in the call. `function` and `callable_named` take a `LibraryRef`: `"(app main)"`, parsed with the new `LibraryName::parse`, or its parts. `Libraries`, `Directory` and `Chain` are in `vali-compiler`, re-exported from `vali::load`; `Directory` is the CLI's search path, which the CLI now uses, and its `run` command goes through an engine. The REPL does not yet.
 
 ## Consequences
 
