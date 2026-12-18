@@ -18,6 +18,24 @@
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     },
     {
+      "unresolved": false,
+      "key": {
+        "uuid": "c7582c59_371e87c4",
+        "filename": "crates/vali-compiler/lib/scheme/eval.sld",
+        "patchSetId": 1
+      },
+      "lineNbr": 33,
+      "author": {
+        "id": 1040172
+      },
+      "writtenOn": "2026-12-18T17:17:12Z",
+      "side": 1,
+      "message": "Fixed in patch set 2.",
+      "parentUuid": "057df0ac_779b8714",
+      "revId": "9cf8ffb493e96b43d83c8f8eb8114796630e4cd4",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
       "unresolved": true,
       "key": {
         "uuid": "f72699dd_fd16394e",
@@ -31,6 +49,24 @@
       "writtenOn": "2026-12-18T01:30:46Z",
       "side": 1,
       "message": "Not blocking: an abandoned library is fetched again but never recompiled, so a fix to its source is read and then ignored, and the old body fails again.\n\n#70 asked for \"a second `eval` of the same import after the cause is fixed, which must run the body again\". The ADR 0026 #29 edit decides instead to load \"a fresh instance of the module its expander compiled for it, without compiling it again\". That decision is stated, but here a host that fixes the library sees the old error. The probe runs with `--allow-file\u003dlib -I lib`:\n\n```scheme\n;; lib/fix.sld starts as (begin (define value (car \u0027())))\n(define first (guard (e (#t \u0027failed)) (eval \u0027value (environment \u0027(fix)))))\n;; rewrite lib/fix.sld to (begin (define value \u0027fixed)), then\n(guard (e (#t (list \u0027failed-again (error-object-message e))))\n  (eval \u0027value (environment \u0027(fix))))\n```\n\nThis prints `failed`, then `(failed-again \"car: expected a pair, got ()\")`. The fetch at line 293 reads the new source, and this branch throws it away because `unit_of` matches by identity. If the new source imported different libraries, the graph would be built from the new imports while the old module links against the old ones.\n\nFix: compare the fetched source with the unit\u0027s and recompile when they differ. Or, if reusing the unit is intended, say in the doc comment and ADR 0026 #29 that a fixed source needs a new isolate.",
+      "revId": "9cf8ffb493e96b43d83c8f8eb8114796630e4cd4",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "9f916955_48f7e905",
+        "filename": "crates/vali-compiler/src/eval.rs",
+        "patchSetId": 1
+      },
+      "lineNbr": 322,
+      "author": {
+        "id": 1040172
+      },
+      "writtenOn": "2026-12-18T17:17:12Z",
+      "side": 1,
+      "message": "Fixed in patch set 2.",
+      "parentUuid": "f72699dd_fd16394e",
       "revId": "9cf8ffb493e96b43d83c8f8eb8114796630e4cd4",
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     }
