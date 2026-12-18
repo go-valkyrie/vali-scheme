@@ -1,52 +1,76 @@
 //! Vali, an embeddable Scheme.
 //!
-//! Hosts depend on this crate alone; it re-exports what they need from
-//! Vali's other crates (`docs/architecture.md`).
+//! Hosts depend on this crate alone (ADR 0028). An [`Engine`] holds what
+//! compiling needs: the loaders that serve the host's libraries
+//! ([`load::Libraries`], [`load::Directory`], [`load::Chain`], or any
+//! [`load::Loader`]), the cache, and how isolates are set up. Each
+//! [`Isolate`] it makes is a heap and the libraries loaded into it (ADR
+//! 0008), ready to run programs the engine compiles, a handle its clones
+//! share across threads.
 //!
-//! An [`Isolate`] is a heap and the libraries loaded into it (ADR 0008),
-//! a handle its clones share across threads, generic over the [`Runtime`]
-//! its async work runs on (ADR 0026). A host sets it up with
-//! [`Isolate::with`], which lends its context, a [`Cx`], and holds Scheme
-//! values across entries as [`Handle`]s.
-//!
-//! Every call into Scheme is a [`Call`], a future: async hosts await it,
-//! and a synchronous host drives it with any executor's `block_on`, such as
+//! Every call into Scheme is a [`Call`], a future: running a program, and
+//! calling a procedure a library exports. Async hosts await it, and a
+//! synchronous host drives it with any executor's `block_on`, such as
 //! `pollster`'s. On [`Smol`], the default runtime, nothing else is needed.
-//! A host reaches a procedure through its handle, with
-//! [`Isolate::callable`], or by the name its library exports it under, with
-//! [`Isolate::callable_named`]; [`Isolate::function`] gives a [`SchemeFn`],
-//! which takes and returns Rust types.
+//! [`Isolate::function`] gives a [`SchemeFn`], which takes and returns
+//! Rust types.
 //!
 //! ```
-//! use vali::{HeapConfig, Isolate};
+//! use vali::Engine;
+//! use vali::bridge::NativeLibrary;
+//! use vali::load::Libraries;
 //!
-//! let isolate: Isolate = Isolate::new(&HeapConfig::default());
-//! let (plus, args) = isolate.with(|cx| {
-//!     cx.install_primitives()?;
-//!     let plus = cx.primitive("+").expect("a primitive");
-//!     Ok((plus, cx.read("1 2 3")?))
-//! })?;
-//! let sum = pollster::block_on(isolate.callable(&plus).call(args))?;
-//! assert_eq!(isolate.with(|cx| cx.write_string(&sum))?, "6");
-//! # Ok::<(), vali::Error>(())
+//! let host = NativeLibrary::new(&["host"]).function("shout", |s: String| s.to_uppercase());
+//! let engine = Engine::builder()
+//!     .loader(Libraries::new()
+//!         .native(host)
+//!         .scheme("(app main)", "
+//!             (define-library (app main)
+//!               (import (scheme base) (host))
+//!               (export greet)
+//!               (begin (define (greet name) (string-append (shout \"hello, \") name))))"))
+//!     .build();
+//! let isolate = engine.isolate()?;
+//! pollster::block_on(isolate.run(engine.compile("(import (app main))")?)?)?;
+//! let greet = isolate.function::<(String,), String>("(app main)", "greet")?;
+//! assert_eq!(pollster::block_on(greet.call(("world".to_owned(),)))?, "HELLO, world");
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
 //! Rust types and functions are exposed to Scheme with [`object`] and
 //! [`bridge`](macro@bridge) (ADR 0016), which work through this crate;
 //! the [`bridge`](mod@bridge) module holds the conversions they use.
 //!
-//! Features: `eval` (on by default) brings the compiler, for compiling
-//! programs, loaders, `eval` and the [`Repl`]; `prebuilt` (on by default)
-//! embeds the standard libraries compiled ahead of time, which
-//! [`stdlib::install`] makes the compiler use.
+//! Features: `eval` (on by default) brings the compiler, and with it the
+//! engine, loaders, `eval` and the [`Repl`]; `prebuilt` (on by default)
+//! embeds the standard libraries compiled ahead of time, which engines
+//! load instead of compiling them from source. Without `eval`, a host runs
+//! what is already compiled, in a [`raw::Isolate`] it sets up itself.
 
 pub use vali_macros::{bridge, object};
 pub use vali_num::{Complex, Integer, Number, Rational};
 pub use vali_runtime::{
-    Call, CallContext, CallOptions, Callable, Cx, DefaultStrategy, Error, Frame, Handle,
-    HeapConfig, IntoArgs, Isolate, Limit, OutOfMemory, Position, Runtime, SchemeError, SchemeFn,
+    Call, CallContext, CallOptions, Callable, Cx, DEFAULT_SLICE, DefaultStrategy, Error, Frame,
+    Handle, HeapConfig, IntoArgs, Limit, OutOfMemory, Position, Runtime, SchemeError, SchemeFn,
     Smol, Stopped, Value,
 };
+
+#[cfg(feature = "eval")]
+mod engine;
+
+#[cfg(feature = "eval")]
+pub use engine::{Builder, Engine, Isolate, LibraryRef};
+
+/// The runtime's isolate: without the `eval` feature there is no engine,
+/// and a host makes isolates itself.
+#[cfg(not(feature = "eval"))]
+pub use vali_runtime::Isolate;
+
+/// The isolate of the runtime, which [`Isolate`] derefs to: for tools that
+/// set an isolate up themselves.
+pub mod raw {
+    pub use vali_runtime::Isolate;
+}
 
 /// The Tokio runtime, with the `tokio` feature (ADR 0026 #2).
 #[cfg(feature = "tokio")]
@@ -97,7 +121,8 @@ pub mod diag {
 #[cfg(feature = "eval")]
 pub mod load {
     pub use vali_compiler::{
-        AsyncLoader, Identity, LibraryName, LoadError, Loader, NamePart, Source,
+        AsyncLoader, Chain, Directory, Identity, Libraries, LibraryName, LoadError, Loader,
+        NamePart, Source,
     };
 }
 

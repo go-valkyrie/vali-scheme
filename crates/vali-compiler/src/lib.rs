@@ -18,6 +18,7 @@ mod expand;
 mod features;
 mod library;
 mod loader;
+mod loaders;
 mod lower;
 mod pattern;
 mod phase;
@@ -29,6 +30,7 @@ pub use cache::{Cache, CacheReport, CacheStats};
 pub use expand::MACRO_PRIMITIVES;
 pub use library::{LibraryName, NamePart};
 pub use loader::{AsyncLoader, Identity, LoadError, Loader, Source};
+pub use loaders::{Chain, Directory, Libraries};
 pub use repl::Repl;
 
 use std::fmt;
