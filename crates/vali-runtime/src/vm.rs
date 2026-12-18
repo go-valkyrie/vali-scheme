@@ -1620,6 +1620,9 @@ impl<S: Strategy> Cx<S> {
             .iter()
             .map(|a| self.get(a))
             .collect::<Result<Vec<_>, _>>()?;
+        // Every host call starts as the call's own task; a future's run
+        // marks itself as it starts (ADR 0026 #25).
+        self.task.id = 0;
         self.awaitable = true;
         let ran = self.run_vm(Some((procedure, &args)));
         self.awaitable = false;
@@ -1792,6 +1795,8 @@ impl<S: Strategy> Cx<S> {
     /// call, and chained or shared segments.
     fn finish_run(&mut self) {
         self.task.tail_call = None;
+        // The task may be kept for the next run, which is no future's.
+        self.task.id = 0;
         while let Some(catch) = self.task.catches.pop() {
             if S::PRECISE {
                 S::release(self.heap_mut(), catch.handler);

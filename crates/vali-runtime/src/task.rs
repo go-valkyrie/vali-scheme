@@ -41,6 +41,10 @@ pub(crate) struct Task {
     /// The libraries `eval` registered in this run whose bodies have not
     /// returned yet (`Cx::register_instantiating`).
     pub(crate) instantiating: Vec<Box<str>>,
+    /// Which future's task this is, from 1, or 0 for a call's own: a
+    /// continuation captured in a future's task runs only in it (ADR 0026
+    /// #25).
+    pub(crate) id: u64,
 }
 
 /// Where a paused run stopped: the registers `interpret` keeps in locals,
@@ -96,6 +100,7 @@ impl Task {
             dynamic: [Value::EMPTY_LIST; 3],
             pending: None,
             instantiating: Vec::new(),
+            id: 0,
         }
     }
 }

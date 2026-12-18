@@ -1049,6 +1049,9 @@ pub(crate) fn named(name: &str, e: Error) -> Error {
             }
             Error::Scheme(e)
         }
+        // An exit, as from a future's task (ADR 0026 #24), ends the run as
+        // it would have where it happened, and a poisoned isolate stays so.
+        e @ (Error::Exit(_) | Error::Poisoned(_)) => e,
         e => Error::scheme(format!("{name}: {e}")),
     }
 }

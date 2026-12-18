@@ -252,6 +252,7 @@
          (lambda (k)
            (receiver
             (lambda results
+              (%check-continuation-task k)
               (%restore! state)
               (%continue k (if (and (pair? results) (null? (cdr results)))
                                (car results)

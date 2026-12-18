@@ -27,6 +27,8 @@ pub mod debug;
 mod epoch;
 mod fixnums;
 mod flonums;
+#[doc(hidden)]
+pub mod futures;
 mod handle;
 mod hashing;
 mod isolate;

@@ -833,6 +833,7 @@ impl<S: Strategy> Cx<S> {
         }
         self.define_control()?;
         self.register_native_library(crate::ports::PORTS_IDENTITY, crate::ports::library());
+        self.register_native_library(crate::futures::IDENTITY, crate::futures::library());
         self.primitives_installed = true;
         Ok(())
     }
