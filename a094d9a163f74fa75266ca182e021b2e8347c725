@@ -18,6 +18,24 @@
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     },
     {
+      "unresolved": false,
+      "key": {
+        "uuid": "75ba3aa4_3939570d",
+        "filename": "crates/vali-runtime/src/costs.rs",
+        "patchSetId": 1
+      },
+      "lineNbr": 361,
+      "author": {
+        "id": 1004381
+      },
+      "writtenOn": "2026-12-18T18:48:13Z",
+      "side": 1,
+      "message": "Fixed: `make-vector`, `make-string` and `make-bytevector` refuse a size no object could have before allocating, as a condition `guard` catches. That is a size past the heap\u0027s limit, or past 2^47 bytes with none. The cost function charges such a call nothing beyond the base unit. `make-string` and `make-bytevector` also reserve their buffer fallibly, which turns an abort on an unlimited heap into out of memory. Tests: `costs::a_size_no_object_could_have_is_refused_cheaply` and `costs::a_size_past_the_heap_limit_is_refused`.",
+      "parentUuid": "ff66de0a_290da986",
+      "revId": "a094d9a163f74fa75266ca182e021b2e8347c725",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
       "unresolved": true,
       "key": {
         "uuid": "62907edd_a05727cd",
@@ -35,6 +53,24 @@
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     },
     {
+      "unresolved": false,
+      "key": {
+        "uuid": "a78ada67_432328e8",
+        "filename": "crates/vali-runtime/src/costs.rs",
+        "patchSetId": 1
+      },
+      "lineNbr": 432,
+      "author": {
+        "id": 1004381
+      },
+      "writtenOn": "2026-12-18T18:48:13Z",
+      "side": 1,
+      "message": "Fixed: `expt` charges nothing beyond the base unit for a result `vali_num` refuses, on the same rule (k(b - 1) \u003e 2·MAX_BITS, b the bits of the base squared). It errs toward charging, so a call that runs is never free. A base of 0 or ±1 costs nothing extra either. `arithmetic-shift` past `MAX_BITS` gets the same treatment. Covered by `costs::a_size_no_object_could_have_is_refused_cheaply`.",
+      "parentUuid": "62907edd_a05727cd",
+      "revId": "a094d9a163f74fa75266ca182e021b2e8347c725",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
       "unresolved": true,
       "key": {
         "uuid": "288d706f_5c8440a0",
@@ -48,6 +84,24 @@
       "writtenOn": "2026-12-18T17:14:15Z",
       "side": 1,
       "message": "This is where the estimate is charged before the call runs. When `must_run` (a retry, or a call from the host) the full estimate is committed to `fuel_used` up front, so the over-estimates from the table (`expt`, `make-vector`) are paid in full even when the call then fails.",
+      "revId": "a094d9a163f74fa75266ca182e021b2e8347c725",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "1c02ff38_9c93b02e",
+        "filename": "crates/vali-runtime/src/vm.rs",
+        "patchSetId": 1
+      },
+      "lineNbr": 2295,
+      "author": {
+        "id": 1004381
+      },
+      "writtenOn": "2026-12-18T18:48:13Z",
+      "side": 1,
+      "message": "The estimate is still charged before the call, but the over-estimates are gone: refused sizes cost the base unit, as above. Readers were the other side: a port reader can\u0027t know its cost beforehand, so it is now charged after, as copying what it consumed (`RustObject::take_fuel`, charged when a method call returns). `read` is also charged for parsing, and for all that was left when it fails. Test: `costs::a_reader_costs_what_it_read`.",
+      "parentUuid": "288d706f_5c8440a0",
       "revId": "a094d9a163f74fa75266ca182e021b2e8347c725",
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     }
