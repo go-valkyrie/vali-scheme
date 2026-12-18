@@ -9,6 +9,9 @@ repository.workspace = true
 
 [dependencies]
 caseless = "0.2.2"
+futures-lite = "2.7.0"
+smol = "2.0.2"
+tokio = { version = "1.54.2", default-features = false, features = ["rt", "time"], optional = true }
 vali-abi.workspace = true
 vali-bytecode.workspace = true
 vali-macros.workspace = true
@@ -30,9 +33,15 @@ counters = []
 # AddressSanitizer sees inside Vali's own allocator. For fuzz builds under
 # `-Zsanitizer=address` only: it needs the sanitizer's runtime to link.
 asan = []
+# The Tokio runtime, `Tokio` (ADR 0026 #2). Features only add runtimes, so
+# turning this on changes nothing a crate that did not ask for it uses.
+tokio = ["dep:tokio"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+pollster = "1.0.3"

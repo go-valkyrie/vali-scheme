@@ -217,7 +217,10 @@ fn calls_still_run_out_of_fuel() {
     let work = cx.variable(id, "work").unwrap();
     cx.set_fuel_limit(Some(cx.fuel_used().unwrap() + 100))
         .unwrap();
-    assert_eq!(cx.call(&work, &[int(1000)]).err(), Some(Error::OutOfFuel));
+    assert_eq!(
+        cx.call(&work, &[int(1000)]).err(),
+        Some(Error::OutOfFuel { used: 101 })
+    );
     assert_eq!(cx.paused_runs(), 0);
     cx.set_fuel_limit(None).unwrap();
     assert_eq!(cx.call(&work, &[int(10)]).unwrap().as_fixnum(), Some(55));

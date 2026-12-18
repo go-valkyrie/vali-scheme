@@ -12,6 +12,7 @@ build = "build.rs"
 vali-compiler.workspace = true
 
 [dev-dependencies]
+pollster = "1.0.3"
 vali-dist.workspace = true
 vali-runtime.workspace = true
 

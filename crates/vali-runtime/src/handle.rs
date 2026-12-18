@@ -49,8 +49,16 @@ pub enum Error {
     Exit(i32),
     /// The run used more fuel, procedures entered and backward jumps
     /// taken, than the limit the host set (`Cx::set_fuel_limit`, ADR 0009
-    /// #21). Scheme code cannot catch it.
-    OutOfFuel,
+    /// #21), or than its call's (`CallOptions::fuel`), and was discarded
+    /// (ADR 0026 #10). Scheme code cannot catch it.
+    OutOfFuel {
+        /// The fuel the call had used.
+        used: u64,
+    },
+    /// The isolate was entered with `Isolate::with` on the thread that is
+    /// already inside it: from a bridge's synchronous part, say (ADR 0026
+    /// #4). The isolate is as it was.
+    Reentered,
     /// The host asked for a fuel limit on an isolate that does not count
     /// fuel: one made without `HeapConfig::metered` (ADR 0026 #8).
     NotMetered,
@@ -245,7 +253,8 @@ impl Error {
             Error::Scheme(e) => !e.escaping,
             Error::OutOfMemory
             | Error::Exit(_)
-            | Error::OutOfFuel
+            | Error::OutOfFuel { .. }
+            | Error::Reentered
             | Error::NotMetered
             | Error::Poisoned(_) => false,
             _ => true,
@@ -266,7 +275,13 @@ impl fmt::Display for Error {
             Error::WrongType { expected } => write!(f, "expected {expected}"),
             Error::OutOfRange => f.write_str("index out of range"),
             Error::Exit(code) => write!(f, "the program exited with code {code}"),
-            Error::OutOfFuel => f.write_str("out of fuel: the run used more than its limit"),
+            Error::OutOfFuel { used } => write!(
+                f,
+                "out of fuel: the run used more than its limit ({used} units)"
+            ),
+            Error::Reentered => {
+                f.write_str("the isolate was entered again on the thread already inside it")
+            }
             Error::NotMetered => f.write_str(
                 "the isolate does not count fuel: make it with HeapConfig::metered to limit it",
             ),

@@ -5,6 +5,7 @@
 mod artifacts;
 mod bridges;
 mod cache;
+mod calls;
 mod compile;
 mod hostile;
 mod lazy;

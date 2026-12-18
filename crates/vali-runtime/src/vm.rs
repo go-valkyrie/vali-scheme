@@ -183,9 +183,9 @@ unsafe extern "C-unwind" fn body<S: Strategy>(state: *mut c_void) {
         // SAFETY: `execute` set up the entry frame.
         unsafe {
             // A metered isolate counts fuel at every entry and backward
-            // jump; an unmetered one runs a copy of the loop that checks
-            // nothing (ADR 0026 #12).
-            if cx.limits.metered {
+            // jump, and so does a run with a poll budget; any other runs a
+            // copy of the loop that checks nothing (ADR 0026 #12).
+            if cx.limits.metered || cx.fuel_limit != u64::MAX {
                 cx.interpret::<true>(&link, entry, limit, argc, pending)
             } else {
                 cx.interpret::<false>(&link, entry, limit, argc, pending)
@@ -1352,14 +1352,36 @@ impl<S: Strategy> Cx<S> {
     /// out of fuel makes, ends the run there with [`Error::OutOfFuel`].
     fn execute(&mut self, procedure: Value, args: &[Value]) -> Result<Value, Error> {
         self.tear_down_closed();
+        let before = self.fuel_used;
         match self.run_vm(Some((procedure, args)))? {
             Ran::Returned(value) => Ok(value),
             Ran::Paused(pending) => {
                 self.task.pending = Some(pending);
                 self.end_paused();
-                Err(Error::OutOfFuel)
+                Err(Error::OutOfFuel {
+                    used: self.fuel_used - before,
+                })
             }
         }
+    }
+
+    /// Sets where the next runs pause besides the isolate's cap, as a value
+    /// of the fuel counter, or `None`: a call's limit or the end of its poll
+    /// budget (ADR 0026 #12). An unmetered isolate counts while one is set.
+    pub(crate) fn set_run_deadline(&mut self, deadline: Option<u64>) {
+        self.run_deadline = deadline.unwrap_or(u64::MAX);
+        self.fuel_limit = self.fuel_cap.min(self.run_deadline);
+    }
+
+    /// Whether the fuel counter has passed the isolate's cap.
+    pub(crate) fn past_fuel_cap(&self) -> bool {
+        self.fuel_used > self.fuel_cap
+    }
+
+    /// The fuel counter, metered or not: a run with a poll budget counts
+    /// in an unmetered isolate too.
+    pub(crate) fn fuel_counter(&self) -> u64 {
+        self.fuel_used
     }
 
     /// Enters the VM in the current task: calling `procedure` with `args`
@@ -1483,9 +1505,8 @@ impl<S: Strategy> Cx<S> {
 
     /// Calls `procedure` with `args`, as [`Cx::call`] does, except that
     /// running out of fuel pauses the run, handing it back as
-    /// [`Run::Paused`], where `call` ends it. The isolate's fuel limit
-    /// ([`Cx::set_fuel_limit`]) is the only pause point until async calls
-    /// exist (ADR 0026).
+    /// [`Run::Paused`], where `call` ends it: what a [`Call`](crate::Call)
+    /// drives, with its deadline set (ADR 0026 #19).
     #[doc(hidden)]
     pub fn start(&mut self, procedure: &Handle, args: &[Handle]) -> Result<Run, Error> {
         self.tear_down_closed();
@@ -1896,15 +1917,17 @@ impl<S: Strategy> Cx<S> {
     }
 
     /// Sets how much fuel the isolate may use ([`Cx::fuel_used`]), counting
-    /// from when it was made, or no limit. Past it, a run ends with
-    /// [`Error::OutOfFuel`], which Scheme code cannot catch (ADR 0009 #21).
-    /// A limit on an isolate that is not metered is refused with
+    /// from when it was made, or no limit. Past it, a [`Cx::call`] ends with
+    /// [`Error::OutOfFuel`], which Scheme code cannot catch (ADR 0009 #21),
+    /// and a [`Call`](crate::Call) pauses and is handed back (ADR 0026
+    /// #11). A limit on an isolate that is not metered is refused with
     /// [`Error::NotMetered`], not ignored (ADR 0026 #8).
     pub fn set_fuel_limit(&mut self, limit: Option<u64>) -> Result<(), Error> {
         if limit.is_some() && !self.limits.metered {
             return Err(Error::NotMetered);
         }
-        self.fuel_limit = limit.unwrap_or(u64::MAX);
+        self.fuel_cap = limit.unwrap_or(u64::MAX);
+        self.fuel_limit = self.fuel_cap.min(self.run_deadline);
         Ok(())
     }
 
@@ -2509,7 +2532,7 @@ impl<S: Strategy> Cx<S> {
                         // call; with none, or for an exit, return the error
                         // to the host.
                         let catch = match error {
-                            Error::Exit(_) | Error::OutOfFuel | Error::Poisoned(_) => None,
+                            Error::Exit(_) | Error::OutOfFuel { .. } | Error::Poisoned(_) => None,
                             _ => self.task.catches.pop(),
                         };
                         let Some(catch) = catch else {

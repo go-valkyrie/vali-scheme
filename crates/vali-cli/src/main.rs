@@ -245,8 +245,8 @@ fn run(file: &str, args: Vec<String>, options: Options) -> ExitCode {
         }
     };
     trace_cache(&program.cache);
-    let mut isolate = Isolate::<DeferredHeadered>::new(&HeapConfig::default());
-    let result = isolate.with(|cx| {
+    let isolate = Isolate::<DeferredHeadered>::new(&HeapConfig::default());
+    let body = isolate.with(|cx| {
         cx.install_primitives()?;
         // What standard input holds is what the program reads, unless
         // someone is typing it.
@@ -257,9 +257,18 @@ fn run(file: &str, args: Vec<String>, options: Options) -> ExitCode {
             }
         }
         let id = vali::compile::load_with(cx, program, host)?;
-        cx.run(id).map(|_| ())
+        cx.module_body(id)
     });
-    let (output, error_output) = isolate.with(|cx| (cx.take_output(), cx.take_error_output()));
+    // The program runs as a call, driven here: the CLI has no runtime of
+    // its own, and Smol's reactor needs none (ADR 0026 #4).
+    let result = body.and_then(|body| {
+        pollster::block_on(isolate.callable(&body).call([]))
+            .map(|_| ())
+            .map_err(Error::from)
+    });
+    let (output, error_output) = isolate
+        .with(|cx| Ok((cx.take_output(), cx.take_error_output())))
+        .unwrap_or_default();
     print!("{output}");
     eprint!("{error_output}");
     let _ = std::io::stdout().flush();
@@ -286,8 +295,10 @@ fn repl(options: Options) -> ExitCode {
         options.grants,
         vec!["vali".to_owned()],
     );
-    let mut repl = match Repl::<DeferredHeadered>::new(&HeapConfig::default(), Some(Arc::new(host)))
-    {
+    let repl = match pollster::block_on(Repl::<DeferredHeadered>::new(
+        &HeapConfig::default(),
+        Some(Arc::new(host)),
+    )) {
         Ok(repl) => repl,
         Err(e) => {
             eprintln!("vali: {e}");
@@ -316,12 +327,13 @@ fn repl(options: Options) -> ExitCode {
         if Repl::<DeferredHeadered>::is_incomplete(&input) {
             continue;
         }
-        let result = repl.eval(&input);
+        let result = pollster::block_on(repl.eval(&input));
         input.clear();
         // What the code wrote to the console comes first.
         let (output, error_output) = repl
             .isolate()
-            .with(|cx| (cx.take_output(), cx.take_error_output()));
+            .with(|cx| Ok((cx.take_output(), cx.take_error_output())))
+            .unwrap_or_default();
         print!("{output}");
         eprint!("{error_output}");
         match result {
