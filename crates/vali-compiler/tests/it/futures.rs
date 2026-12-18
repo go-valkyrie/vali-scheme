@@ -388,3 +388,158 @@ fn exit_in_a_future_ends_the_call() {
          (define (go) (guard (e (#t 'caught)) (await (future (lambda () (later 0) (exit 3))))))");
     assert_eq!(answer, Err("the program exited with code 3".to_owned()));
 }
+
+/// A spawned future runs at once, while the call's own task waits, whether
+/// or not anything awaits it (ADR 0027 #1 and #2).
+#[test]
+fn a_spawned_future_runs_unawaited() {
+    let answer = run("(define log '())
+         (define (note x) (set! log (cons x log)))
+         (define (go)
+           (let ((f (spawn (lambda () (note 'spawned) (later 0) (note 'resumed) 7))))
+             (note 'made)
+             (later 0)
+             (later 0)
+             (list (reverse log) (future-done? f) (await f) (future? f))))");
+    assert_eq!(answer.as_deref(), Ok("((made spawned resumed) #t 7 #t)"));
+}
+
+/// Spawned tasks interleave with each other and the call's own task at
+/// their pauses, in the order they became ready.
+#[test]
+fn spawned_tasks_interleave() {
+    let answer = run("(define log '())
+         (define (worker name)
+           (lambda ()
+             (let loop ((i 0))
+               (when (< i 3) (set! log (cons (list name i) log)) (yield) (loop (+ i 1))))
+             name))
+         (define (go)
+           (let* ((a (spawn (worker 'a))) (b (spawn (worker 'b))))
+             (list (await-all a b) (reverse log))))");
+    assert_eq!(
+        answer.as_deref(),
+        Ok("((a b) ((a 0) (b 0) (a 1) (b 1) (a 2) (b 2)))")
+    );
+}
+
+/// What a spawned task raises and does not handle is kept on its future,
+/// for each await to raise; it does not end the call.
+#[test]
+fn a_spawned_future_keeps_what_it_raised() {
+    let answer = run("(define (go)
+           (let ((f (spawn (lambda () (raise 'oops)))))
+             (later 0)
+             (list (future-done? f)
+                   (guard (e (#t (list 'caught e))) (await f)))))");
+    assert_eq!(answer.as_deref(), Ok("(#t (caught oops))"));
+}
+
+/// When the call's own task returns, its spawned tasks are cancelled:
+/// nothing of theirs runs again (ADR 0027 #3).
+#[test]
+fn returning_cancels_spawned_tasks() {
+    let (isolate, go, id) = load::<PreciseHeadered>(
+        "(define steps 0)
+         (define f #f)
+         (define (done?) (future-done? f))
+         (define (go)
+           (set! f (spawn (lambda () (let loop () (set! steps (+ steps 1)) (yield) (loop)))))
+           (yield)
+           (yield)
+           'done)",
+    );
+    let value = pollster::block_on(isolate.callable(&go).call([])).unwrap();
+    let read = |what: &str| {
+        isolate
+            .with(|cx| {
+                let v = cx.variable(id, what).unwrap();
+                cx.write_string(&v)
+            })
+            .unwrap()
+    };
+    assert_eq!(isolate.with(|cx| cx.write_string(&value)).unwrap(), "done");
+    let steps = read("steps");
+    assert_eq!(steps, "2");
+    let done = isolate
+        .with(|cx| {
+            let done = cx.variable(id, "done?").unwrap();
+            let v = cx.call(&done, &[])?;
+            cx.write_string(&v)
+        })
+        .unwrap();
+    assert_eq!(done, "#t");
+    assert_eq!(read("steps"), steps);
+}
+
+/// `exit` in a spawned task ends the call, awaited or not.
+#[test]
+fn exit_in_a_spawned_task_ends_the_call() {
+    let answer = run("(import (only (vali exit) exit))
+         (define (go) (spawn (lambda () (exit 4))) (later 0) (later 0) 'survived)");
+    assert_eq!(answer, Err("the program exited with code 4".to_owned()));
+}
+
+/// Spawned tasks spend the call's fuel; out of it, the call stops for the
+/// host to refuel, and goes on.
+#[test]
+fn spawned_tasks_spend_the_calls_fuel() {
+    let (isolate, go, _) = load::<PreciseHeadered>(
+        "(define (spin n) (let loop ((i 0)) (if (< i n) (loop (+ i 1)) i)))
+         (define (go)
+           (let ((a (spawn (lambda () (spin 3000))))
+                 (b (spawn (lambda () (spin 3000)))))
+             (+ (await a) (await b))))",
+    );
+    let options = CallOptions {
+        fuel: Some(1000),
+        ..CallOptions::default()
+    };
+    let mut call = isolate.callable(&go).call_with([], options);
+    let mut stops = 0;
+    let value = loop {
+        match pollster::block_on(call) {
+            Ok(value) => break value,
+            Err(Stopped::OutOfFuel(mut more)) => {
+                stops += 1;
+                more.add_fuel(1000);
+                call = more;
+            }
+            Err(Stopped::Failed(e)) => panic!("{e}"),
+        }
+    };
+    assert!(stops >= 5, "{stops}");
+    assert_eq!(isolate.with(|cx| cx.write_string(&value)).unwrap(), "6000");
+}
+
+/// Spawned tasks, run while the call's own task waits, share its poll's
+/// budget: four spinning at once yield as often as one spinning as long
+/// (ADR 0026 #12, ADR 0027 #1).
+#[test]
+fn spawned_tasks_share_the_poll_budget() {
+    let (isolate, go, _) = load::<PreciseHeadered>(
+        "(define (spin n) (let loop ((i 0)) (if (< i n) (loop (+ i 1)) i)))
+         (define (go)
+           (let ((tasks (list (spawn (lambda () (spin 5000)))
+                              (spawn (lambda () (spin 5000)))
+                              (spawn (lambda () (spin 5000)))
+                              (spawn (lambda () (spin 5000))))))
+             (later 0)
+             (apply + (apply await-all tasks))))",
+    );
+    let options = CallOptions {
+        poll_budget: Some(1000),
+        ..CallOptions::default()
+    };
+    let mut call = isolate.callable(&go).call_with([], options);
+    let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut pending = 0;
+    let value = loop {
+        match std::pin::Pin::new(&mut call).poll(&mut task) {
+            std::task::Poll::Ready(value) => break value.unwrap(),
+            std::task::Poll::Pending => pending += 1,
+        }
+    };
+    assert_eq!(isolate.with(|cx| cx.write_string(&value)).unwrap(), "20000");
+    assert!(pending >= 15, "{pending}");
+}

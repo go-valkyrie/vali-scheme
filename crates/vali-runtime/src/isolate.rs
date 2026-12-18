@@ -234,7 +234,7 @@ impl<S: Strategy> Shared<S> {
 }
 
 /// A number for the current thread, never zero.
-fn thread_token() -> u64 {
+pub(crate) fn thread_token() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     thread_local! {
         static TOKEN: u64 = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -378,20 +378,13 @@ impl<S: Strategy> Drive for Shared<S> {
         if run.nested && account.is_closed() {
             return Poll::Ready(Err(Stop::Failed(Error::CallClosed)));
         }
-        if run.nested {
-            return self.drive_run(run, &account, task, finish);
-        }
-        account.begin_poll(task.waker(), thread_token());
         // A call made in its context that waits for fuel stops this one,
         // the root, for the host to refuel, once; driven again, refuelled
         // or not, the waiting calls try again.
-        let polled = if account.stop_for_starving() {
-            Poll::Ready(Err(Stop::OutOfFuel))
-        } else {
-            self.drive_run(run, &account, task, finish)
-        };
-        account.end_poll();
-        polled
+        if !run.nested && account.stop_for_starving() {
+            return Poll::Ready(Err(Stop::OutOfFuel));
+        }
+        self.drive_run(run, &account, task, finish)
     }
 }
 
