@@ -132,7 +132,8 @@ pub(crate) fn install<S: Strategy>(cx: &mut Cx<S>) -> Result<(), Error> {
             .map(String::into_boxed_str)
             .collect(),
     );
-    crate::eval::install(cx)
+    crate::eval::install(cx)?;
+    crate::run::install(cx)
 }
 
 fn nowhere() -> Span {
