@@ -19,6 +19,9 @@ prebuilt = ["eval", "dep:vali-stdlib"]
 counters = ["vali-runtime/counters"]
 # Native debuggers and profilers walk interpreted frames (ADR 0004 #6).
 native-frames = ["vali-runtime/native-frames"]
+# The Tokio runtime, `vali::Tokio`, for hosts that drive calls inside Tokio
+# (ADR 0026 #2). It only adds the type: nothing else changes.
+tokio = ["vali-runtime/tokio"]
 
 [dependencies]
 vali-compiler = { workspace = true, optional = true }
@@ -30,3 +33,6 @@ vali-syntax.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+pollster = "1.0.3"

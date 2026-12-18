@@ -3363,7 +3363,7 @@ fn compiled_loops_run_out_of_fuel() {
             for source in endless {
                 assert_eq!(
                     run_fuelled::<$s>(source, 1_000_000).err(),
-                    Some(Error::OutOfFuel),
+                    Some(Error::OutOfFuel { used: 1_000_001 }),
                     "{source} under {}",
                     stringify!($s)
                 );

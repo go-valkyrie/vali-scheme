@@ -64,8 +64,11 @@ fn main() {
     let mut repl = Vec::new();
     for _ in 0..runs {
         let start = Instant::now();
-        vali_compiler::Repl::<DeferredHeadered>::new(&HeapConfig::default(), None)
-            .expect("starting the REPL");
+        pollster::block_on(vali_compiler::Repl::<DeferredHeadered>::new(
+            &HeapConfig::default(),
+            None,
+        ))
+        .expect("starting the REPL");
         repl.push(start.elapsed());
     }
     let first = repl[0];

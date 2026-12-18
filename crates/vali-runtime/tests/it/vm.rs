@@ -885,7 +885,7 @@ fn backward_jumps_spend_fuel() {
         .unwrap();
     assert_eq!(
         cx.call(&count_down, &[int(100)]).err(),
-        Some(Error::OutOfFuel)
+        Some(Error::OutOfFuel { used: 51 })
     );
 }
 

@@ -3,21 +3,26 @@
 //! Hosts depend on this crate alone; it re-exports what they need from
 //! Vali's other crates (`docs/architecture.md`).
 //!
-//! An [`Isolate`] is a heap and the libraries loaded into it, used by one
-//! thread at a time (ADR 0008). A host enters it with [`Isolate::with`],
-//! which lends its context, a [`Cx`], and holds Scheme values across
-//! entries as [`Handle`]s.
+//! An [`Isolate`] is a heap and the libraries loaded into it (ADR 0008),
+//! a handle its clones share across threads, generic over the [`Runtime`]
+//! its async work runs on (ADR 0026). A host sets it up with
+//! [`Isolate::with`], which lends its context, a [`Cx`], and holds Scheme
+//! values across entries as [`Handle`]s.
+//!
+//! Every call into Scheme is a [`Call`], a future: async hosts await it,
+//! and a synchronous host drives it with any executor's `block_on`, such as
+//! `pollster`'s. On [`Smol`], the default runtime, nothing else is needed.
 //!
 //! ```
 //! use vali::{HeapConfig, Isolate};
 //!
-//! let mut isolate: Isolate = Isolate::new(&HeapConfig::default());
+//! let isolate: Isolate = Isolate::new(&HeapConfig::default());
 //! let (plus, args) = isolate.with(|cx| {
 //!     cx.install_primitives()?;
 //!     let plus = cx.primitive("+").expect("a primitive");
-//!     Ok::<_, vali::Error>((plus, cx.read("1 2 3")?))
+//!     Ok((plus, cx.read("1 2 3")?))
 //! })?;
-//! let sum = isolate.call(&plus, &args)?;
+//! let sum = pollster::block_on(isolate.callable(&plus).call(args))?;
 //! assert_eq!(isolate.with(|cx| cx.write_string(&sum))?, "6");
 //! # Ok::<(), vali::Error>(())
 //! ```
@@ -34,9 +39,18 @@
 pub use vali_macros::{bridge, object};
 pub use vali_num::{Complex, Integer, Number, Rational};
 pub use vali_runtime::{
-    Cx, DefaultStrategy, Error, Frame, Handle, HeapConfig, Isolate, Limit, OutOfMemory, Position,
-    SchemeError, Value,
+    Call, CallOptions, Callable, Cx, DefaultStrategy, Error, Frame, Handle, HeapConfig, Isolate,
+    Limit, OutOfMemory, Position, Runtime, SchemeError, Smol, Stopped, Value,
 };
+
+/// The Tokio runtime, with the `tokio` feature (ADR 0026 #2).
+#[cfg(feature = "tokio")]
+pub use vali_runtime::Tokio;
+
+/// Runtimes, and what they supply (ADR 0026 #2).
+pub mod runtime {
+    pub use vali_runtime::runtime::*;
+}
 
 #[cfg(feature = "counters")]
 pub use vali_runtime::Counters;

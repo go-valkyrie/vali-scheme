@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use vali_runtime::{Error, Handle, HeapConfig, Isolate, Strategy};
+use vali_runtime::{Callable, Error, HeapConfig, Isolate, Runtime, Smol, Strategy};
 use vali_syntax::{LexErrorKind, ParseErrorKind, ReadErrorKind, SourceId};
 
 use crate::loader::{Identity, Loader};
@@ -38,72 +38,80 @@ const STARTING_IMPORTS: &str = "(import (scheme case-lambda) (scheme char) (sche
                                        (scheme repl) (scheme time) (scheme write))";
 
 /// A REPL: an isolate, and the procedure that evaluates in its interaction
-/// environment.
-pub struct Repl<S: Strategy> {
-    isolate: Isolate<S>,
-    eval: Handle,
+/// environment. Evaluating is a call into Scheme, so it is async (ADR 0026
+/// #4): a host with no runtime of its own drives it with any `block_on`.
+pub struct Repl<S: Strategy, R: Runtime = Smol> {
+    isolate: Isolate<S, R>,
+    eval: Callable<R>,
 }
 
-impl<S: Strategy> std::fmt::Debug for Repl<S> {
+impl<S: Strategy, R: Runtime> std::fmt::Debug for Repl<S, R> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Repl").finish_non_exhaustive()
     }
 }
 
-impl<S: Strategy> Repl<S> {
+impl<S: Strategy, R: Runtime> Repl<S, R> {
     /// A REPL in a fresh isolate set up by `config`. `loader`, if any,
     /// serves the libraries `(import ...)` asks for beyond Vali's own, and
     /// what evaluated code includes.
-    pub fn new(
+    pub async fn new(
         config: &HeapConfig,
         loader: Option<Arc<dyn Loader + Send + Sync>>,
-    ) -> Result<Repl<S>, Error> {
+    ) -> Result<Repl<S, R>, Error> {
         let identity = Identity::new("vali:repl");
         let fetcher = crate::eval::Fetcher(loader.as_deref());
         let program = crate::compile_program(BOOT, &identity, &fetcher)
             .map_err(|e| Error::scheme(format!("starting the REPL: {e}")))?;
-        let mut isolate = Isolate::<S>::new(config);
-        let eval = isolate.with(|cx| {
+        let isolate = Isolate::<S, R>::new(config);
+        let (id, body) = isolate.with(|cx| {
             cx.install_primitives()?;
             let id = match loader {
                 Some(loader) => crate::load_with(cx, program, loader)?,
                 None => crate::load(cx, program)?,
             };
-            cx.run(id)?;
-            Ok::<_, Error>(
-                cx.variable(id, "%repl-eval")
-                    .expect("the REPL's program defines %repl-eval"),
-            )
+            Ok((id, cx.module_body(id)?))
         })?;
-        let mut repl = Repl { isolate, eval };
-        repl.eval(STARTING_IMPORTS)?;
+        isolate.callable(&body).call([]).await?;
+        let eval = isolate.with(|cx| {
+            Ok(cx
+                .variable(id, "%repl-eval")
+                .expect("the REPL's program defines %repl-eval"))
+        })?;
+        let repl = Repl {
+            eval: isolate.callable(&eval),
+            isolate,
+        };
+        repl.eval(STARTING_IMPORTS).await?;
         Ok(repl)
     }
 
     /// The REPL's isolate, for the host to set up further: to give it Rust
     /// procedures or native libraries, or to drain its console output.
-    pub fn isolate(&mut self) -> &mut Isolate<S> {
-        &mut self.isolate
+    pub fn isolate(&self) -> &Isolate<S, R> {
+        &self.isolate
     }
 
     /// Reads `text` and evaluates each datum in it, in order, in the
     /// interaction environment. Returns what each value printed as, as
     /// `write` prints it, leaving out unspecified values; or the first
     /// error, after which the rest of `text` is not evaluated.
-    pub fn eval(&mut self, text: &str) -> Result<Vec<String>, Error> {
-        let eval = &self.eval;
-        self.isolate.with(|cx| {
-            let mut shown = Vec::new();
-            for datum in cx.read(text)? {
-                let mut values = cx.call(eval, &[datum])?;
+    pub async fn eval(&self, text: &str) -> Result<Vec<String>, Error> {
+        let data = self.isolate.with(|cx| cx.read(text))?;
+        let mut shown = Vec::new();
+        for datum in data {
+            let values = self.eval.call([datum]).await?;
+            self.isolate.with(|cx| {
+                let mut values = values;
                 while values.is_pair() {
                     let value = values.car(cx)?;
                     shown.push(cx.write_string(&value)?);
                     values = values.cdr(cx)?;
                 }
-            }
-            Ok(shown)
-        })
+                Ok(())
+            })?;
+        }
+        Ok(shown)
     }
 
     /// Whether `text` ends in the middle of a datum, so a line-by-line REPL

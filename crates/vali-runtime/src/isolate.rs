@@ -1,69 +1,320 @@
-//! Isolates: what a host holds (ADR 0008).
+//! Isolates: what a host holds (ADR 0008, ADR 0026 #2 to #7).
 //!
 //! An [`Isolate`] is the unit of memory and of sandboxing: a heap, its
-//! library instances, its run-time symbols, its limits. One thread at a
-//! time uses it. It is `Send`, so a host may move it between threads, or
-//! drive it from a future that moves, between uses.
+//! library instances, its run-time symbols, its limits. It is a handle:
+//! `Clone`, `Send` and `Sync`, with the state its clones share behind an
+//! `Arc` and a mutex, so calls into it can be awaited from any thread and
+//! on any runtime.
+//!
+//! Every way into Scheme gives a [`Call`](crate::Call), a future: a host
+//! makes a [`Callable`] from a procedure and calls it. A poll takes the
+//! mutex with `try_lock`, and on contention registers its waker in a
+//! waiter queue and returns `Pending`, so no executor thread waits for
+//! another call; the poll that unlocks wakes the waiters. Calls interleave
+//! only at their pauses (ADR 0026 #7).
 //!
 //! A host reaches the isolate's contents through its context, a [`Cx`],
-//! which [`Isolate::with`] lends for the length of a closure. Holding the
-//! context is what proves the isolate is not running Scheme code
-//! elsewhere, which using a [`Handle`] requires (ADR 0003). Rust
-//! procedures that Scheme calls are lent the same context, or its
-//! strategy-erased view, [`bridge::Context`](crate::bridge::Context).
+//! which [`Isolate::with`] lends for the length of a closure, blocking
+//! until the isolate is free. Holding the context is what proves the
+//! isolate is not running Scheme code elsewhere, which using a [`Handle`]
+//! requires (ADR 0003). Rust procedures that Scheme calls are lent the same
+//! context, or its strategy-erased view,
+//! [`bridge::Context`](crate::bridge::Context).
 //!
 //! Within the isolate, Scheme code runs as tasks (ADR 0008 #2): each has
 //! its own stack and dynamic state, and they share everything else. A run
 //! that pauses keeps its task parked in the isolate until it is resumed or
-//! dropped (ADR 0026 #19 to #23).
+//! its `Call` is dropped (ADR 0026 #19 to #23).
 
+use std::collections::VecDeque;
+use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::task::{Context, Poll, Waker};
+
+use crate::call::{CallState, Callable, Drive, Step, Stop};
 use crate::cx::Cx;
 use crate::handle::{Error, Handle};
 use crate::page::HeapConfig;
+use crate::runtime::{Runtime, Smol};
 use crate::strategy::Strategy;
+use crate::task::Run;
 
-/// An isolate: a heap and the libraries loaded into it, used by one
-/// thread at a time.
-pub struct Isolate<S: Strategy = crate::DefaultStrategy> {
-    cx: Cx<S>,
+/// An isolate: a heap and the libraries loaded into it, shared by its
+/// clones, which call into it from any thread, on runtime `R`.
+pub struct Isolate<S: Strategy = crate::DefaultStrategy, R: Runtime = Smol> {
+    shared: Arc<Shared<S>>,
+    runtime: PhantomData<fn() -> R>,
 }
 
-impl<S: Strategy> std::fmt::Debug for Isolate<S> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Isolate").field("cx", &self.cx).finish()
+impl<S: Strategy, R: Runtime> Clone for Isolate<S, R> {
+    fn clone(&self) -> Isolate<S, R> {
+        Isolate {
+            shared: Arc::clone(&self.shared),
+            runtime: PhantomData,
+        }
     }
 }
 
-impl<S: Strategy> Isolate<S> {
+impl<S: Strategy, R: Runtime> std::fmt::Debug for Isolate<S, R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Isolate").finish_non_exhaustive()
+    }
+}
+
+impl<S: Strategy, R: Runtime> Isolate<S, R> {
     /// An isolate with a fresh heap set up by `config`, nothing loaded.
-    pub fn new(config: &HeapConfig) -> Isolate<S> {
-        Isolate {
-            cx: Cx::new(config),
-        }
+    pub fn new(config: &HeapConfig) -> Isolate<S, R> {
+        Isolate::from(Cx::new(config))
     }
 
     /// Enters the isolate: runs `f` with its context, and returns what `f`
-    /// returns. Entering is exclusive, as `&mut self` makes it.
-    pub fn with<R>(&mut self, f: impl FnOnce(&mut Cx<S>) -> R) -> R {
-        f(&mut self.cx)
+    /// returns. Blocks while a call or another thread is inside it, so a
+    /// future does not call this (ADR 0026 #13); on the thread already
+    /// inside it, from a bridge, it returns [`Error::Reentered`] instead
+    /// of waiting for itself. Runs whose `Call` was dropped are torn down
+    /// first. A panic in `f` may leave the heap half-updated, so it poisons
+    /// the isolate: every later entry and call fails with
+    /// [`Error::Poisoned`], and the host should drop it (ADR 0026 #18).
+    pub fn with<T>(&self, f: impl FnOnce(&mut Cx<S>) -> Result<T, Error>) -> Result<T, Error> {
+        let mut cx = self.shared.enter()?;
+        cx.tear_down_closed();
+        f(&mut cx)
     }
 
-    /// Calls `procedure` with `args`, all handles of this isolate, and
-    /// returns what it returns: [`Cx::call`] without entering first.
-    pub fn call(&mut self, procedure: &Handle, args: &[Handle]) -> Result<Handle, Error> {
-        self.cx.call(procedure, args)
+    /// `procedure`, a handle of this isolate, prepared to be called with
+    /// [`Callable::call`], with no fuel limit or poll budget.
+    pub fn callable(&self, procedure: &Handle) -> Callable<R> {
+        Callable::new(
+            Arc::clone(&self.shared) as Arc<dyn Drive>,
+            procedure.clone(),
+        )
+    }
+
+    /// The fuel the isolate has used, in all of its calls (ADR 0026 #11),
+    /// as of the end of the last entry; `None` if it is not metered
+    /// (`HeapConfig::metered`). Takes no lock.
+    pub fn fuel_used(&self) -> Option<u64> {
+        self.shared
+            .metered
+            .then(|| self.shared.fuel_used.load(Ordering::Relaxed))
+    }
+
+    /// Sets the most fuel the isolate may use, in all, or no limit
+    /// ([`Cx::set_fuel_limit`]). Reaching it pauses every running call,
+    /// each handing itself back in [`Stopped::OutOfFuel`]; raising it lets
+    /// them go on when driven again (ADR 0026 #11). An isolate that is not
+    /// metered refuses a limit with [`Error::NotMetered`].
+    ///
+    /// [`Stopped::OutOfFuel`]: crate::Stopped::OutOfFuel
+    pub fn set_fuel_limit(&self, limit: Option<u64>) -> Result<(), Error> {
+        self.with(|cx| cx.set_fuel_limit(limit))
     }
 }
 
-impl<S: Strategy> From<Cx<S>> for Isolate<S> {
+impl<S: Strategy, R: Runtime> From<Cx<S>> for Isolate<S, R> {
     /// The isolate whose context `cx` is.
-    fn from(cx: Cx<S>) -> Isolate<S> {
-        Isolate { cx }
+    fn from(cx: Cx<S>) -> Isolate<S, R> {
+        let metered = cx.limits.metered;
+        let fuel_used = cx.fuel_counter();
+        Isolate {
+            shared: Arc::new(Shared {
+                cx: Mutex::new(cx),
+                holder: AtomicU64::new(0),
+                waiters: Mutex::new(VecDeque::new()),
+                metered,
+                fuel_used: AtomicU64::new(fuel_used),
+            }),
+            runtime: PhantomData,
+        }
     }
 }
 
-/// An isolate moves between host threads between uses (ADR 0008 #4).
+/// What an isolate's clones, callables and calls share.
+pub(crate) struct Shared<S: Strategy> {
+    cx: Mutex<Cx<S>>,
+    /// The thread holding `cx`'s lock, as [`thread_token`] numbers it, or
+    /// zero: how `with` tells a re-entry from contention.
+    holder: AtomicU64,
+    /// The wakers of polls that found the isolate busy, woken when it is
+    /// unlocked. Locked only to push or take them, never while blocking on
+    /// `cx`.
+    waiters: Mutex<VecDeque<Waker>>,
+    /// Whether the isolate counts fuel; fixed when it is made.
+    metered: bool,
+    /// The fuel counter as the last entry left it, for
+    /// [`Isolate::fuel_used`].
+    fuel_used: AtomicU64,
+}
+
+/// A number for the current thread, never zero.
+fn thread_token() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    thread_local! {
+        static TOKEN: u64 = NEXT.fetch_add(1, Ordering::Relaxed);
+    }
+    TOKEN.with(|token| *token)
+}
+
+/// What the isolate's mutex poisoned means: a poll unwound holding it.
+fn poisoned() -> Error {
+    Error::Poisoned("a call panicked inside the isolate".to_owned())
+}
+
+impl<S: Strategy> Shared<S> {
+    /// Takes the lock if it is free.
+    fn try_enter(&self) -> Result<Option<Entered<'_, S>>, Error> {
+        match self.cx.try_lock() {
+            Ok(guard) => Ok(Some(self.entered(guard))),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Poisoned(_)) => Err(poisoned()),
+        }
+    }
+
+    /// Takes the lock, waiting for it, unless this thread holds it.
+    fn enter(&self) -> Result<Entered<'_, S>, Error> {
+        if let Some(entered) = self.try_enter()? {
+            return Ok(entered);
+        }
+        if self.holder.load(Ordering::Acquire) == thread_token() {
+            return Err(Error::Reentered);
+        }
+        let guard = self.cx.lock().map_err(|_| poisoned())?;
+        Ok(self.entered(guard))
+    }
+
+    /// Takes the lock for a poll: `Pending`, with the waker queued, if it is
+    /// held. It tries again after queueing, so an unlock in between is not
+    /// missed. A poll on the thread that holds it, inside `with`, fails with
+    /// [`Error::Reentered`]: it would wait for itself.
+    fn poll_enter(&self, waker: &Waker) -> Poll<Result<Entered<'_, S>, Error>> {
+        if let Some(entered) = self.try_enter().transpose() {
+            return Poll::Ready(entered);
+        }
+        if self.holder.load(Ordering::Acquire) == thread_token() {
+            return Poll::Ready(Err(Error::Reentered));
+        }
+        self.waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(waker.clone());
+        match self.try_enter().transpose() {
+            Some(entered) => Poll::Ready(entered),
+            None => Poll::Pending,
+        }
+    }
+
+    fn entered<'a>(&'a self, guard: MutexGuard<'a, Cx<S>>) -> Entered<'a, S> {
+        self.holder.store(thread_token(), Ordering::Release);
+        Entered {
+            shared: self,
+            guard: ManuallyDrop::new(guard),
+        }
+    }
+}
+
+/// The isolate's lock, held: unlocking wakes every waiting poll. All of
+/// them, not one, since a waker may belong to a poll that has since taken
+/// the lock and finished.
+struct Entered<'a, S: Strategy> {
+    shared: &'a Shared<S>,
+    guard: ManuallyDrop<MutexGuard<'a, Cx<S>>>,
+}
+
+impl<S: Strategy> Deref for Entered<'_, S> {
+    type Target = Cx<S>;
+    fn deref(&self) -> &Cx<S> {
+        &self.guard
+    }
+}
+
+impl<S: Strategy> DerefMut for Entered<'_, S> {
+    fn deref_mut(&mut self) -> &mut Cx<S> {
+        &mut self.guard
+    }
+}
+
+impl<S: Strategy> Drop for Entered<'_, S> {
+    fn drop(&mut self) {
+        self.shared
+            .fuel_used
+            .store(self.guard.fuel_counter(), Ordering::Relaxed);
+        self.shared.holder.store(0, Ordering::Release);
+        // SAFETY: dropped once, here, and not used after.
+        unsafe { ManuallyDrop::drop(&mut self.guard) };
+        let waiters = std::mem::take(
+            &mut *self
+                .shared
+                .waiters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        for waker in waiters {
+            waker.wake();
+        }
+    }
+}
+
+impl<S: Strategy> Drive for Shared<S> {
+    fn metered(&self) -> bool {
+        self.metered
+    }
+
+    fn poll_run(&self, run: &mut CallState, task: &mut Context<'_>) -> Poll<Result<Handle, Stop>> {
+        let mut cx = match std::task::ready!(self.poll_enter(task.waker())) {
+            Ok(cx) => cx,
+            Err(e) => return Poll::Ready(Err(Stop::Failed(e))),
+        };
+        let options = run.options;
+        if options.fuel.is_some() && !cx.limits.metered {
+            return Poll::Ready(Err(Stop::Failed(Error::NotMetered)));
+        }
+        // One deadline, the soonest of the call's limit and the end of the
+        // poll budget, each a value of the fuel counter; the isolate's cap
+        // is the VM's own (ADR 0026 #12).
+        let base = cx.fuel_counter();
+        let limit = options
+            .fuel
+            .map(|fuel| base.saturating_add(fuel.saturating_sub(run.used)));
+        let budget = options
+            .poll_budget
+            .map(|budget| base.saturating_add(budget));
+        let deadline = match (limit, budget) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        cx.set_run_deadline(deadline);
+        let ran = match run.take() {
+            Step::Start { procedure, args } => cx.start(&procedure, &args),
+            Step::Resume(paused) => cx.resume(paused),
+        };
+        run.used += cx.fuel_counter() - base;
+        cx.set_run_deadline(None);
+        match ran {
+            Err(e) => Poll::Ready(Err(Stop::Failed(e))),
+            Ok(Run::Returned(value)) => Poll::Ready(Ok(value)),
+            Ok(Run::Paused(paused)) => {
+                let out_of_fuel =
+                    options.fuel.is_some_and(|fuel| run.used > fuel) || cx.past_fuel_cap();
+                run.park(paused);
+                if out_of_fuel {
+                    Poll::Ready(Err(Stop::OutOfFuel))
+                } else {
+                    // The poll budget is spent: yield, and go on when the
+                    // executor polls again.
+                    drop(cx);
+                    task.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
+/// An isolate crosses threads, and so do its clones (ADR 0026 #2).
 const _: fn() = || {
-    fn send<T: Send>() {}
-    send::<Isolate<crate::NoCollection>>();
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<Isolate<crate::NoCollection>>();
 };
