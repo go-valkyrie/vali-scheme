@@ -895,3 +895,122 @@ fn compiled_syntax_below_a_library_with_only_syntax_rules_is_still_imported() {
         "(wrapped 1)",
     )]);
 }
+
+/// Libraries `eval` fetches: `(tries)` counts how often `(flaky)`'s body
+/// has run, and that body fails the first time; `(good)` is fine and
+/// `(broken)`, which imports it, does not compile.
+fn eval_libraries() -> std::sync::Arc<Map> {
+    std::sync::Arc::new(Map(vec![
+        (
+            "(tries)",
+            "(define-library (tries)
+               (import (scheme base))
+               (export tries)
+               (begin (define tries (vector 0))))",
+        ),
+        (
+            "(flaky)",
+            "(define-library (flaky)
+               (import (scheme base) (tries))
+               (export value)
+               (begin
+                 (vector-set! tries 0 (+ 1 (vector-ref tries 0)))
+                 (if (= 1 (vector-ref tries 0)) (error \"the first time\"))
+                 (define value (vector-ref tries 0))))",
+        ),
+        (
+            "(gen)",
+            "(define-library (gen)
+               (import (scheme base))
+               (export k n)
+               (begin
+                 (define k #f)
+                 (define n (call/cc (lambda (c) (set! k c) 0)))))",
+        ),
+        (
+            "(good)",
+            "(define-library (good)
+               (import (scheme base))
+               (export value)
+               (begin (define value 'good)))",
+        ),
+        (
+            "(broken)",
+            "(define-library (broken)
+               (import (scheme base) (good))
+               (export x)
+               (begin (define x not-bound-anywhere)))",
+        ),
+    ]))
+}
+
+/// Compiles and loads `source`, whose `eval` fetches from
+/// `eval_libraries`, and runs it.
+fn run_evaluating(
+    source: &str,
+) -> (
+    Cx<NoCollection>,
+    vali_runtime::ModuleId,
+    Result<String, String>,
+) {
+    let loader = eval_libraries();
+    let program = compile_program(source, &Identity::new("main"), &Map(Vec::new())).unwrap();
+    let mut cx = Cx::<NoCollection>::new(&HeapConfig::default());
+    cx.install_primitives().unwrap();
+    let id = vali_compiler::load_with(&mut cx, program, loader).unwrap();
+    let result = cx
+        .run(id)
+        .map_err(|e| e.to_string())
+        .and_then(|v| cx.write_string(&v).map_err(|e| e.to_string()));
+    (cx, id, result)
+}
+
+/// A library `eval` loaded whose body failed is not left registered with
+/// its variables unset: the next `eval` that imports it runs a fresh
+/// instance (#70).
+#[test]
+fn a_library_whose_body_failed_is_loaded_again() {
+    let (_, _, result) = run_evaluating(
+        "(import (scheme base) (scheme eval))
+         (define first (guard (e (#t 'failed)) (eval 'value (environment '(flaky)))))
+         (list first (eval 'value (environment '(flaky))))",
+    );
+    assert_eq!(result.unwrap(), "(failed 2)");
+}
+
+/// So is one whose failure ended the run, with no handler to see it.
+#[test]
+fn a_library_whose_body_ended_the_run_is_loaded_again() {
+    let (mut cx, id, result) = run_evaluating(
+        "(import (scheme base) (scheme eval))
+         (define (value) (eval 'value (environment '(flaky))))
+         (value)",
+    );
+    assert!(result.unwrap_err().contains("the first time"));
+    let value = cx.variable(id, "value").unwrap();
+    let result = cx.call(&value, &[]).unwrap();
+    assert_eq!(result.as_fixnum(), Some(2));
+}
+
+/// And so is one whose body never ran, because a library after it failed
+/// to compile.
+#[test]
+fn a_library_loaded_before_a_compile_error_is_loaded_again() {
+    let (_, _, result) = run_evaluating(
+        "(import (scheme base) (scheme eval))
+         (define first (guard (e (#t 'failed)) (eval 'x (environment '(broken)))))
+         (list first (eval 'value (environment '(good))))",
+    );
+    assert_eq!(result.unwrap(), "(failed good)");
+}
+
+/// A continuation captured in a library body that `eval` ran can be
+/// re-entered, and runs the rest of the body again.
+#[test]
+fn a_continuation_captured_in_a_library_body_can_be_reentered() {
+    let (_, _, result) = run_evaluating(
+        "(import (scheme base) (scheme eval))
+         (eval '(begin (if (< n 3) (k (+ n 1))) n) (environment '(scheme base) '(gen)))",
+    );
+    assert_eq!(result.unwrap(), "3");
+}

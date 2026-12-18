@@ -643,6 +643,19 @@ impl Expander {
         self.by_name.contains_key(name)
     }
 
+    /// The identity of the library compiled under `name`, if there is one.
+    pub(crate) fn library_identity(&self, name: &LibraryName) -> Option<&str> {
+        self.by_name
+            .get(name)
+            .map(|&unit| self.units[unit].identity.as_str())
+    }
+
+    /// The compiled module of `unit`, if it has one, to load another
+    /// instance of.
+    pub(crate) fn unit_module(&self, unit: usize) -> Option<Converted> {
+        self.units[unit].module.clone()
+    }
+
     /// Notes that `name` is also the name of the library `unit` is.
     pub(crate) fn name_unit(&mut self, name: LibraryName, unit: usize) {
         self.by_name.insert(name, unit);

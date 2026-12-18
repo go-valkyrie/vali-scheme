@@ -657,7 +657,44 @@ impl<S: Strategy> Cx<S> {
     /// false for it, and a later `vali_compiler` program importing it fails
     /// with "already loaded, compiled differently".
     pub fn register_library(&mut self, identity: &str, module: ModuleId) {
+        self.abandoned.remove(identity);
         self.libraries.insert(identity.into(), module);
+    }
+
+    /// Registers `module` as the library `identity`, as
+    /// [`register_library`](Cx::register_library) does, before its body
+    /// runs, so the libraries loaded after it can link to it. It is marked
+    /// instantiating until [`instantiated`](Cx::instantiated) says its body
+    /// returned; one still marked when the run ends is abandoned
+    /// ([`abandon_instantiating`](Cx::abandon_instantiating)). `eval` uses
+    /// it (ADR 0026 #29).
+    pub fn register_instantiating(&mut self, identity: &str, module: ModuleId) {
+        self.register_library(identity, module);
+        self.instantiating.push(identity.into());
+    }
+
+    /// Notes that the body of the library `identity`, registered with
+    /// [`register_instantiating`](Cx::register_instantiating), returned.
+    pub fn instantiated(&mut self, identity: &str) {
+        self.instantiating.retain(|i| &**i != identity);
+    }
+
+    /// Unregisters the library `identity` if its body has not returned,
+    /// since its variables may never have been set: nothing loaded later
+    /// links to it, and [`is_abandoned`](Cx::is_abandoned) tells `eval` to
+    /// load it afresh.
+    pub fn abandon_instantiating(&mut self, identity: &str) {
+        if let Some(at) = self.instantiating.iter().position(|i| &**i == identity) {
+            let identity = self.instantiating.remove(at);
+            self.libraries.remove(&identity);
+            self.abandoned.insert(identity);
+        }
+    }
+
+    /// Whether the library `identity` was unregistered because its body
+    /// never returned, and has not been registered again.
+    pub fn is_abandoned(&self, identity: &str) -> bool {
+        self.abandoned.contains(identity)
     }
 
     /// The loaded library with identity `identity`, if there is one.
@@ -1335,6 +1372,12 @@ impl<S: Strategy> Cx<S> {
         // A panic in the VM itself leaves the same state as an error would,
         // so the next call starts clean instead of resuming dead frames.
         self.finish_run();
+        // A library whose body the run left unfinished, by failing or by
+        // escaping it, is not left registered half set up (#70).
+        for identity in std::mem::take(&mut self.instantiating) {
+            self.libraries.remove(&identity);
+            self.abandoned.insert(identity);
+        }
         if let Some(panic) = state.panic {
             std::panic::resume_unwind(panic);
         }
