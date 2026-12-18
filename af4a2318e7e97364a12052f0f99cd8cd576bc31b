@@ -55,6 +55,24 @@
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     },
     {
+      "unresolved": false,
+      "key": {
+        "uuid": "c457cbb0_88d45294",
+        "filename": ".claude/skills/gerrit-review/SKILL.md",
+        "patchSetId": 1
+      },
+      "lineNbr": 73,
+      "author": {
+        "id": 1004381
+      },
+      "writtenOn": "2026-12-18T00:42:44Z",
+      "side": 1,
+      "message": "Done in patch set 3: BLIND and the answer prompt in vali-review.js now name AGENTS.md alongside the skill, workflow and scripts.",
+      "parentUuid": "928baaf1_0a018344",
+      "revId": "af4a2318e7e97364a12052f0f99cd8cd576bc31b",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
       "unresolved": true,
       "key": {
         "uuid": "c7987456_814e609c",
@@ -105,6 +123,24 @@
       "side": 1,
       "message": "Reopening: this still applies, as the reply above says. I resolved it by mistake.",
       "parentUuid": "df196013_b339bb47",
+      "revId": "af4a2318e7e97364a12052f0f99cd8cd576bc31b",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "45c79a53_43b2fa4a",
+        "filename": ".claude/skills/gerrit-review/scripts/review.sh",
+        "patchSetId": 1
+      },
+      "lineNbr": 0,
+      "author": {
+        "id": 1004381
+      },
+      "writtenOn": "2026-12-18T00:42:44Z",
+      "side": 1,
+      "message": "Added .claude/skills/gerrit-review/tests/check.sh in patch set 3: 27 cases, the review format\u0027s shapes and every bypass from this change, including those it fixes.",
+      "parentUuid": "b7feb4f5_f4424db6",
       "revId": "af4a2318e7e97364a12052f0f99cd8cd576bc31b",
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     },
@@ -163,6 +199,24 @@
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     },
     {
+      "unresolved": false,
+      "key": {
+        "uuid": "08a4e8bc_3be63fa7",
+        "filename": ".claude/skills/gerrit-review/scripts/review.sh",
+        "patchSetId": 1
+      },
+      "lineNbr": 206,
+      "author": {
+        "id": 1004381
+      },
+      "writtenOn": "2026-12-18T00:42:44Z",
+      "side": 1,
+      "message": "Done in patch set 3: check now requires a Checked section, so a verdict-only summary fails; prose before the verdict stays allowed for re-reviews.",
+      "parentUuid": "63c3a5e1_bc7cbada",
+      "revId": "af4a2318e7e97364a12052f0f99cd8cd576bc31b",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
       "unresolved": true,
       "key": {
         "uuid": "c81a9d9e_3f487261",
@@ -213,6 +267,24 @@
       "side": 1,
       "message": "Reopening: this still applies, as the reply above says. I resolved it by mistake.",
       "parentUuid": "af985414_fd2750b8",
+      "revId": "af4a2318e7e97364a12052f0f99cd8cd576bc31b",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "8d66886c_c91dc526",
+        "filename": ".claude/skills/gerrit-review/scripts/review.sh",
+        "patchSetId": 1
+      },
+      "lineNbr": 208,
+      "author": {
+        "id": 1004381
+      },
+      "writtenOn": "2026-12-18T00:42:44Z",
+      "side": 1,
+      "message": "Done in patch set 3: check trims each line, CR included, before matching, rejects `#` headings, and rejects a section name with text after it on its line; all five cases, plus `**Blocking** - ...`, now fail, and tests/check.sh covers them.",
+      "parentUuid": "5169aa55_b8a36b7b",
       "revId": "af4a2318e7e97364a12052f0f99cd8cd576bc31b",
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     },
