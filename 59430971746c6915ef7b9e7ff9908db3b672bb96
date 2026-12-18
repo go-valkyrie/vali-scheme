@@ -1,0 +1,38 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "8ee0bae0_11f7ad32",
+        "filename": "crates/vali-runtime/src/instantiating.rs",
+        "patchSetId": 1
+      },
+      "lineNbr": 129,
+      "author": {
+        "id": 1040172
+      },
+      "writtenOn": "2026-12-18T17:14:49Z",
+      "side": 1,
+      "message": "Likely bug, by reading: marks are compared by account, and sibling futures in one call share it, so one future can link a library another future is still instantiating. ADR 0027 #9 (59e140b) says libraries are marked by task, not by call, so preemption never shows a task a half-instantiated library.",
+      "revId": "59430971746c6915ef7b9e7ff9908db3b672bb96",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "1d63b17f_756ff8e7",
+        "filename": "crates/vali-runtime/src/instantiating.rs",
+        "patchSetId": 1
+      },
+      "lineNbr": 146,
+      "author": {
+        "id": 1040172
+      },
+      "writtenOn": "2026-12-18T17:14:49Z",
+      "side": 1,
+      "message": "Likely bug (fairly confident, by reading): the waiter keeps the `Arc\u003cClosed\u003e` of the parked run as it was when it asked. If the instantiating run is resumed and pauses again, parking makes a new `Arc\u003cClosed\u003e`, and the waiter still watches the old one, so if the call is then dropped the waiter isn\u0027t woken and waits until something else settles the library.",
+      "revId": "59430971746c6915ef7b9e7ff9908db3b672bb96",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    }
+  ]
+}
