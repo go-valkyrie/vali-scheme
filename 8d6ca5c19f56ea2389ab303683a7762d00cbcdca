@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "142a91af_21850db7",
+        "filename": ".claude/skills/gerrit-review/scripts/review.sh",
+        "patchSetId": 2
+      },
+      "lineNbr": 203,
+      "author": {
+        "id": 1040172
+      },
+      "writtenOn": "2026-12-18T00:32:05Z",
+      "side": 1,
+      "message": "Not blocking: now that the review job is gone, nothing makes the `review.sh`, skill and workflow a review runs main\u0027s, so this comment\u0027s premise holds only when someone runs the review from a checkout of main.\n\nWhat shows it: since 0fc552a the review runs only by hand. Run it in a checkout that holds the change, as an author reviewing their own work would, and `review.sh`, SKILL.md and `.claude/workflows/vali-review.js` are all the change\u0027s. The answer step then reads the change\u0027s skill as main\u0027s, which is the path the commit message describes. SKILL.md\u0027s \"the working tree is `main`, not the change\" and the answer prompt\u0027s \"main\u0027s skill as the working tree has it\" (`.claude/workflows/vali-review.js:219`) rest on the same premise, and nothing checks it. With 8d6ca5c checked out, `git diff --quiet 0fc552a -- .claude/skills/gerrit-review .claude/workflows/vali-review.js AGENTS.md` fails; on main it passes. It isn\u0027t blocking: the gap predates this change, and dropping the job is what opened it, but this change is where a check fits.\n\nFix: have `review.sh init`, after it fetches `REV`, refuse when the review\u0027s own files differ from main\u0027s:\n\n```sh\ngit fetch -q \"$repo_url\" main\ngit diff --quiet FETCH_HEAD -- .claude/skills/gerrit-review .claude/workflows/vali-review.js AGENTS.md ||\n  die \"this checkout\u0027s review skill, workflow or AGENTS.md differ from main\u0027s: review from a checkout of main\"\n```",
+      "revId": "8d6ca5c19f56ea2389ab303683a7762d00cbcdca",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    }
+  ]
+}
