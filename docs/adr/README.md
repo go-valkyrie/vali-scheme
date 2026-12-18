@@ -43,5 +43,6 @@ Each record states one decision about Vali's design: the context that forced it,
 | [0025](0025-weak-references-and-ephemerons.md) | Weak references and ephemerons | Proposed |
 | [0026](0026-async-integration.md) | Async integration | Accepted, partly built |
 | [0027](0027-tasks-and-srfi-18.md) | Tasks and SRFI 18 threads | Accepted, partly built |
+| [0028](0028-embedding-api.md) | The embedding API | Accepted, not built |
 
 0003 stays a proposal: all five strategy variants stay built and tested until the optimising compiler's ownership inference can be measured too.
