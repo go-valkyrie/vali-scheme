@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "5a1cf44e_953e2cd3",
+        "filename": "crates/vali-runtime/src/isolate.rs",
+        "patchSetId": 1
+      },
+      "lineNbr": 167,
+      "author": {
+        "id": 1040172
+      },
+      "writtenOn": "2026-12-18T17:15:03Z",
+      "side": 1,
+      "message": "The runtime is only recorded here, when the `Cx` becomes an isolate. A native library linked into a bare `Cx` beforehand isn\u0027t checked, so linking on a bare `Cx` and then `Isolate::from(cx)` bypasses the check. Check the libraries already linked when the runtime is set here.",
+      "revId": "5b9f8c254480915f2ed548721ef07c4afeaa1288",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    }
+  ]
+}
