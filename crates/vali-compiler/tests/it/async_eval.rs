@@ -44,8 +44,16 @@ const PROBING: &str = "(define-library (test probing)
     (define x (list (probe slow) (probe absent)))
     (define (probed-value) x)))";
 
-/// Serves `(test slow)`, which includes `two.scm`, and `(test probing)`,
-/// each after a pause,
+/// A library whose body takes a while: a call with little fuel pauses in
+/// it, the library registered and instantiating.
+const SPIN: &str = "(define-library (test spin)
+  (import (scheme base))
+  (export spun)
+  (begin (define (spin n) (let loop ((i 0)) (if (< i n) (loop (+ i 1)) i)))
+         (define spun (spin 5000))))";
+
+/// Serves `(test slow)`, which includes `two.scm`, `(test spin)` and
+/// `(test probing)`, each after a pause,
 /// counting the loads it was asked for.
 #[derive(Default)]
 struct Slow {
@@ -58,17 +66,18 @@ impl AsyncLoader for Slow {
         name: &LibraryName,
         _importer: Option<&Identity>,
     ) -> impl Future<Output = Result<Option<Source>, LoadError>> + Send {
-        let name = name.to_string();
-        if name == "(test slow)" {
+        let found = match name.to_string().as_str() {
+            "(test slow)" => Some(("test:slow", SLOW)),
+            "(test spin)" => Some(("test:spin", SPIN)),
+            "(test probing)" => Some(("test:probing", PROBING)),
+            _ => None,
+        };
+        if found.is_some() {
             self.loads.fetch_add(1, Ordering::Relaxed);
         }
         async move {
             yield_once().await;
-            Ok(match name.as_str() {
-                "(test slow)" => Some(Source::scheme(Identity::new("test:slow"), SLOW)),
-                "(test probing)" => Some(Source::scheme(Identity::new("test:probing"), PROBING)),
-                _ => None,
-            })
+            Ok(found.map(|(identity, text)| Source::scheme(Identity::new(identity), text)))
         }
     }
 
@@ -89,6 +98,7 @@ impl AsyncLoader for Slow {
 const PROGRAM: &str = "(import (scheme base) (scheme eval) (vali async))
 (define (slow) (eval '(slow-value) (environment '(scheme base) '(test slow))))
 (define (failing) (eval (quote (fail)) (environment (quote (scheme base)) (quote (test slow)))))
+(define (spun) (eval (quote spun) (environment (quote (scheme base)) (quote (test spin)))))
 (define (both)
   (await-all (future slow) (future slow)))
 (define (probing)
@@ -106,6 +116,14 @@ const PROGRAM: &str = "(import (scheme base) (scheme eval) (vali async))
 
 /// An isolate with `PROGRAM` loaded, with `Slow` for `eval`.
 fn isolate(loader: Arc<Slow>) -> (Isolate<PreciseHeadered>, vali_runtime::ModuleId) {
+    isolate_with(loader, false)
+}
+
+/// As `isolate`, metered if `metered`.
+fn isolate_with(
+    loader: Arc<Slow>,
+    metered: bool,
+) -> (Isolate<PreciseHeadered>, vali_runtime::ModuleId) {
     struct Nothing;
     impl Loader for Nothing {
         fn load(&self, _: &LibraryName, _: Option<&Identity>) -> Result<Option<Source>, LoadError> {
@@ -114,7 +132,10 @@ fn isolate(loader: Arc<Slow>) -> (Isolate<PreciseHeadered>, vali_runtime::Module
     }
     let program = vali_compiler::compile_program(PROGRAM, &Identity::new("host"), &Nothing)
         .unwrap_or_else(|e| panic!("{}", e.message));
-    let isolate = Isolate::<PreciseHeadered>::new(&HeapConfig::default());
+    let isolate = Isolate::<PreciseHeadered>::new(&HeapConfig {
+        metered,
+        ..Default::default()
+    });
     let id = isolate
         .with(|cx| {
             cx.install_primitives()?;
@@ -224,4 +245,76 @@ fn a_fetched_library_keeps_its_locations() {
         (&*position.source, position.line, position.column),
         ("test:slow", 5, 24)
     );
+}
+
+type Call = vali_runtime::Call<vali_runtime::Smol, Handle>;
+
+/// Whether a waker was woken.
+#[derive(Default)]
+struct Flag(std::sync::atomic::AtomicBool);
+
+impl std::task::Wake for Flag {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Starts `spun` with little fuel, so it pauses in `(test spin)`'s body
+/// with the library instantiating, then starts it again in another call,
+/// which waits for the library: it does not link to a library whose
+/// variables are not set yet. Gives the first call and the second, polled
+/// once, and whether the second was woken.
+fn paused_instantiating(
+    isolate: &Isolate<PreciseHeadered>,
+    id: vali_runtime::ModuleId,
+) -> (Call, std::pin::Pin<Box<Call>>, Arc<Flag>) {
+    let spun: Handle = isolate
+        .with(|cx| Ok(cx.variable(id, "spun").unwrap()))
+        .unwrap();
+    let callable = isolate.callable(&spun);
+    let options = vali_runtime::CallOptions {
+        fuel: Some(3000),
+        ..Default::default()
+    };
+    let first = match pollster::block_on(callable.call_with([], options)) {
+        Err(Stopped::OutOfFuel(call)) => call,
+        other => panic!("{other:?}"),
+    };
+    let mut second = Box::pin(callable.call([]));
+    let flag = Arc::new(Flag::default());
+    let waker = std::task::Waker::from(Arc::clone(&flag));
+    let polled = second
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(&waker));
+    assert!(polled.is_pending(), "{polled:?}");
+    assert!(!flag.0.load(Ordering::Acquire));
+    (first, second, flag)
+}
+
+/// A library another call is instantiating is linked to once its body
+/// returns, run once.
+#[test]
+fn a_call_waits_for_a_library_another_instantiates() {
+    let loader = Arc::new(Slow::default());
+    let (isolate, id) = isolate_with(Arc::clone(&loader), true);
+    let (mut first, second, flag) = paused_instantiating(&isolate, id);
+    first.add_fuel(1_000_000);
+    let value = pollster::block_on(first).unwrap();
+    assert_eq!(isolate.with(|cx| cx.write_string(&value)).unwrap(), "5000");
+    assert!(flag.0.load(Ordering::Acquire), "the waiting call was woken");
+    let value = pollster::block_on(second).unwrap();
+    assert_eq!(isolate.with(|cx| cx.write_string(&value)).unwrap(), "5000");
+    // One instance: the waiting call linked to it, not loading its own.
+    assert_eq!(isolate.with(|cx| Ok(cx.paused_runs())).unwrap(), 0);
+}
+
+/// A library whose call is dropped while instantiating it is loaded
+/// afresh by the call waiting for it.
+#[test]
+fn a_waiting_call_loads_an_abandoned_library_afresh() {
+    let (isolate, id) = isolate_with(Arc::new(Slow::default()), true);
+    let (first, second, _) = paused_instantiating(&isolate, id);
+    drop(first);
+    let value = pollster::block_on(second).unwrap();
+    assert_eq!(isolate.with(|cx| cx.write_string(&value)).unwrap(), "5000");
 }
