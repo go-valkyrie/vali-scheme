@@ -246,3 +246,84 @@ fn the_repl_uses_the_engine() {
     assert_eq!(shown, ["4"]);
     assert_eq!(out.text(), "3");
 }
+
+/// `(host later)`: `later` answers its argument after one pending poll,
+/// and `ok?` says whether the host has set `OK`.
+fn later_library(ok: std::sync::Arc<std::sync::atomic::AtomicBool>) -> NativeLibrary {
+    NativeLibrary::new(&["host", "later"])
+        .function("later", |x: i64| {
+            vali::bridge::Answer::later(async move {
+                let mut yielded = false;
+                std::future::poll_fn(|task| {
+                    if yielded {
+                        std::task::Poll::Ready(x)
+                    } else {
+                        yielded = true;
+                        task.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                })
+                .await
+            })
+        })
+        .function("ok?", move || ok.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// `(app slow)`: a library whose body awaits a bridge and spins, so it
+/// can pause, and fails unless the host says it may go on.
+const SLOW: &str = "
+(define-library (app slow)
+  (import (scheme base) (host later))
+  (export value)
+  (begin
+    (define value (later 21))
+    (let loop ((i 0)) (if (< i 20000) (loop (+ i 1))))
+    (unless (ok?) (error \"not yet\"))))";
+
+/// A library's body runs in the program's call: it may await an async
+/// bridge, it spends the call's fuel, and one that fails is not kept, so
+/// the next program loads it afresh (ADR 0028 #6).
+#[test]
+fn library_bodies_run_in_the_call() {
+    let ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let engine = Engine::builder()
+        .loader(
+            Libraries::new()
+                .native(later_library(ok.clone()))
+                .scheme("(app slow)", SLOW),
+        )
+        .metered()
+        .build();
+    let isolate = engine.isolate().unwrap();
+    let source = "(import (scheme base) (app slow)) (* value 2)";
+
+    // It fails: nothing of it is kept.
+    let error = pollster::block_on(isolate.run(engine.compile(source).unwrap()).unwrap())
+        .map(|_| ())
+        .unwrap_err();
+    assert!(error.to_string().contains("not yet"), "{error}");
+
+    // Allowed to go on, it is loaded and run again, out of fuel on the way.
+    ok.store(true, std::sync::atomic::Ordering::SeqCst);
+    let options = CallOptions {
+        fuel: Some(5_000),
+        ..CallOptions::default()
+    };
+    let mut call = isolate
+        .run_with(engine.compile(source).unwrap(), options)
+        .unwrap();
+    let mut refuels = 0;
+    let value = loop {
+        match pollster::block_on(call) {
+            Ok(value) => break value,
+            Err(Stopped::OutOfFuel(mut more)) => {
+                refuels += 1;
+                more.add_fuel(5_000);
+                call = more;
+            }
+            Err(Stopped::Failed(e)) => panic!("{e}"),
+        }
+    };
+    assert!(refuels >= 2, "{refuels}");
+    assert_eq!(isolate.with(|cx| cx.write_string(&value)).unwrap(), "42");
+}
