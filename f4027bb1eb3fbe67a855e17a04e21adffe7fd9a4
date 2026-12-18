@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "350d0361_42bd60c0",
+        "filename": "crates/vali-runtime/src/call.rs",
+        "patchSetId": 1
+      },
+      "lineNbr": 72,
+      "author": {
+        "id": 1040172
+      },
+      "writtenOn": "2026-12-18T17:14:51Z",
+      "side": 1,
+      "message": "Likely bug, by reading: `Box\u003cdyn FnOnce + Send\u003e` is not `Sync`, so `Call` and `Stopped` stop being `Sync` once they hold one. That breaks `?` into `anyhow::Error` or `Box\u003cdyn Error + Send + Sync\u003e` for `Stopped`. `+ Send + Sync` on the box (or a `SyncWrapper`-style cell) would keep it.",
+      "revId": "f4027bb1eb3fbe67a855e17a04e21adffe7fd9a4",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    }
+  ]
+}
