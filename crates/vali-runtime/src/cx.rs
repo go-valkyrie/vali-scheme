@@ -58,6 +58,14 @@ pub struct Cx<S: Strategy> {
     /// Libraries unregistered because their bodies never returned, which
     /// the next `eval` that imports them loads afresh.
     pub(crate) abandoned: std::collections::HashSet<Box<str>>,
+    /// The identity of each library by the name a program imported it
+    /// under, its parts as `library_key` writes them, so a host names a
+    /// library as its source does (ADR 0026 #5).
+    pub(crate) library_names: HashMap<Vec<Box<str>>, Box<str>>,
+    /// What each library exports, by identity and external name, as the
+    /// compiler saw it: renames and re-exports resolved, and none of the
+    /// private variables its macros reach (ADR 0026 #5).
+    pub(crate) interfaces: HashMap<Box<str>, HashMap<Box<str>, crate::vm::Exported>>,
     /// Where the next constant of a module goes (ADR 0020).
     pub(crate) pool: crate::pool::Pool,
     /// Interned symbols.
@@ -218,6 +226,8 @@ impl<S: Strategy> Cx<S> {
             extra_features: Vec::new(),
             libraries: HashMap::new(),
             abandoned: Default::default(),
+            library_names: HashMap::new(),
+            interfaces: HashMap::new(),
             pool: Default::default(),
             symbols: HashMap::new(),
             keywords: HashMap::new(),

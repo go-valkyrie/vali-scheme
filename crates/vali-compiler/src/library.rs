@@ -61,6 +61,20 @@ pub(crate) fn parse_name(text: &str) -> Option<LibraryName> {
     }
 }
 
+impl LibraryName {
+    /// Its parts as text, numbers written as numbers: what
+    /// `Cx::name_library` takes.
+    pub fn parts(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .map(|part| match part {
+                NamePart::Symbol(s) => s.clone(),
+                NamePart::Number(n) => n.to_string(),
+            })
+            .collect()
+    }
+}
+
 impl fmt::Display for LibraryName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("(")?;

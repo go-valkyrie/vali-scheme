@@ -277,3 +277,278 @@ fn calls_run_on_tokio() {
     assert_eq!(results, expected);
     assert_eq!(isolate.with(|cx| Ok(cx.paused_runs())).unwrap(), 0);
 }
+
+/// Serves `(app handlers)`, `(app v 2)` and `(app later)`.
+struct Served;
+
+impl Loader for Served {
+    fn load(
+        &self,
+        name: &LibraryName,
+        _importer: Option<&Identity>,
+    ) -> Result<Option<Source>, LoadError> {
+        let text = match name.to_string().as_str() {
+            "(app handlers)" => {
+                "(define-library (app handlers)
+                   (import (scheme base))
+                   (export greet add answer count variadic spin twice
+                           (rename inner-total total))
+                   (begin
+                     (define (helper x) (* 2 x))
+                     (define-syntax twice (syntax-rules () ((_ x) (helper x))))
+                     (define (greet name) (string-append \"hello, \" name))
+                     (define (add a b) (+ a b))
+                     (define (inner-total xs) (apply + xs))
+                     (define (answer) 42)
+                     (define count 0)
+                     (define (variadic . xs) (length xs))
+                     (define (spin n) (let loop ((i 0)) (if (< i n) (loop (+ i 1)) i)))))"
+            }
+            "(app v 2)" => {
+                "(define-library (app v 2)
+                   (import (scheme base))
+                   (export version)
+                   (begin (define (version) 2)))"
+            }
+            "(app later)" => {
+                "(define-library (app later)
+                   (import (scheme base))
+                   (export later)
+                   (begin (define (later) 'later)))"
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(Source::scheme(
+            Identity::new(&format!("served:{name}")),
+            text,
+        )))
+    }
+}
+
+/// A metered isolate with a program importing `(app handlers)` and `(app v
+/// 2)` loaded and run, whose `eval` can fetch `(app later)`.
+fn served() -> (Isolate<DeferredHeadered>, vali_runtime::ModuleId) {
+    let source = "(import (scheme base) (scheme eval) (app handlers) (app v 2))
+                  (define (load-later) (eval '(later) (environment '(app later))))";
+    let program = compile_program(source, &Identity::new("served"), &Served)
+        .unwrap_or_else(|e| panic!("{}", e.message));
+    let isolate = Isolate::<DeferredHeadered>::new(&HeapConfig {
+        metered: true,
+        ..Default::default()
+    });
+    let (id, body) = isolate
+        .with(|cx| {
+            cx.install_primitives()?;
+            let id = vali_compiler::load_with(cx, program, std::sync::Arc::new(Served))?;
+            Ok((id, cx.module_body(id)?))
+        })
+        .unwrap();
+    block_on(isolate.callable(&body).call([])).unwrap();
+    (isolate, id)
+}
+
+/// A host names a library as a program imports it, and an export by the
+/// name the library exports it under (ADR 0026 #5).
+#[test]
+fn a_host_calls_a_library_export_by_name() {
+    let (isolate, _) = served();
+    let add = isolate.callable_named(&["app", "handlers"], "add").unwrap();
+    assert_eq!(fixnum(&block_on(add.call([int(2), int(3)])).unwrap()), 5);
+    // A number in a name is a number, as it is to the compiler.
+    let version = isolate
+        .callable_named(&["app", "v", "02"], "version")
+        .unwrap();
+    assert_eq!(fixnum(&block_on(version.call([])).unwrap()), 2);
+    // An export renamed is found by its exported name only.
+    assert!(
+        isolate
+            .callable_named(&["app", "handlers"], "total")
+            .is_ok()
+    );
+    let errors = [
+        (
+            &["app", "handlers"][..],
+            "inner-total",
+            "does not export inner-total",
+        ),
+        (
+            &["app", "handlers"][..],
+            "count",
+            "count, which library (app handlers) exports, is not a procedure",
+        ),
+        (
+            &["app", "missing"][..],
+            "add",
+            "no library (app missing) is loaded",
+        ),
+    ];
+    // A primitive (scheme base) exports, and a re-export, are found.
+    let car = isolate
+        .function::<(Vec<i64>,), i64>(&["scheme", "base"], "car")
+        .unwrap();
+    assert_eq!(block_on(car.call((vec![7, 8],))).unwrap(), 7);
+    let errors = errors.into_iter().chain([
+        (
+            &["scheme", "base"][..],
+            "when",
+            "when, which library (scheme base) exports, is syntax, not a procedure",
+        ),
+        (
+            &["app", "handlers"][..],
+            "twice",
+            "is syntax, not a procedure",
+        ),
+        // A private procedure an exported macro uses stays private.
+        (&["app", "handlers"][..], "helper", "does not export helper"),
+    ]);
+    for (library, name, message) in errors {
+        let error = isolate.callable_named(library, name).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+    }
+}
+
+/// Serves `(app h)`, one of two versions of it.
+struct Versions(u32);
+
+impl Loader for Versions {
+    fn load(
+        &self,
+        name: &LibraryName,
+        _importer: Option<&Identity>,
+    ) -> Result<Option<Source>, LoadError> {
+        let (exports, other) = match self.0 {
+            1 => ("handle other", 2),
+            _ => ("(rename other handle)", 3),
+        };
+        Ok((name.to_string() == "(app h)").then(|| {
+            Source::scheme(
+                Identity::new("served:app/h"),
+                format!(
+                    "(define-library (app h) (import (scheme base)) (export {exports})
+                       (begin (define (handle) 1) (define (other) {other})))"
+                ),
+            )
+        }))
+    }
+}
+
+/// A program refused because a library it imports is loaded already,
+/// compiled differently, leaves the host's names for that library's
+/// exports as they were.
+#[test]
+fn a_refused_load_keeps_the_names_of_what_is_loaded() {
+    let isolate = Isolate::<DeferredHeadered>::new(&HeapConfig::default());
+    let load = |version| {
+        let program = compile_program(
+            "(import (scheme base) (app h))",
+            &Identity::new("versions"),
+            &Versions(version),
+        )
+        .unwrap_or_else(|e| panic!("{}", e.message));
+        isolate.with(|cx| {
+            cx.install_primitives()?;
+            vali_compiler::load(cx, program).map(|_| ())
+        })
+    };
+    load(1).unwrap();
+    let error = load(2).unwrap_err();
+    assert!(
+        error.to_string().contains("compiled differently"),
+        "{error}"
+    );
+    for (name, value) in [("handle", 1), ("other", 2)] {
+        let f = isolate.function::<(), i64>(&["app", "h"], name).unwrap();
+        assert_eq!(block_on(f.call(())).unwrap(), value, "{name}");
+    }
+}
+
+/// A `SchemeFn` converts its arguments and result, so a host makes no
+/// handles; its arity is checked when it is made.
+#[test]
+fn a_scheme_fn_converts_its_arguments_and_result() {
+    let (isolate, _) = served();
+    let add = isolate
+        .function::<(i64, i64), i64>(&["app", "handlers"], "add")
+        .unwrap();
+    assert_eq!(block_on(add.call((40, 2))).unwrap(), 42);
+    let greet = isolate
+        .function::<(String,), String>(&["app", "handlers"], "greet")
+        .unwrap();
+    assert_eq!(
+        block_on(greet.call(("vali".to_owned(),))).unwrap(),
+        "hello, vali"
+    );
+    let total = isolate
+        .function::<(Vec<i64>,), i64>(&["app", "handlers"], "total")
+        .unwrap();
+    assert_eq!(block_on(total.call((vec![1, 2, 3, 4],))).unwrap(), 10);
+    let answer = isolate
+        .function::<(), u8>(&["app", "handlers"], "answer")
+        .unwrap();
+    assert_eq!(block_on(answer.call(())).unwrap(), 42);
+    // Called for what it does: any result will do.
+    let ignored = isolate
+        .function::<(), ()>(&["app", "handlers"], "answer")
+        .unwrap();
+    block_on(ignored.call(())).unwrap();
+    let variadic = isolate
+        .function::<(i64, bool, char), i64>(&["app", "handlers"], "variadic")
+        .unwrap();
+    assert_eq!(block_on(variadic.call((1, true, 'x'))).unwrap(), 3);
+
+    let wrong = isolate.function::<(i64,), i64>(&["app", "handlers"], "add");
+    assert_eq!(
+        wrong.unwrap_err().to_string(),
+        "add does not take 1 argument"
+    );
+    let mistyped = isolate
+        .function::<(String,), i64>(&["app", "handlers"], "greet")
+        .unwrap();
+    match block_on(mistyped.call(("vali".to_owned(),))) {
+        Err(Stopped::Failed(e)) => assert_eq!(
+            e.to_string(),
+            "the result: expected an exact integer that fits in i64, got \"hello, vali\""
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A typed call handed back out of fuel stays typed when it is resumed.
+#[test]
+fn a_typed_call_resumes_typed() {
+    let (isolate, _) = served();
+    let spin = isolate
+        .function::<(i64,), i64>(&["app", "handlers"], "spin")
+        .unwrap();
+    let mut call = spin.call_with((5000,), with_fuel(1000));
+    let mut handed = 0;
+    let n: i64 = loop {
+        match block_on(call) {
+            Ok(n) => break n,
+            Err(Stopped::OutOfFuel(back)) => {
+                handed += 1;
+                call = back;
+                call.add_fuel(1000);
+            }
+            Err(Stopped::Failed(e)) => panic!("{e}"),
+        }
+    };
+    assert_eq!(n, 5000);
+    // About 5,002 units: a pause past each 1,000.
+    assert_eq!(handed, 5);
+}
+
+/// A library `eval` loads is named too, once loaded.
+#[test]
+fn a_library_eval_loads_is_named() {
+    let (isolate, id) = served();
+    assert!(isolate.callable_named(&["app", "later"], "later").is_err());
+    let load_later = procedure(&isolate, id, "load-later");
+    block_on(load_later.call([])).unwrap();
+    let later = isolate
+        .function::<(), String>(&["app", "later"], "later")
+        .unwrap();
+    // A symbol is not a string: the conversion says so.
+    let error = Error::from(block_on(later.call(())).unwrap_err());
+    assert!(error.to_string().contains("got later"), "{error}");
+}

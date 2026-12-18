@@ -733,6 +733,92 @@ impl<S: Strategy> Cx<S> {
         self.libraries.get(identity).copied()
     }
 
+    /// Records that the library with identity `identity` is the one a
+    /// program imports as `name`, its parts as written: `["app",
+    /// "handlers"]` for `(app handlers)`. The compiler does this as it
+    /// loads a program's libraries, and `eval` as it loads its own (ADR
+    /// 0026 #5).
+    pub fn name_library(&mut self, name: &[impl AsRef<str>], identity: &str) {
+        self.library_names
+            .insert(library_key(name), identity.into());
+    }
+
+    /// The identity of the library a program imported as `name`, if one
+    /// did.
+    pub fn library_named(&self, name: &[&str]) -> Option<&str> {
+        self.library_names
+            .get(&library_key(name))
+            .map(|identity| &**identity)
+    }
+
+    /// Records what the library `identity` exports: each external name,
+    /// and what it is. The compiler does this as it loads a library, so a
+    /// host reaches exports by the names the library gives them.
+    pub fn set_interface(
+        &mut self,
+        identity: &str,
+        exports: impl IntoIterator<Item = (String, Exported)>,
+    ) {
+        let exports = exports
+            .into_iter()
+            .map(|(name, exported)| (name.into_boxed_str(), exported))
+            .collect();
+        self.interfaces.insert(identity.into(), exports);
+    }
+
+    /// The procedure the library imported as `name` exports as `export`:
+    /// an error if no loaded library has that name, it does not export
+    /// `export`, or what it exports is not a procedure (ADR 0026 #5).
+    pub fn exported_procedure(&mut self, name: &[&str], export: &str) -> Result<Handle, Error> {
+        let key = library_key(name);
+        let library = format!("({})", key.join(" "));
+        let not_exported = || Error::scheme(format!("library {library} does not export {export}"));
+        let identity = self
+            .library_names
+            .get(&key)
+            .ok_or_else(|| Error::scheme(format!("no library {library} is loaded")))?;
+        let exported = self
+            .interfaces
+            .get(identity)
+            .and_then(|exports| exports.get(export))
+            .ok_or_else(not_exported)?
+            .clone();
+        let value = match exported {
+            Exported::Variable { library, name } => {
+                let cell = self.exported(&library, &name).map_err(|_| not_exported())?;
+                // SAFETY: cells belong to this isolate and hold valid values.
+                unsafe { *cell.0 }
+            }
+            Exported::Primitive(name) => {
+                let cell = self.primitives.get(&*name).ok_or_else(not_exported)?;
+                // SAFETY: primitive cells hold valid values.
+                unsafe { *cell.get() }
+            }
+            Exported::Syntax => {
+                return Err(Error::scheme(format!(
+                    "{export}, which library {library} exports, is syntax, not a procedure"
+                )));
+            }
+        };
+        if value.tag() != Tag::Closure {
+            return Err(Error::scheme(format!(
+                "{export}, which library {library} exports, is not a procedure"
+            )));
+        }
+        // SAFETY: a valid value, held in a cell.
+        Ok(unsafe { self.root(value) })
+    }
+
+    /// Whether the procedure `procedure` accepts `argc` arguments: an error
+    /// if it is not a procedure. A `case-lambda` procedure takes any number
+    /// here, and chooses a clause, or fails, when it is called.
+    pub fn accepts(&self, procedure: &Handle, argc: usize) -> Result<bool, Error> {
+        let value = self.get(procedure)?;
+        // SAFETY: a valid value, held by the handle.
+        let code = unsafe { self.procedure_code(value) }?;
+        Ok(code.arity.accepts(argc))
+    }
+
     /// Whether the loaded module `id` was loaded from `module`: the same
     /// code, constants and debug information. A loaded module keeps only
     /// what runs, so this compares digests (`Module::fingerprint`); a module
@@ -3669,4 +3755,33 @@ impl Handle {
             expected: "an exact integer",
         })
     }
+}
+
+/// How a library name is keyed: written as its source writes it, with a
+/// part that is a number written as one, so `["srfi", "01"]` and `["srfi",
+/// "1"]` are the same library, as they are to the compiler.
+fn library_key(name: &[impl AsRef<str>]) -> Vec<Box<str>> {
+    name.iter()
+        .map(|part| match part.as_ref().parse::<u64>() {
+            Ok(n) => n.to_string().into(),
+            Err(_) => part.as_ref().into(),
+        })
+        .collect()
+}
+
+/// What a library exports under a name (`Cx::set_interface`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Exported {
+    /// A variable: the library that defines it, by identity, which may be
+    /// another the library re-exports, and its name there.
+    Variable {
+        /// The identity of the library that defines it.
+        library: Box<str>,
+        /// Its name in that library.
+        name: Box<str>,
+    },
+    /// A standard procedure implemented in Rust, by its name.
+    Primitive(Box<str>),
+    /// A macro or a core form.
+    Syntax,
 }

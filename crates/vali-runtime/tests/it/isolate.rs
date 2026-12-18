@@ -48,6 +48,18 @@ fn an_isolate_is_shared_between_threads() {
     }
 }
 
+/// A `Call` and `Stopped` are `Sync`, so a host's `?` turns a `Stopped`
+/// into `anyhow::Error` or a `Box<dyn Error + Send + Sync>` (ADR 0026 #2).
+#[test]
+fn a_stopped_call_is_a_send_sync_error() {
+    fn error<T: std::error::Error + Send + Sync + 'static>() {}
+    fn shared<T: Send + Sync>() {}
+    error::<Stopped>();
+    error::<Stopped<vali_runtime::Smol, i64>>();
+    shared::<vali_runtime::Call>();
+    shared::<vali_runtime::Call<vali_runtime::Smol, String>>();
+}
+
 /// Entering the isolate again on the thread already inside it is refused,
 /// not a deadlock.
 #[test]
