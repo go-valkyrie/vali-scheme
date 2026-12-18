@@ -24,6 +24,7 @@ mod pattern;
 mod phase;
 pub mod prebuilt;
 mod repl;
+mod run;
 
 pub use cache::{Cache, CacheReport, CacheStats};
 #[doc(hidden)]
@@ -32,6 +33,7 @@ pub use library::{LibraryName, NamePart};
 pub use loader::{AsyncLoader, Identity, LoadError, Loader, Source};
 pub use loaders::{Chain, Directory, Libraries};
 pub use repl::Repl;
+pub use run::prepare_run;
 /// Why source text does not compile (ADR 0028 #4).
 pub use vali_syntax::Diagnostic;
 
@@ -83,7 +85,7 @@ pub struct Program {
     /// What each library exports, by external name, which [`load`] gives
     /// the isolate, so a host calls exports by the names libraries give
     /// them.
-    pub interfaces: Vec<(Identity, Vec<(String, vali_runtime::Exported)>)>,
+    pub interfaces: Interfaces,
     /// The program's body.
     pub body: Module,
     /// What syntax objects at run time need, if the program or a library
@@ -667,9 +669,84 @@ pub(crate) fn merge_syntax_data<S: vali_runtime::Strategy>(
 
 fn load_inner<S: vali_runtime::Strategy>(
     cx: &mut vali_runtime::Cx<S>,
-    mut program: Program,
+    program: Program,
     loader: Option<Arc<dyn eval::EvalLoader>>,
 ) -> Result<vali_runtime::ModuleId, vali_runtime::Error> {
+    let Linked {
+        libraries,
+        body,
+        names,
+    } = link(cx, program, loader)?;
+    names.record(cx, &libraries)?;
+    for (identity, module) in libraries {
+        // The isolate has it already, as `record` checked.
+        if cx.library(identity.as_str()).is_some() {
+            continue;
+        }
+        let id = cx.load_converted(module)?;
+        cx.run(id)?;
+        cx.register_library(identity.as_str(), id);
+    }
+    cx.load(body)
+}
+
+/// What each library exports, by identity and external name.
+type Interfaces = Vec<(Identity, Vec<(String, vali_runtime::Exported)>)>;
+
+/// What a program leaves to load once `link` has set the isolate up.
+pub(crate) struct Linked {
+    /// Its libraries, each after those it imports.
+    pub(crate) libraries: Vec<(Identity, Converted)>,
+    pub(crate) body: Module,
+    pub(crate) names: Names,
+}
+
+/// The names a program imports its libraries by, and what they export,
+/// which the host reaches them through (ADR 0026 #5).
+pub(crate) struct Names {
+    names: Vec<(LibraryName, Identity)>,
+    interfaces: Interfaces,
+}
+
+impl Names {
+    /// Records them in `cx`, just before `libraries`, the program's, are
+    /// loaded. A library the isolate has must be the one the program was
+    /// compiled against: linking to another of the same name would be
+    /// wrong silently. If one is not, this fails with nothing recorded, so
+    /// the names keep meaning the libraries that are loaded.
+    pub(crate) fn record<S: vali_runtime::Strategy>(
+        self,
+        cx: &mut vali_runtime::Cx<S>,
+        libraries: &[(Identity, Converted)],
+    ) -> Result<(), vali_runtime::Error> {
+        for (identity, module) in libraries {
+            if let Some(id) = cx.library(identity.as_str())
+                && !cx.is_loaded_from(id, module)
+            {
+                return Err(vali_runtime::Error::scheme(format!(
+                    "library {identity} is already loaded, compiled differently: \
+                     this program was compiled against another version of it"
+                )));
+            }
+        }
+        for (name, identity) in &self.names {
+            cx.name_library(&name.parts(), identity.as_str());
+        }
+        for (identity, exports) in self.interfaces {
+            cx.set_interface(identity.as_str(), exports);
+        }
+        Ok(())
+    }
+}
+
+/// Gives `cx` what `program` needs besides its libraries' modules and its
+/// body: its evaluator, syntax data and native libraries. Returns what is
+/// left to load.
+pub(crate) fn link<S: vali_runtime::Strategy>(
+    cx: &mut vali_runtime::Cx<S>,
+    mut program: Program,
+    loader: Option<Arc<dyn eval::EvalLoader>>,
+) -> Result<Linked, vali_runtime::Error> {
     phase::install(cx)?;
     if let Some(Evaluator(mut evaluator)) = program.evaluator.take() {
         evaluator.loader = loader;
@@ -681,35 +758,14 @@ fn load_inner<S: vali_runtime::Strategy>(
     for (identity, library) in program.natives {
         cx.register_native_library(identity.as_str(), library);
     }
-    // A library the isolate has must be the one this was compiled against:
-    // linking to another of the same name would be wrong silently. If one is
-    // not, this fails before it records any name, so the names keep meaning
-    // the libraries that are loaded.
-    for (identity, module) in &program.libraries {
-        if let Some(id) = cx.library(identity.as_str())
-            && !cx.is_loaded_from(id, module)
-        {
-            return Err(vali_runtime::Error::scheme(format!(
-                "library {identity} is already loaded, compiled differently: \
-                 this program was compiled against another version of it"
-            )));
-        }
-    }
-    for (name, identity) in &program.library_names {
-        cx.name_library(&name.parts(), identity.as_str());
-    }
-    for (identity, exports) in program.interfaces {
-        cx.set_interface(identity.as_str(), exports);
-    }
-    for (identity, module) in program.libraries {
-        if cx.library(identity.as_str()).is_some() {
-            continue;
-        }
-        let id = cx.load_converted(module)?;
-        cx.run(id)?;
-        cx.register_library(identity.as_str(), id);
-    }
-    cx.load(program.body)
+    Ok(Linked {
+        libraries: program.libraries,
+        body: program.body,
+        names: Names {
+            names: program.library_names,
+            interfaces: program.interfaces,
+        },
+    })
 }
 
 /// Compiles `library`, or loads it from its prebuilt artifact if it is one

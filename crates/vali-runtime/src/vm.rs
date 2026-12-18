@@ -782,10 +782,23 @@ impl<S: Strategy> Cx<S> {
         let key = library_key(name);
         let library = format!("({})", key.join(" "));
         let not_exported = || Error::scheme(format!("library {library} does not export {export}"));
-        let identity = self
-            .library_names
-            .get(&key)
-            .ok_or_else(|| Error::scheme(format!("no library {library} is loaded")))?;
+        let not_loaded = || Error::scheme(format!("no library {library} is loaded"));
+        let identity = self.library_names.get(&key).ok_or_else(not_loaded)?;
+        // One abandoned, its body never having returned, is not loaded.
+        if !self.libraries.contains_key(&**identity) {
+            return Err(not_loaded());
+        }
+        // A library a paused run is instantiating is visible only to its
+        // task, and the host is in none (ADR 0026 #29): its exports may
+        // not be defined yet, or hold what the body sets later.
+        let half_built = |identity: &str| {
+            self.instantiating
+                .contains_key(identity)
+                .then(|| Error::scheme(format!("library {library} is still being instantiated")))
+        };
+        if let Some(e) = half_built(identity) {
+            return Err(e);
+        }
         let exported = self
             .interfaces
             .get(identity)
@@ -793,8 +806,16 @@ impl<S: Strategy> Cx<S> {
             .ok_or_else(not_exported)?
             .clone();
         let value = match exported {
-            Exported::Variable { library, name } => {
-                let cell = self.exported(&library, &name).map_err(|_| not_exported())?;
+            Exported::Variable {
+                library: defining,
+                name,
+            } => {
+                // A variable export: the library defining it, which a
+                // re-export names, must be done too.
+                if let Some(e) = half_built(&defining) {
+                    return Err(e);
+                }
+                let cell = self.exported(&defining, &name)?;
                 // SAFETY: cells belong to this isolate and hold valid values.
                 unsafe { *cell.0 }
             }
