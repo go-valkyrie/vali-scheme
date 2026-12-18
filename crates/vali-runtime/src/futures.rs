@@ -19,6 +19,7 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::{Context as TaskContext, Poll, Waker};
 
@@ -55,6 +56,7 @@ pub fn library() -> Arc<NativeLibrary> {
                 })
                 .function("%future-cell-cancel!", future_cancel)
                 .function("%drive", drive)
+                .function("%spawn", spawn)
                 .function("%yield", || Answer::later(YieldOnce(false))),
         )
     }))
@@ -427,6 +429,130 @@ impl Drop for Driving {
         if let Some(current) = &self.current {
             current.lock().awaits.clear();
         }
+    }
+}
+
+/// `(%spawn cell runner)`: starts the future whose cell is `cell` at once,
+/// as a call in this one's context running `runner`, for the root call to
+/// run as its own run waits (ADR 0027 #1 and #2). It runs whether or not
+/// anything awaits it, until it settles or the call ends.
+fn spawn(context: CallContext, cell: CellRef, runner: Handle) -> Result<i64, Error> {
+    if !owned(&cell.0, &context) {
+        return Ok(FOREIGN);
+    }
+    {
+        let mut state = cell.0.lock();
+        if !matches!(state.status, Status::Unstarted) {
+            return Err(Error::scheme("spawn: the future has started already"));
+        }
+        state.status = Status::Running;
+    }
+    let call = Callable::<Inline>::new(Arc::clone(&context.drive), runner).call_in(&context, []);
+    context.account.spawned().push(Spawned {
+        cell: cell.0,
+        call: Some(call),
+        wake: Arc::new(TaskWake {
+            ready: AtomicBool::new(true),
+            root: Mutex::new(None),
+        }),
+    });
+    Ok(0)
+}
+
+/// A task `spawn` started: its future's cell, its call, and the waker that
+/// marks it ready to run.
+pub(crate) struct Spawned {
+    cell: Arc<Cell>,
+    call: Option<Call<Inline>>,
+    wake: Arc<TaskWake>,
+}
+
+impl Spawned {
+    /// Drops its run, settling its future as cancelled.
+    pub(crate) fn cancel(mut self) {
+        self.call = None;
+        self.cell.settle(Status::Cancelled);
+    }
+}
+
+/// A spawned task's waker: it marks the task ready and wakes the root
+/// call, which runs the tasks marked.
+struct TaskWake {
+    ready: AtomicBool,
+    root: Mutex<Option<Waker>>,
+}
+
+impl std::task::Wake for TaskWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.ready.store(true, Ordering::Release);
+        let root = self.root.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(root) = root {
+            root.wake();
+        }
+    }
+}
+
+/// Runs each task spawned in `account` that is ready, until it pauses,
+/// settling those that end: what the root call does while its own run
+/// waits. `Err` if one failed with an error no handler sees, an exit or a
+/// poisoned isolate, which ends the call. Tasks spawned meanwhile, and
+/// any still ready, are run at the root's next poll, which this asks for.
+pub(crate) fn poll_spawned(account: &Account, task: &mut TaskContext<'_>) -> Result<(), Error> {
+    // Taken out, so a task that spawns adds to the account, not to this.
+    let tasks = std::mem::take(&mut *account.spawned());
+    let mut kept = Vec::with_capacity(tasks.len());
+    let mut failed = None;
+    for mut spawned in tasks {
+        if failed.is_some() {
+            kept.push(spawned);
+            continue;
+        }
+        *spawned.wake.root.lock().unwrap_or_else(|e| e.into_inner()) = Some(task.waker().clone());
+        let waker = Waker::from(Arc::clone(&spawned.wake));
+        {
+            let mut state = spawned.cell.lock();
+            if state.cancel {
+                drop(state);
+                spawned.cancel();
+                continue;
+            }
+            state.driver = Some(waker.clone());
+        }
+        if !spawned.wake.ready.swap(false, Ordering::AcqRel) {
+            kept.push(spawned);
+            continue;
+        }
+        let call = spawned.call.as_mut().expect("run until it settles");
+        match Pin::new(call).poll(&mut TaskContext::from_waker(&waker)) {
+            Poll::Pending => kept.push(spawned),
+            Poll::Ready(Ok(_)) => {
+                spawned.call = None;
+                spawned.cell.settle(Status::Settled);
+            }
+            Poll::Ready(Err(stopped)) => {
+                spawned.call = None;
+                let error = match stopped {
+                    Stopped::Failed(e) => e,
+                    stopped => Error::from(stopped),
+                };
+                spawned.cell.settle(Status::Failed(error.clone()));
+                failed = Some(error);
+            }
+        }
+    }
+    let mut spawned = account.spawned();
+    let added = std::mem::replace(&mut *spawned, kept);
+    spawned.extend(added);
+    if spawned.iter().any(|t| t.wake.ready.load(Ordering::Acquire)) {
+        task.waker().wake_by_ref();
+    }
+    match failed {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
 }
 

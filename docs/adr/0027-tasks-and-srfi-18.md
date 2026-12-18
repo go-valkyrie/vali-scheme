@@ -1,6 +1,6 @@
 # 0027. Tasks and SRFI 18 threads
 
-- **Status:** Accepted, not built
+- **Status:** Accepted, partly built (#1 to #3)
 - **Date:** 2026-12-17
 - **Related:** 0004 (frames and continuations), 0008 (threading model), 0009 (capabilities), 0023 (resource limits), 0026 (async integration)
 
@@ -31,6 +31,8 @@ SRFI 18, read for this record:
 1. **Spawned tasks run in a scheduler in the call's poll.** The call keeps a run queue of its tasks, and its poll runs them, each until it pauses, blocks or uses its slice, polling the bridge futures of awaiting tasks with wakers of their own; it returns `Pending` when no task can run. `R::spawn` stays what bridges use for work outside the isolate.
 2. **`(spawn thunk)` starts a task and returns a future,** of the same kind as `(future thunk)`, which `await`, `await-all` and `await-any` take as they are. SRFI 18 is Scheme over it: a thread is a record holding its thunk, name, specific field and future; `make-thread` makes one unstarted, `thread-start!` spawns it, and `thread-join!` awaits it.
 3. **A call's other tasks are cancelled when its own task returns or fails,** as SRFI 18 ends every thread with the primordial one, and as a dropped call's are (0026 #23): no `dynamic-wind` after-thunk runs, and the mutexes they own become abandoned. A program that wants them finished joins them.
+
+   *As built:* the account keeps the chain's spawned tasks, each a call made in the root's context with a waker of its own that marks it ready. While the root call's own run waits, its poll runs each ready task once, until it pauses, in the order they were spawned; a task that ends settles its future. A task that runs out of fuel waits, as any call in the root's context does, and the root stops for the host to refuel it. An error no handler sees in a spawned task, an exit or a poisoned isolate, ends the call. Closing the account, as the root returns, fails or is dropped, cancels the tasks left.
 4. **When every task of a call is blocked and none waits on Rust, a deadlock condition is raised in the call's own task,** where a `guard` can recover. Tasks blocked on a mutex, a condition variable or a join count as blocked; one waiting on a bridge's future or a timer does not. A call whose own task has returned has no tasks left (#3).
 5. **A task's slice is 1,024 units, counted only while another task is ready,** about 20 µs at the calibrated unit (0026 #8), and `CallOptions` gains `slice: Option<u64>`. The slice is one more deadline of the fuel counter (0026 #12), so the VM's checks do not change, and a call with one ready task runs as it did. `thread-yield!` is `(yield)` within the call: the next ready task runs, and the poll returns only if none is.
 6. **A spawned task inherits as SRFI 18 says:** the creator's parameterization, an empty `dynamic-wind` stack, and the initial exception handler. What it does not catch ends it and is kept on its future: `await` re-raises it as it is, as for a lazy future; `thread-join!` raises an `uncaught-exception` with it as the reason, or a `terminated-thread-exception` for a task `thread-terminate!` ended.
