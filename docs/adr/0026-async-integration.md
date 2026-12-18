@@ -21,7 +21,7 @@ Precedent: Wasmtime's `call_async` cancels on drop and yields every so many unit
 
 ### Shape
 
-1. **Two steps.** Step one is the runtime-generic isolate, async bridges, one way into Scheme that gives a `Call`, pausing at async bridges and at fuel, and `(vali async)` futures. Step two adds eager `spawn`, preemption between tasks and SRFI 18 (item 33). **Not built yet:** step two, which [ADR 0027](0027-tasks-and-srfi-18.md) settles. Built: the `Smol` and `Tokio` runtimes, the shared isolate, `Callable`, `callable_named` and `SchemeFn`, `Call` with its options, fuel and poll budget, `Stopped`, cancelling on drop, async bridges with `Answer` and `Resume`, and `CallContext` with `call_in`. `Cx::call` and `Cx::run`, synchronous, stay public for now, for the tests and the expander's transformers (item 17); a host reaches Scheme through a `Call`, and `with` takes a closure returning a `Result`, which it passes on.
+1. **Two steps.** Step one is the runtime-generic isolate, async bridges, one way into Scheme that gives a `Call`, pausing at async bridges and at fuel, and `(vali async)` futures. Step two adds eager `spawn`, preemption between tasks and SRFI 18 (item 33). [ADR 0027](0027-tasks-and-srfi-18.md) settles step two, and says what of it is built. Built: the `Smol` and `Tokio` runtimes, the shared isolate, `Callable`, `callable_named` and `SchemeFn`, `Call` with its options, fuel and poll budget, `Stopped`, cancelling on drop, async bridges with `Answer` and `Resume`, and `CallContext` with `call_in`. `Cx::call` and `Cx::run`, synchronous, stay public for now, for the tests and the expander's transformers (item 17); a host reaches Scheme through a `Call`, and `with` takes a closure returning a `Result`, which it passes on.
 
 ### The runtime
 
