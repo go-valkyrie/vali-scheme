@@ -62,6 +62,12 @@ pub(crate) fn parse_name(text: &str) -> Option<LibraryName> {
 }
 
 impl LibraryName {
+    /// The library name `text` spells, `(app main)` or `(srfi 1)`, or
+    /// `None` if it spells none.
+    pub fn parse(text: &str) -> Option<LibraryName> {
+        parse_name(text)
+    }
+
     /// Its parts as text, numbers written as numbers: what
     /// `Cx::name_library` takes.
     pub fn parts(&self) -> Vec<String> {

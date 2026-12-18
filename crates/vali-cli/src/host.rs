@@ -8,13 +8,12 @@
 //! capability not granted leaves Vali's own version of its library, whose
 //! operations raise a condition naming what is missing.
 
-use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use vali::bridge::NativeLibrary;
-use vali::load::{Identity, LibraryName, LoadError, Loader, NamePart, Source};
+use vali::load::{Directory, Identity, LibraryName, LoadError, Loader, Source};
 use vali::ports::Port;
 
 /// Which paths a file capability reaches.
@@ -314,14 +313,12 @@ const SCHEME_TIME: &str = "
 /// What `vali` serves a program: libraries from a search path, and the
 /// capabilities granted.
 pub struct Host {
-    path: Vec<PathBuf>,
+    /// The libraries on the search path.
+    libraries: Directory,
     file: Arc<NativeLibrary>,
     process: Arc<NativeLibrary>,
     clock: Arc<NativeLibrary>,
     grants: Grants,
-    /// For each library or program served from a file: the file and the
-    /// directory its includes may read from.
-    served: Mutex<HashMap<Identity, (PathBuf, PathBuf)>>,
 }
 
 impl Host {
@@ -329,54 +326,18 @@ impl Host {
     /// programs see `command_line` as `(command-line)`.
     pub fn new(path: Vec<PathBuf>, grants: Grants, command_line: Vec<String>) -> Host {
         Host {
-            path,
+            libraries: Directory::search(path),
             file: Arc::new(file_library(&grants)),
             process: Arc::new(process_library(&grants, command_line)),
             clock: Arc::new(clock_library()),
             grants,
-            served: Mutex::new(HashMap::new()),
         }
     }
 
     /// Records that the program `identity` is the file `file`, so what it
     /// includes is read from beside it.
     pub fn serve_program(&self, identity: &Identity, file: &Path) {
-        let dir = file
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        if let (Ok(file), Ok(dir)) = (file.canonicalize(), dir.canonicalize()) {
-            self.served
-                .lock()
-                .expect("not poisoned")
-                .insert(identity.clone(), (file, dir));
-        }
-    }
-
-    /// The file `name` is, relative to a root of the search path, if
-    /// there is one: its path under the root, and the root.
-    fn find(&self, name: &LibraryName) -> Option<(String, PathBuf, PathBuf)> {
-        let mut relative = String::new();
-        for part in &name.0 {
-            let part = match part {
-                NamePart::Symbol(s) => s.clone(),
-                NamePart::Number(n) => n.to_string(),
-            };
-            // A name is not a way out of the root.
-            if part.is_empty() || part == "." || part == ".." || part.contains(['/', '\\', '\0']) {
-                return None;
-            }
-            if !relative.is_empty() {
-                relative.push('/');
-            }
-            relative.push_str(&part);
-        }
-        relative.push_str(".sld");
-        self.path.iter().find_map(|root| {
-            let file = root.join(&relative);
-            file.is_file()
-                .then(|| (relative.clone(), file, root.clone()))
-        })
+        self.libraries.serve_program(identity, file);
     }
 }
 
@@ -384,7 +345,7 @@ impl Loader for Host {
     fn load(
         &self,
         name: &LibraryName,
-        _importer: Option<&Identity>,
+        importer: Option<&Identity>,
     ) -> Result<Option<Source>, LoadError> {
         let is = |parts: &[&str]| *name == LibraryName::new(parts.iter().copied());
         let g = &self.grants;
@@ -424,45 +385,12 @@ impl Loader for Host {
         if served.is_some() {
             return Ok(served);
         }
-        let Some((relative, file, root)) = self.find(name) else {
-            return Ok(None);
-        };
-        let text = std::fs::read_to_string(&file).map_err(|e| LoadError {
-            message: format!("{}: {e}", file.display()),
-        })?;
-        // By the path under its root, never the machine's path (ADR 0009
-        // #2 and #11).
-        let identity = Identity::new(&relative);
-        if let (Ok(file), Ok(root)) = (file.canonicalize(), root.canonicalize()) {
-            self.served
-                .lock()
-                .expect("not poisoned")
-                .insert(identity.clone(), (file, root));
-        }
-        Ok(Some(Source::scheme(identity, text)))
+        self.libraries.load(name, importer)
     }
 
     /// Files beside the library or program that includes them, or below
-    /// its search path root: nothing else, `..` and links included, since
-    /// paths are compared once resolved (ADR 0009 #8).
+    /// its search path root (ADR 0009 #8).
     fn include(&self, path: &str, from: &Identity) -> Result<Option<String>, LoadError> {
-        let served = self.served.lock().expect("not poisoned");
-        let Some((file, root)) = served.get(from) else {
-            return Ok(None);
-        };
-        let Some(dir) = file.parent() else {
-            return Ok(None);
-        };
-        let Ok(resolved) = dir.join(path).canonicalize() else {
-            return Ok(None);
-        };
-        if !resolved.starts_with(root) {
-            return Ok(None);
-        }
-        std::fs::read_to_string(&resolved)
-            .map(Some)
-            .map_err(|e| LoadError {
-                message: format!("{}: {e}", resolved.display()),
-            })
+        self.libraries.include(path, from)
     }
 }
