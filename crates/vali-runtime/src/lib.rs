@@ -58,7 +58,9 @@ mod value;
 mod vm;
 
 pub use bridge::{CostArgs, NativeFunction, NativeLibrary, Obj};
-pub use call::{Call, CallContext, CallOptions, Callable, IntoArgs, SchemeFn, Stopped};
+pub use call::{
+    Call, CallContext, CallOptions, Callable, DEFAULT_SLICE, IntoArgs, SchemeFn, Stopped,
+};
 pub use code::{Code, ModuleId, NativeFn};
 pub use counters::Counters;
 pub use counting::{
