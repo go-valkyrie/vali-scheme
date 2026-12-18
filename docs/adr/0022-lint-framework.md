@@ -6,7 +6,7 @@
 
 ## Context
 
-The compiler has no way to say anything but "this failed". `CompileError` holds a message, a span and a location, and compiling returns either a module or one error. The reader reports `ParseError`s with spans, but those are errors too. Nothing in the compiler, the loader or the CLI carries a warning.
+The compiler has no way to say anything but "this failed". Its error, `Diagnostic` (ADR 0028 #4), holds a message, a span and a location, and compiling returns either a module or one error. The reader reports `ParseError`s with spans, but those are errors too. Nothing in the compiler, the loader or the CLI carries a warning.
 
 ADR 0021 needs a warning: a library tested the platform while it was expanded. More will follow, such as unused imports, or a macro that shadows a standard name. Each should not invent its own naming, its own way to silence it and its own place to appear. The planned language server (`vali-ide`) will show the same findings in an editor.
 

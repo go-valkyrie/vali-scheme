@@ -24,11 +24,11 @@ use vali_dist::{
 use vali_num::Number;
 use vali_syntax::{Datum, DatumKind, Sources, Span};
 
-use crate::CompileError;
+use crate::Diagnostic;
 use crate::ast::{Expr, Lambda, LambdaId, VarId, VarInfo};
 use crate::expand::{RED_ZONE, STACK_GROWTH};
 
-type Result<T> = std::result::Result<T, CompileError>;
+type Result<T> = std::result::Result<T, Diagnostic>;
 
 /// The most elements a call to `vector` builds inline; longer ones call
 /// the procedure.
@@ -37,15 +37,15 @@ const MAX_INLINE_VECTOR: usize = 8;
 /// A term field not filled yet.
 const HOLE: TermId = TermId(u32::MAX);
 
-fn error(message: impl Into<String>, span: Option<Span>) -> CompileError {
-    CompileError {
+fn error(message: impl Into<String>, span: Option<Span>) -> Diagnostic {
+    Diagnostic {
         message: message.into(),
         span,
         location: None,
     }
 }
 
-fn internal(message: impl Into<String>) -> CompileError {
+fn internal(message: impl Into<String>) -> Diagnostic {
     error(
         format!("internal error lowering to the IR: {}", message.into()),
         None,

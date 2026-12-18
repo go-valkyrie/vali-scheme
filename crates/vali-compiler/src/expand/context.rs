@@ -232,7 +232,7 @@ impl ContextState {
                     Phases::All,
                     Binding::Core(form),
                 )
-                .map_err(|_| CompileError {
+                .map_err(|_| Diagnostic {
                     message: format!("{name} is bound twice"),
                     span: None,
                     location: None,
@@ -403,7 +403,7 @@ impl Expander {
     pub(super) fn encode_syntax(&self, unit: usize, state: &ContextState) -> Result<Vec<u8>> {
         let fresh = self.pruned_export(unit, state)?;
         let identities: Vec<String> = self.units.iter().map(|u| u.identity.clone()).collect();
-        artifact::encode(&fresh, &identities, &self.sources).map_err(|message| CompileError {
+        artifact::encode(&fresh, &identities, &self.sources).map_err(|message| Diagnostic {
             message: format!("encoding a syntax export: {message}"),
             span: None,
             location: None,
