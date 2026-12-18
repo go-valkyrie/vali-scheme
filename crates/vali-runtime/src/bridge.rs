@@ -1024,18 +1024,10 @@ impl NativeFunction {
         self.expansion_safe
     }
 
-    /// Calls it with `args`, which the VM has checked against its arity.
-    /// A panic becomes an error naming the function.
+    /// Calls it with `args`, which the VM has checked against its arity. A
+    /// panic goes on unwinding, for the VM to poison the isolate with.
     pub(crate) fn invoke(&self, cx: &mut dyn Context, args: &[Value]) -> Result<Value, Error> {
-        match catch_unwind(AssertUnwindSafe(|| (self.call)(cx, args))) {
-            Ok(Ok(v)) => Ok(v),
-            Ok(Err(e)) => Err(named(&self.name, e)),
-            Err(panic) => Err(Error::scheme(format!(
-                "{}: panicked: {}",
-                self.name,
-                panic_message(&*panic)
-            ))),
-        }
+        (self.call)(cx, args).map_err(|e| named(&self.name, e))
     }
 }
 
