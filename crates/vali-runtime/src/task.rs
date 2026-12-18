@@ -66,6 +66,24 @@ pub(crate) struct Pending {
     /// For a run waiting on an async bridge's future, where its result goes
     /// (ADR 0026 #20); `None` for a run out of fuel.
     pub(crate) delivery: Option<Delivery>,
+    /// For a run that paused before a call into Rust it could not afford
+    /// (ADR 0026 #8), the call to make as it resumes.
+    pub(crate) retry: Option<Retry>,
+}
+
+/// A call into Rust a paused run makes as it resumes, paying its cost then,
+/// out of the fuel it resumes with, however much that is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Retry {
+    /// An ordinary call from the frame at `fp`, as `call base, argc` makes.
+    Call {
+        base: usize,
+        argc: usize,
+        resume: u64,
+    },
+    /// A tail call: the frame at `fp` holds the procedure in slot 0 and its
+    /// arguments after it.
+    TailCall { argc: usize },
 }
 
 /// Where the result of an async bridge's call goes when the run resumes.

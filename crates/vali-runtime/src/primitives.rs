@@ -214,7 +214,7 @@ fn eq<S: Strategy>(_cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Error> {
 /// `eqv?`: `eq?`, or numbers of the same exactness and value. Flonums
 /// compare by their bits, with every NaN alike, so `0.0` and `-0.0` differ
 /// (ADR 0007).
-fn eqv_values<S: Strategy>(cx: &Cx<S>, a: Value, b: Value) -> bool {
+pub(crate) fn eqv_values<S: Strategy>(cx: &Cx<S>, a: Value, b: Value) -> bool {
     if a == b {
         return true;
     }

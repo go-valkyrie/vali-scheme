@@ -152,6 +152,14 @@ pub trait Context {
     /// The runtime of the isolate the context is in, if it is in one.
     #[doc(hidden)]
     fn runtime(&self) -> Option<RuntimeId>;
+    /// The length of `v`, if it has one: a string's or bytevector's
+    /// bytes, a vector's or a list's elements, for [`CostArgs`].
+    ///
+    /// # Safety
+    ///
+    /// As `number`.
+    #[doc(hidden)]
+    unsafe fn length(&self, v: Value) -> Option<usize>;
 }
 
 /// Why a Rust object could not be borrowed.
@@ -306,6 +314,17 @@ impl<S: Strategy> Context for Cx<S> {
 
     fn runtime(&self) -> Option<RuntimeId> {
         self.runtime
+    }
+
+    unsafe fn length(&self, v: Value) -> Option<usize> {
+        if v.is_pair() || v == Value::EMPTY_LIST {
+            return Some(self.list_length(v, u64::MAX / crate::costs::WALKED));
+        }
+        let is = |t| self.is_other(v, t);
+        (is(vali_abi::TypeCode::Vector)
+            || v.tag() == vali_abi::Tag::String
+            || is(vali_abi::TypeCode::Bytevector))
+        .then(|| self.sequence_length(v))
     }
 }
 
@@ -996,6 +1015,47 @@ pub struct NativeFunction {
     call: Box<Call>,
     /// Its version, if its author marked it expansion-safe (ADR 0009 #15).
     expansion_safe: Option<u32>,
+    /// What a call costs beyond the base unit: a fixed cost, and one
+    /// computed from the arguments (ADR 0026 #8).
+    fixed_cost: u64,
+    cost_with: Option<Arc<CostWith>>,
+}
+
+/// A bridge's cost function.
+type CostWith = dyn Fn(&CostArgs<'_>) -> u64 + Send + Sync;
+
+/// A call's arguments, as a bridge's cost function sees them before the
+/// call runs (ADR 0026 #8): how many there are, and how large each is.
+pub struct CostArgs<'a> {
+    cx: &'a dyn Context,
+    args: &'a [Value],
+}
+
+impl fmt::Debug for CostArgs<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CostArgs")
+            .field("count", &self.args.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CostArgs<'_> {
+    /// How many arguments the call has.
+    pub fn count(&self) -> usize {
+        self.args.len()
+    }
+
+    /// The length of argument `i`, from 0, if it has one: a string's
+    /// bytes, a bytevector's, a vector's or a list's elements.
+    pub fn length(&self, i: usize) -> Option<usize> {
+        // SAFETY: the arguments are valid for the call.
+        self.args.get(i).and_then(|&v| unsafe { self.cx.length(v) })
+    }
+
+    /// Argument `i`, from 0, if it is an exact integer that fits in `i64`.
+    pub fn integer(&self, i: usize) -> Option<i64> {
+        self.args.get(i).and_then(|v| v.as_fixnum())
+    }
 }
 
 impl fmt::Debug for NativeFunction {
@@ -1022,6 +1082,15 @@ impl NativeFunction {
     /// Vali can see, so it may run at expansion time (ADR 0009 #16).
     pub fn expansion_safe(&self) -> Option<u32> {
         self.expansion_safe
+    }
+
+    /// What a call with `args` costs beyond the base unit.
+    pub(crate) fn cost(&self, cx: &dyn Context, args: &[Value]) -> u64 {
+        let computed = self
+            .cost_with
+            .as_ref()
+            .map_or(0, |f| f(&CostArgs { cx, args }));
+        self.fixed_cost.saturating_add(computed)
     }
 
     /// Calls it with `args`, which the VM has checked against its arity. A
@@ -1311,6 +1380,8 @@ pub(crate) fn native_function<S: Strategy>(
                 runtime: None,
                 call: Box::new(move |_, _| Err(Error::scheme(message.clone()))),
                 expansion_safe: None,
+                fixed_cost: 0,
+                cost_with: None,
             })
         }
     })
@@ -1418,7 +1489,46 @@ impl NativeLibrary {
             runtime,
             call,
             expansion_safe: None,
+            fixed_cost: 0,
+            cost_with: None,
         }));
+        self
+    }
+
+    /// Makes each call of the function added last cost `fuel` beyond the
+    /// base unit, in a metered isolate: what its work is worth, outside
+    /// Scheme (ADR 0026 #8). The time a future it defers to takes is the
+    /// host's; this is what Scheme pays.
+    pub fn cost(mut self, fuel: u64) -> NativeLibrary {
+        if let Some(last) = self.functions.last_mut() {
+            Arc::get_mut(last)
+                .expect("a library being built is not shared yet")
+                .fixed_cost = fuel;
+        }
+        self
+    }
+
+    /// Makes each call of the function added last cost, beyond the base
+    /// unit and any [`cost`](NativeLibrary::cost), what `f` computes from
+    /// its arguments before the call runs: by their lengths, say. A run
+    /// that cannot afford it pauses before the call.
+    ///
+    /// ```
+    /// use vali_runtime::NativeLibrary;
+    ///
+    /// let library = NativeLibrary::new(&["app", "text"])
+    ///     .function("checksum", |text: String| text.bytes().map(u64::from).sum::<u64>())
+    ///     .cost_with(|args| args.length(0).unwrap_or(0) as u64 / 64);
+    /// ```
+    pub fn cost_with(
+        mut self,
+        f: impl Fn(&CostArgs<'_>) -> u64 + Send + Sync + 'static,
+    ) -> NativeLibrary {
+        if let Some(last) = self.functions.last_mut() {
+            Arc::get_mut(last)
+                .expect("a library being built is not shared yet")
+                .cost_with = Some(Arc::new(f));
+        }
         self
     }
 

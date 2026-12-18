@@ -29,7 +29,7 @@ use crate::handle::{Error, Handle, SchemeError};
 use crate::page::OutOfMemory;
 use crate::stack::{SEGMENT_WORDS, Segment, View};
 use crate::strategy::Strategy;
-use crate::task::{Delivery, Parked, Paused, Pending, Run, Task};
+use crate::task::{Delivery, Parked, Paused, Pending, Retry, Run, Task};
 use crate::trampoline::{self, Link};
 use crate::value::Value;
 use std::ffi::c_void;
@@ -399,6 +399,9 @@ enum Next {
     Deliver(Delivery),
     /// The run pauses here, out of fuel.
     Pause,
+    /// The run resumes where it paused before a call into Rust it could
+    /// not afford, with that call (ADR 0026 #8).
+    Retry(Retry),
 }
 
 #[derive(Clone, Copy)]
@@ -1013,7 +1016,8 @@ impl<S: Strategy> Cx<S> {
         arity: Arity,
         f: NativeFn<S>,
     ) -> Result<(), Error> {
-        let code = Box::new(Code::native(name, arity, f));
+        let mut code = Box::new(Code::native(name, arity, f));
+        code.cost = crate::costs::primitive::<S>(name);
         let pointer = &*code as *const Code<S>;
         self.natives.push(code);
         let closure = self.closure_raw(pointer, &[])?;
@@ -2252,17 +2256,18 @@ impl<S: Strategy> Cx<S> {
     /// # Safety
     ///
     /// The slots must be inside the frame.
-    unsafe fn call_native(
+    /// Under `COUNTS`, the call is charged its cost first (ADR 0026 #8):
+    /// `None` if the run cannot afford it, which then pauses before it,
+    /// unless the host called it (`from_host`), where it is charged and
+    /// runs, as one the resumed run retries does.
+    unsafe fn call_native<const COUNTS: bool>(
         &mut self,
         code: &Code<S>,
         fp: *mut u64,
         first: usize,
         argc: usize,
-    ) -> Result<Value, Error> {
-        #[cfg(feature = "counters")]
-        {
-            self.counters.native_calls += 1;
-        }
+        from_host: bool,
+    ) -> Result<Option<Value>, Error> {
         if !code.arity.accepts(argc) {
             return Err(Error::scheme(format!(
                 "{}: wrong number of arguments: got {argc}",
@@ -2283,6 +2288,22 @@ impl<S: Strategy> Cx<S> {
                 &large
             }
         };
+        if COUNTS {
+            // A call that runs whatever it costs is charged in full; any
+            // other needs its cost known only up to what is left.
+            let must_run = std::mem::take(&mut self.retrying) || from_host;
+            let cost = self.rust_call_cost(code, args, must_run);
+            let used = self.fuel_used.saturating_add(cost);
+            if used > self.fuel_limit && !must_run {
+                std::hint::cold_path();
+                return Ok(None);
+            }
+            self.fuel_used = used;
+        }
+        #[cfg(feature = "counters")]
+        {
+            self.counters.native_calls += 1;
+        }
         // A tail call only stands for a result the procedure returns: one
         // left by a procedure that failed would hold values the next
         // collection may free, for the next Rust procedure to call.
@@ -2304,9 +2325,9 @@ impl<S: Strategy> Cx<S> {
             self.task.tail_call = None;
         }
         if self.deferred.is_some() {
-            return self.deferred_answer(code, result);
+            return self.deferred_answer(code, result).map(Some);
         }
-        result
+        result.map(Some)
     }
 
     /// What a call to a bridge that deferred its answer to a future gives:
@@ -2459,9 +2480,10 @@ impl<S: Strategy> Cx<S> {
         #[cfg(debug_assertions)]
         let mut running: *const Code<S> = std::ptr::null();
         let mut next = if let Some(paused) = pending {
-            match paused.delivery {
-                Some(delivery) => Next::Deliver(delivery),
-                None => Next::Resume,
+            match (paused.delivery, paused.retry) {
+                (Some(delivery), _) => Next::Deliver(delivery),
+                (None, Some(retry)) => Next::Retry(retry),
+                (None, None) => Next::Resume,
             }
         } else {
             Next::Call {
@@ -2612,6 +2634,7 @@ impl<S: Strategy> Cx<S> {
                             frame_slots,
                             top,
                             delivery: None,
+                            retry: None,
                         }));
                     }
                     Next::Deliver(delivery) => {
@@ -2658,6 +2681,32 @@ impl<S: Strategy> Cx<S> {
                             .expect("a paused frame's slot 0 holds its closure");
                         link_to!(fp, stub_of!(*fp.add(2), resumed));
                         switch_to!(resumed);
+                    }
+                    Next::Retry(retry) => {
+                        // The frame at `fp` makes the call again: a bytecode
+                        // function's for an ordinary call, the Rust
+                        // procedure's own for a tail call.
+                        let resumed = self
+                            .procedure_code(slot(fp, 0))
+                            .expect("a paused frame's slot 0 holds its closure");
+                        link_to!(fp, stub_of!(*fp.add(2), resumed));
+                        self.retrying = COUNTS;
+                        next = match retry {
+                            Retry::Call { base, argc, resume } => {
+                                switch_to!(resumed);
+                                Next::Call {
+                                    base,
+                                    argc,
+                                    resume,
+                                    direct: false,
+                                }
+                            }
+                            Retry::TailCall { argc } => Next::TailCall {
+                                argc,
+                                direct: false,
+                            },
+                        };
+                        continue;
                     }
                     Next::Underflow {
                         caller,
@@ -2918,9 +2967,33 @@ impl<S: Strategy> Cx<S> {
                                 debug_assert!(
                                     resume == ENTRY || resume & (CAPTURE | UNDERFLOW) == 0
                                 );
-                                // A debugger can stop in the Rust procedure.
-                                self.debug_at(fp, pc);
-                                let result = attempt!(self.call_native(callee, fp, base + 4, argc));
+                                // A debugger can stop in the Rust procedure,
+                                // once, not again as a paused run retries it.
+                                if !self.retrying {
+                                    self.debug_at(fp, pc);
+                                }
+                                let from_host = resume == ENTRY;
+                                let called = self.call_native::<COUNTS>(
+                                    callee,
+                                    fp,
+                                    base + 4,
+                                    argc,
+                                    from_host,
+                                );
+                                let Some(result) = attempt!(called) else {
+                                    // It costs more fuel than is left: pause
+                                    // before it, to make it as the run
+                                    // resumes (ADR 0026 #8).
+                                    return Ok(Ran::Paused(Pending {
+                                        fp,
+                                        pc,
+                                        limit,
+                                        frame_slots: frame_slots.max(base + 4 + argc),
+                                        top,
+                                        delivery: None,
+                                        retry: Some(Retry::Call { base, argc, resume }),
+                                    }));
+                                };
                                 if self.awaiting.is_some() {
                                     // An async bridge: pause until its
                                     // future gives the result (ADR 0026
@@ -2942,6 +3015,7 @@ impl<S: Strategy> Cx<S> {
                                         frame_slots,
                                         top,
                                         delivery: Some(delivery),
+                                        retry: None,
                                     }));
                                 }
                                 if let Some((procedure, args)) = self.task.tail_call.take() {
@@ -3173,8 +3247,23 @@ impl<S: Strategy> Cx<S> {
                                 continue;
                             }
                             Kind::Native(_) | Kind::Bridge(_) => {
-                                self.debug_at(fp, pc);
-                                let result = attempt!(self.call_native(callee, fp, 1, argc));
+                                if !self.retrying {
+                                    self.debug_at(fp, pc);
+                                }
+                                let called = self.call_native::<COUNTS>(callee, fp, 1, argc, false);
+                                let Some(result) = attempt!(called) else {
+                                    // As above: this frame, the procedure in
+                                    // slot 0, makes the call as it resumes.
+                                    return Ok(Ran::Paused(Pending {
+                                        fp,
+                                        pc,
+                                        limit,
+                                        frame_slots: frame_slots.max(1 + argc),
+                                        top,
+                                        delivery: None,
+                                        retry: Some(Retry::TailCall { argc }),
+                                    }));
+                                };
                                 if self.awaiting.is_some() {
                                     // An async bridge in tail position: its
                                     // result is this frame's return, so an
@@ -3190,6 +3279,7 @@ impl<S: Strategy> Cx<S> {
                                         frame_slots: 1,
                                         top,
                                         delivery: Some(Delivery::Return),
+                                        retry: None,
                                     }));
                                 }
                                 if let Some((procedure, args)) = self.task.tail_call.take() {
