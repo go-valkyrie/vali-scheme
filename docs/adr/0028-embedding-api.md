@@ -1,6 +1,6 @@
 # 0028. The embedding API
 
-- **Status:** Accepted, partly built (#2 to #6)
+- **Status:** Accepted, partly built (#2 to #7)
 - **Date:** 2026-12-18
 - **Related:** 0001 (artifacts and the cache), 0008 (threading model), 0009 (capabilities and loaders), 0014 (diagnostics), 0016 (bridges), 0026 (async integration)
 
@@ -47,7 +47,7 @@ None of this is wrong for the crate each piece lives in. It is what the facade i
 4. **One error.** `CompileError` moves to `vali-syntax` as `Diagnostic`, which `vali::diag` planned: a message, a span and a location, with `located` and the same `Display`, re-exported as `vali_compiler::Diagnostic` and `vali::diag::Diagnostic`. The runtime's `Error` gains `Compile(Box<Diagnostic>)`, boxed as `Scheme` is, and `From<Diagnostic>`, so hosts and bridges share one type, `Engine::compile` returns `Error`, and `?` works across compiling and running. The lint framework's diagnostics (ADR 0022 #4), with a lint name, a level, several spans and a fix, are this type grown, not another. `eval` still raises what does not compile as a Scheme error with its message.
 5. **The defaults need no annotation:** `Engine::new` and what it makes use the default strategy and runtime; `Engine::builder().strategy::<S>().runtime::<R>()` chooses others.
 6. **Running is a `Call`:** `isolate.run(program)` loads a program and gives the call that runs its body, as every other way into Scheme does (ADR 0026 #4), metered, able to pause and to await. `Cx::run` stays in `vali-runtime`, for tools and the test harness, out of the facade. Not built yet: the library bodies a program needs running in its call; they run as `run` returns, synchronously and unmetered, until loading is split.
-7. **Output goes to ports the engine is given,** a writer for output and one for errors, the process's own by default; a host that wants the text gives a buffer.
+7. **Output goes to ports the engine is given,** a writer for output and one for errors, the process's own by default; a host that wants the text gives a buffer. An output port can write through to any `Write` (`Port::output_writer`, which the file port now is), and `flush-output-port` flushes it; `Cx::set_console_output` and `set_console_error` make the console ports such ports. `Builder::output` and `error_output` take a function that makes a writer for each isolate, and `buffered_output` keeps the text in the isolate, for `Cx::take_output`. Each write reaches its writer under the isolate's lock. An isolate the runtime makes alone, outside an engine, still buffers.
 8. **Capabilities and import policies come in a later step,** designed on their own: the CLI's file, process and clock libraries move into `vali::cap`, granted on the engine or one isolate (ADR 0009 #5 to #7 and #20).
 
 The example becomes:
