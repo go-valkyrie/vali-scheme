@@ -283,7 +283,7 @@ case "$cmd" in
         else "" end' "$file")
     [ -z "$missing" ] || die "the answer needs $missing"
     echo "The answer is complete: vote $(jq '.codeReview' "$file"), $(jq '.comments | length' "$file") comments."
-    echo "Nothing more to do: there is no submit step. This file is the answer as it is."
+    echo "This file is the answer as it is. Post it with post.sh only if whoever asked for the review told you to."
     ;;
 
   "" | -h | --help | help)
