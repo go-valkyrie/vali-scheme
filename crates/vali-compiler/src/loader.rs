@@ -272,6 +272,7 @@ const STANDARD: &[(&[&str], &str)] = &[
     (&["scheme", "read"], include_str!("../lib/scheme/read.sld")),
     (&["scheme", "repl"], include_str!("../lib/scheme/repl.sld")),
     (&["scheme", "time"], include_str!("../lib/scheme/time.sld")),
+    (&["vali", "async"], include_str!("../lib/vali/async.sld")),
     (&["vali", "exit"], include_str!("../lib/vali/exit.sld")),
     (
         &["vali", "hash-nesting"],
@@ -358,7 +359,9 @@ pub(crate) fn srfi_features() -> Vec<String> {
 /// Whether `name` is one of Vali's own libraries.
 pub(crate) fn is_standard(name: &LibraryName) -> bool {
     library::is_builtin(name)
-        || *name == LibraryName::new(["vali", "ports"])
+        || NATIVE
+            .iter()
+            .any(|(parts, _, _)| *name == LibraryName::new(parts.iter().copied()))
         || STANDARD
             .iter()
             .any(|(parts, _)| *name == LibraryName::new(parts.iter().copied()))
@@ -381,14 +384,33 @@ fn is_host_served(name: &LibraryName) -> bool {
         .any(|parts| *name == LibraryName::new(parts.iter().copied()))
 }
 
+/// Vali's own native libraries: each one's name, identity and functions.
+#[allow(clippy::type_complexity)]
+const NATIVE: &[(
+    &[&str],
+    &str,
+    fn() -> std::sync::Arc<vali_runtime::NativeLibrary>,
+)] = &[
+    (
+        &["vali", "ports"],
+        "vali:vali/ports",
+        vali_runtime::ports::library,
+    ),
+    (
+        &["vali", "async", "primitives"],
+        "vali:vali/async/primitives",
+        vali_runtime::futures::library,
+    ),
+];
+
 /// The source of the standard library `name`, if it is one: Scheme
 /// source, or one of Vali's own native libraries.
 fn standard(name: &LibraryName) -> Option<Source> {
-    if *name == LibraryName::new(["vali", "ports"]) {
-        return Some(Source::native(
-            Identity::new("vali:vali/ports"),
-            vali_runtime::ports::library(),
-        ));
+    if let Some((_, identity, library)) = NATIVE
+        .iter()
+        .find(|(parts, _, _)| *name == LibraryName::new(parts.iter().copied()))
+    {
+        return Some(Source::native(Identity::new(identity), library()));
     }
     let (parts, text) = STANDARD
         .iter()
@@ -402,8 +424,8 @@ fn standard(name: &LibraryName) -> Option<Source> {
 /// The name of the standard library whose identity is `identity`, if it
 /// is one.
 fn standard_name(identity: &str) -> Option<LibraryName> {
-    if identity == "vali:vali/ports" {
-        return Some(LibraryName::new(["vali", "ports"]));
+    if let Some((parts, _, _)) = NATIVE.iter().find(|(_, id, _)| *id == identity) {
+        return Some(LibraryName::new(parts.iter().copied()));
     }
     let path = identity.strip_prefix("vali:")?;
     STANDARD

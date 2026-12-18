@@ -8,6 +8,7 @@ mod bridges;
 mod cache;
 mod calls;
 mod compile;
+mod futures;
 mod hostile;
 mod lazy;
 mod libraries;
