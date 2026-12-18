@@ -16,6 +16,24 @@
       "message": "Not blocking: the only new runtime test is hand-assembled bytecode under `NoCollection`, so nothing in the suite runs the case #69 is about: a loop the optimiser contified, compiled from Scheme, under a fuel limit.\n\n#69 asks for \"a test that a contified loop under a fuel limit ends with `OutOfFuel`, under every memory strategy and with `VALI_NO_OPT\u003d1` and `VALI_EAGER\u003d1`\". This test pins the VM\u0027s charge (101 \u003d one entry plus 100 jumps), and the validator test pins the backward-branch rule, but if the converter ever lowered a join point some other way (or the optimiser stopped contifying), no test here would notice. I ran it by hand from the change\u0027s tree, compiling with `compile_internal_program` and `vali_compiler::load` under a limit of 1,000,000:\n\n```\n(let loop () (loop))                      ; OutOfFuel, used 1000001, all 5 strategies\n(do ((i 0 (+ i 1))) (#f i))               ; same\n(letrec ((ev ...) (od ...)) (ev 1))       ; mutual, contified: same\n(let outer ... (let inner ...))           ; nested loops: same\n(let loop ((i 0)) (if (\u003d i 1000) i ...))  ; Ok 1000, fuel 1001 (1002 with VALI_NO_OPT)\n```\n\nand the same under `VALI_NO_OPT\u003d1` and `VALI_EAGER\u003d1`, so the behaviour is right today; it just isn\u0027t held by a test.\n\nFix: a `vali-compiler` `it` test that compiles `(let loop () (loop))`, sets a fuel limit and expects `Error::OutOfFuel` under each strategy, as `compile.rs`\u0027s `run` does; the `test-no-opt` and `test-eager` passes then cover the other two modes for free.",
       "revId": "0f3435af53162fb8906c085e10cd52c02cc9b0b2",
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "5e4347b0_839238fa",
+        "filename": "crates/vali-runtime/tests/it/vm.rs",
+        "patchSetId": 1
+      },
+      "lineNbr": 871,
+      "author": {
+        "id": 1040172
+      },
+      "writtenOn": "2026-12-18T17:17:22Z",
+      "side": 1,
+      "message": "Patch set 2 settles this: `compiled_loops_run_out_of_fuel` covers contified loops from Scheme under every strategy.",
+      "parentUuid": "a4ec95cf_12ff8fb6",
+      "revId": "0f3435af53162fb8906c085e10cd52c02cc9b0b2",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     }
   ]
 }
