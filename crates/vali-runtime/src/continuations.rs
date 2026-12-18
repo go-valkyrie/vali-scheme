@@ -46,6 +46,9 @@ pub(crate) struct Sealed {
     pub(crate) frames: usize,
     /// The continuation that holds its outermost frame's caller, or `#f`.
     pub(crate) parent: Value,
+    /// The task it was captured in, as [`Task::id`](crate::task::Task)
+    /// numbers it.
+    pub(crate) task: u64,
     /// The `%catch`es waiting when it was captured. A catch whose frame it
     /// owns has `#f` for its record, which stands for the continuation
     /// itself, so it never refers to itself.
@@ -226,6 +229,7 @@ impl<S: Strategy> Cx<S> {
             position,
             frames,
             parent,
+            task: self.task.id,
             catches,
         });
         let pointer = &*sealed as *const Sealed;
@@ -322,7 +326,42 @@ pub(crate) fn dynamic_table<S: Strategy>() -> Vec<(&'static str, Arity, NativeFn
         ),
         ("%set-raise-handler!", Arity::exactly(1), set_raise_handler),
         ("%exit", Arity::exactly(1), exit),
+        (
+            "%become-future-task!",
+            Arity::exactly(0),
+            become_future_task,
+        ),
+        ("%check-continuation-task", Arity::exactly(1), check_task),
     ]
+}
+
+/// `(%become-future-task!)`: marks the running task as a future's, with
+/// an id of its own, which `(vali async)` does as a future starts.
+fn become_future_task<S: Strategy>(cx: &mut Cx<S>, _: &[Value]) -> Result<Value, Error> {
+    cx.future_tasks += 1;
+    cx.task.id = cx.future_tasks;
+    Ok(Value::UNSPECIFIED)
+}
+
+/// `(%check-continuation-task k)`: refuses to go on if `k` was captured in
+/// another task than the running one, a future's or the call's, before
+/// anything unwinds (ADR 0026 #25).
+fn check_task<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Error> {
+    let Some(sealed) = Cx::<S>::sealed(args[0]) else {
+        return Ok(Value::UNSPECIFIED);
+    };
+    if sealed.task == cx.task.id {
+        return Ok(Value::UNSPECIFIED);
+    }
+    let task = |id: u64| match id {
+        0 => "the call's own task".to_owned(),
+        id => format!("future task {id}"),
+    };
+    Err(Error::scheme(format!(
+        "a continuation captured in {} cannot be invoked in {}",
+        task(sealed.task),
+        task(cx.task.id)
+    )))
 }
 
 /// `(%exit obj)`: ends the run, which no `%catch` stops, with the exit code
