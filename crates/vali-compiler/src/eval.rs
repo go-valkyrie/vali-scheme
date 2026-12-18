@@ -9,6 +9,13 @@
 //! newly loaded, then the code's own. `eval`, in Scheme, calls them in
 //! order, the last in tail position.
 //!
+//! Each new library is registered before its body runs, so the libraries
+//! after it can link to it, and marked instantiating until the body returns
+//! (ADR 0026 #29). One whose body never returns, because it failed or a
+//! continuation escaped it, is unregistered with every library after it, by
+//! `eval` or when the run ends, and the next `eval` that imports it loads a
+//! fresh instance of the module compiled for it.
+//!
 //! An environment is the import sets `environment` was given, checked when
 //! it is made. Environments are immutable, as R7RS defines them: a
 //! definition in evaluated code stays local to that evaluation.
@@ -68,8 +75,13 @@ impl RustObject for Environment {
 
 /// The procedures `(scheme eval)` is written over, which `(vali primitive)`
 /// exports.
-pub(crate) const EVAL_PROCEDURES: &[&str] =
-    &["%environment", "%eval-prepare", "%interaction-environment"];
+pub(crate) const EVAL_PROCEDURES: &[&str] = &[
+    "%environment",
+    "%eval-abandon",
+    "%eval-instantiated",
+    "%eval-prepare",
+    "%interaction-environment",
+];
 
 /// Binds the procedures `(scheme eval)` is written over in `cx`. They work
 /// once a program that imports `(scheme eval)` is loaded.
@@ -84,6 +96,8 @@ pub(crate) fn install<S: Strategy>(cx: &mut Cx<S>) -> Result<(), Error> {
         environment,
     )?;
     cx.define_primitive("%eval-prepare", Arity::exactly(2), eval_prepare)?;
+    cx.define_primitive("%eval-instantiated", Arity::exactly(1), eval_instantiated)?;
+    cx.define_primitive("%eval-abandon", Arity::exactly(1), eval_abandon)?;
     cx.define_primitive(
         "%interaction-environment",
         Arity::exactly(0),
@@ -120,10 +134,34 @@ fn environment<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Err
     cx.get(&environment)
 }
 
+/// The library identity `eval` passed back, a string.
+fn identity_arg<S: Strategy>(cx: &mut Cx<S>, arg: Value) -> Result<String, Error> {
+    // SAFETY: arguments are valid values.
+    let identity = unsafe { cx.root(arg) };
+    identity.string_value(cx)
+}
+
+/// `(%eval-instantiated identity)`: the body of the library `identity`,
+/// which `%eval-prepare` loaded, returned.
+fn eval_instantiated<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Error> {
+    let identity = identity_arg(cx, args[0])?;
+    cx.instantiated(&identity);
+    Ok(Value::UNSPECIFIED)
+}
+
+/// `(%eval-abandon identity)`: the body of the library `identity`, which
+/// `%eval-prepare` loaded, will not return, so it is unregistered unless it
+/// did.
+fn eval_abandon<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Error> {
+    let identity = identity_arg(cx, args[0])?;
+    cx.abandon_instantiating(&identity);
+    Ok(Value::UNSPECIFIED)
+}
+
 /// `(%eval-prepare expr environment)`: compiles and loads `expr` in
 /// `environment`, with any library it needs that is not loaded yet, and
-/// returns the thunks to call in order: each new library's body, then
-/// `expr`'s.
+/// returns what to call in order, as `(libraries . thunk)`: `libraries`
+/// lists each new library as `(identity . body)`, and `thunk` runs `expr`.
 fn eval_prepare<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Error> {
     // SAFETY: arguments are valid values.
     let expr = unsafe { cx.value_datum(args[0], nowhere()) }
@@ -141,13 +179,26 @@ fn eval_prepare<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Er
     let mut evaluator = data
         .downcast::<Evaluator>()
         .map_err(|_| Error::scheme("eval: the isolate's evaluator is not Vali's"))?;
-    let thunks = prepare(cx, &mut evaluator, expr, environment);
+    let mut libraries = Vec::new();
+    let thunk = prepare(cx, &mut evaluator, expr, environment, &mut libraries);
     cx.set_evaluator(Some(evaluator));
-    let mut list = Handle::empty_list();
-    for thunk in thunks?.iter().rev() {
-        list = cx.cons(thunk, &list)?;
+    let prepared = thunk.and_then(|thunk| {
+        let mut list = Handle::empty_list();
+        for (identity, body) in libraries.iter().rev() {
+            let identity = cx.string(identity)?;
+            let library = cx.cons(&identity, body)?;
+            list = cx.cons(&library, &list)?;
+        }
+        let prepared = cx.cons(&list, &thunk)?;
+        cx.get(&prepared)
+    });
+    if prepared.is_err() {
+        // No body will run: nothing may link to these libraries.
+        for (identity, _) in &libraries {
+            cx.abandon_instantiating(identity);
+        }
     }
-    cx.get(&list)
+    prepared
 }
 
 /// A loader to fetch with: the host's, or none.
@@ -184,7 +235,8 @@ fn prepare<S: Strategy>(
     evaluator: &mut Evaluator,
     expr: vali_syntax::Datum,
     environment: Environment,
-) -> Result<Vec<Handle>, Error> {
+    libraries: &mut Vec<(String, Handle)>,
+) -> Result<Handle, Error> {
     // Evaluated code has no source text, so spans would mean nothing.
     let compile_error = |e: crate::CompileError| Error::scheme(format!("eval: {}", e.message));
     let interactive = matches!(environment, Environment::Interaction);
@@ -238,7 +290,13 @@ fn prepare<S: Strategy>(
         &identity,
         &fetcher,
         &mut sources,
-        &|name| expander.has_library(name),
+        // A library whose body never returned is fetched again, to be
+        // loaded afresh.
+        &|name| {
+            expander
+                .library_identity(name)
+                .is_some_and(|identity| !cx.is_abandoned(identity))
+        },
         &loader::Available::new(),
     );
     expander.sources = sources;
@@ -254,13 +312,20 @@ fn prepare<S: Strategy>(
     for (name, i) in graph.by_name {
         names[i].push(name);
     }
-    let mut thunks = Vec::new();
     for (library, names) in graph.libraries.iter().zip(names) {
         let library_identity = library.identity.as_str();
         // A library compiled before keeps its unit, under any new names.
         if let Some(unit) = expander.unit_of(library_identity) {
             for name in names {
                 expander.name_unit(name, unit);
+            }
+            // One whose body never returned gets a fresh instance.
+            if cx.is_abandoned(library_identity)
+                && let Some(module) = expander.unit_module(unit)
+            {
+                let id = cx.load_converted(module)?;
+                cx.register_instantiating(library_identity, id);
+                libraries.push((library_identity.to_owned(), cx.module_body(id)?));
             }
             continue;
         }
@@ -274,8 +339,8 @@ fn prepare<S: Strategy>(
         let module = crate::compile_library(expander, library).map_err(compile_error)?;
         if cx.library(library_identity).is_none() {
             let id = cx.load_converted(module)?;
-            cx.register_library(library_identity, id);
-            thunks.push(cx.module_body(id)?);
+            cx.register_instantiating(library_identity, id);
+            libraries.push((library_identity.to_owned(), cx.module_body(id)?));
         }
     }
     // What compiling the code adds to the expander is dropped once it is
@@ -305,8 +370,7 @@ fn prepare<S: Strategy>(
     if interactive {
         evaluator.interaction = sets;
     }
-    thunks.push(thunk);
-    Ok(thunks)
+    Ok(thunk)
 }
 
 #[cfg(test)]

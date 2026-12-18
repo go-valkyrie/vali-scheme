@@ -55,6 +55,12 @@ pub struct Cx<S: Strategy> {
     pub(crate) extra_features: Vec<Box<str>>,
     /// Loaded libraries, by identity, which imports link to.
     pub(crate) libraries: HashMap<Box<str>, crate::code::ModuleId>,
+    /// Libraries `eval` registered whose bodies have not returned yet
+    /// (`Cx::register_instantiating`).
+    pub(crate) instantiating: Vec<Box<str>>,
+    /// Libraries unregistered because their bodies never returned, which
+    /// the next `eval` that imports them loads afresh.
+    pub(crate) abandoned: std::collections::HashSet<Box<str>>,
     /// Where the next constant of a module goes (ADR 0020).
     pub(crate) pool: crate::pool::Pool,
     /// Interned symbols.
@@ -197,6 +203,8 @@ impl<S: Strategy> Cx<S> {
             primitives_installed: false,
             extra_features: Vec::new(),
             libraries: HashMap::new(),
+            instantiating: Vec::new(),
+            abandoned: Default::default(),
             pool: Default::default(),
             symbols: HashMap::new(),
             keywords: HashMap::new(),

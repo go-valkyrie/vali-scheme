@@ -4,17 +4,39 @@
 ;;;
 ;;; A Rust procedure cannot run Scheme code, so %eval-prepare compiles and
 ;;; loads the code, with any library it needs that is not loaded yet, and
-;;; returns thunks: each new library's body, then the code's. eval calls
-;;; them in order, the last in tail position.
+;;; returns what to run: each new library's body, then the code's. eval
+;;; runs them in order, the code in tail position.
+;;;
+;;; Each new library is registered before its body runs. One whose body
+;;; does not return, and those after it, are unregistered, so nothing links
+;;; to a library whose variables were never set and a later eval loads it
+;;; afresh (ADR 0026 #29).
 
 (define-library (scheme eval)
-  (import (scheme base) (only (vali primitive) %environment %eval-prepare))
+  (import (scheme base)
+          (only (vali primitive)
+                %environment %eval-abandon %eval-instantiated %eval-prepare))
   (export eval environment)
   (begin
     (define (environment . sets) (apply %environment sets))
 
+    ;; Runs the bodies of `libraries`, each `(identity . body)`, in order.
+    (define (instantiate libraries)
+      (let ((left libraries))
+        (dynamic-wind
+          (lambda () #f)
+          (lambda ()
+            (let loop ()
+              (if (pair? left)
+                  (begin
+                    ((cdar left))
+                    (%eval-instantiated (caar left))
+                    (set! left (cdr left))
+                    (loop)))))
+          (lambda () (for-each (lambda (library) (%eval-abandon (car library))) left)))))
+
     (define (eval expr-or-def environment)
-      (let loop ((thunks (%eval-prepare expr-or-def environment)))
-        (if (null? (cdr thunks))
-            ((car thunks))
-            (begin ((car thunks)) (loop (cdr thunks))))))))
+      (let ((prepared (%eval-prepare expr-or-def environment)))
+        (if (pair? (car prepared))
+            (instantiate (car prepared)))
+        ((cdr prepared))))))
