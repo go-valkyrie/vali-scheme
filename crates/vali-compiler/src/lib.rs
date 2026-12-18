@@ -24,6 +24,7 @@ mod pattern;
 mod phase;
 pub mod prebuilt;
 mod repl;
+mod run;
 
 pub use cache::{Cache, CacheReport, CacheStats};
 #[doc(hidden)]
@@ -32,6 +33,7 @@ pub use library::{LibraryName, NamePart};
 pub use loader::{AsyncLoader, Identity, LoadError, Loader, Source};
 pub use loaders::{Chain, Directory, Libraries};
 pub use repl::Repl;
+pub use run::prepare_run;
 /// Why source text does not compile (ADR 0028 #4).
 pub use vali_syntax::Diagnostic;
 
@@ -676,9 +678,45 @@ pub(crate) fn merge_syntax_data<S: vali_runtime::Strategy>(
 
 fn load_inner<S: vali_runtime::Strategy>(
     cx: &mut vali_runtime::Cx<S>,
-    mut program: Program,
+    program: Program,
     loader: Option<Arc<dyn eval::EvalLoader>>,
 ) -> Result<vali_runtime::ModuleId, vali_runtime::Error> {
+    let (libraries, body) = link(cx, program, loader)?;
+    for (identity, module) in libraries {
+        // A library the isolate has must be the one this was compiled
+        // against: linking to another of the same name would be wrong
+        // silently.
+        if let Some(id) = cx.library(identity.as_str()) {
+            if !cx.is_loaded_from(id, &module) {
+                return Err(compiled_differently(&identity));
+            }
+            continue;
+        }
+        let id = cx.load_converted(module)?;
+        cx.run(id)?;
+        cx.register_library(identity.as_str(), id);
+    }
+    cx.load(body)
+}
+
+/// The error for a library the isolate has, compiled differently from the
+/// one a program was compiled against.
+pub(crate) fn compiled_differently(identity: &Identity) -> vali_runtime::Error {
+    vali_runtime::Error::scheme(format!(
+        "library {identity} is already loaded, compiled differently: \
+         this program was compiled against another version of it"
+    ))
+}
+
+/// Gives `cx` what `program` needs besides its libraries' modules and its
+/// body: its evaluator, syntax data, native libraries, library names and
+/// interfaces. Returns the libraries, each after those it imports, and the
+/// body, to load.
+pub(crate) fn link<S: vali_runtime::Strategy>(
+    cx: &mut vali_runtime::Cx<S>,
+    mut program: Program,
+    loader: Option<Arc<dyn eval::EvalLoader>>,
+) -> Result<(Vec<(Identity, Converted)>, Module), vali_runtime::Error> {
     phase::install(cx)?;
     if let Some(Evaluator(mut evaluator)) = program.evaluator.take() {
         evaluator.loader = loader;
@@ -696,24 +734,7 @@ fn load_inner<S: vali_runtime::Strategy>(
     for (identity, exports) in program.interfaces {
         cx.set_interface(identity.as_str(), exports);
     }
-    for (identity, module) in program.libraries {
-        // A library the isolate has must be the one this was compiled
-        // against: linking to another of the same name would be wrong
-        // silently.
-        if let Some(id) = cx.library(identity.as_str()) {
-            if !cx.is_loaded_from(id, &module) {
-                return Err(vali_runtime::Error::scheme(format!(
-                    "library {identity} is already loaded, compiled differently: \
-                     this program was compiled against another version of it"
-                )));
-            }
-            continue;
-        }
-        let id = cx.load_converted(module)?;
-        cx.run(id)?;
-        cx.register_library(identity.as_str(), id);
-    }
-    cx.load(program.body)
+    Ok((program.libraries, program.body))
 }
 
 /// Compiles `library`, or loads it from its prebuilt artifact if it is one

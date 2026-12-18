@@ -170,6 +170,7 @@ pub(crate) const EVAL_PROCEDURES: &[&str] = &[
     "%eval-plan",
     "%eval-prepare",
     "%interaction-environment",
+    "%program-prepare",
 ];
 
 /// The identity `(vali eval fetch)` is registered under.
