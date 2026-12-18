@@ -146,6 +146,11 @@ pub trait Context {
     /// The call the bridge runs in, if a [`Call`](crate::Call) drives it.
     #[doc(hidden)]
     fn call_context(&self) -> Option<CallContext>;
+    /// Ends the running task's slice within `fuel`, if it is sooner than
+    /// the run's deadline: `false` if the run does not count fuel, so
+    /// cannot be preempted before it pauses (ADR 0027 #5).
+    #[doc(hidden)]
+    fn preempt_within(&mut self, fuel: u64) -> bool;
     /// The isolate the context is in, if it is in one.
     #[doc(hidden)]
     fn drive(&self) -> Option<DriveRef>;
@@ -303,6 +308,17 @@ impl<S: Strategy> Context for Cx<S> {
             self.deferred_twice = true;
         }
         self.deferred = Some(future);
+    }
+
+    fn preempt_within(&mut self, fuel: u64) -> bool {
+        // The run counts if the isolate is metered or it started with a
+        // deadline, as `interpret` was chosen.
+        if !self.limits.metered && self.run_deadline == u64::MAX {
+            return false;
+        }
+        let deadline = self.fuel_counter().saturating_add(fuel);
+        self.set_run_deadline(Some(self.run_deadline.min(deadline)));
+        true
     }
 
     fn call_context(&self) -> Option<CallContext> {

@@ -42,12 +42,20 @@ impl Loader for Later {
 
 /// An isolate, metered, with `definitions` loaded, and its procedure `go`.
 fn load<S: Strategy>(definitions: &str) -> (Isolate<S>, Handle, vali_runtime::ModuleId) {
+    load_with(definitions, true)
+}
+
+/// An isolate, metered or not, with `definitions` loaded, and `go`.
+fn load_with<S: Strategy>(
+    definitions: &str,
+    metered: bool,
+) -> (Isolate<S>, Handle, vali_runtime::ModuleId) {
     let source =
         format!("(import (scheme base) (scheme write) (vali async) (test later))\n{definitions}");
     let program = compile_program(&source, &Identity::new("futures"), &Later)
         .unwrap_or_else(|e| panic!("{}", e.message));
     let isolate = Isolate::<S>::new(&HeapConfig {
-        metered: true,
+        metered,
         ..HeapConfig::default()
     });
     let (go, id) = isolate
@@ -708,4 +716,133 @@ fn spawned_tasks_share_the_poll_budget() {
     };
     assert_eq!(isolate.with(|cx| cx.write_string(&value)).unwrap(), "20000");
     assert!(pending >= 15, "{pending}");
+}
+
+/// Busy tasks that never pause take turns all the same, each for its slice
+/// (ADR 0027 #5); with the slice turned off, each runs to its end.
+#[test]
+fn busy_tasks_take_turns() {
+    let (isolate, go, _) = load::<PreciseHeadered>(
+        "(define log '())
+         (define (worker name)
+           (lambda ()
+             (let loop ((i 0))
+               (when (< i 20000)
+                 (if (= 0 (remainder i 5000)) (set! log (cons name log)))
+                 (loop (+ i 1))))))
+         (define (go)
+           (set! log '())
+           (let* ((a (spawn (worker 'a))) (b (spawn (worker 'b))))
+             (await-all a b)
+             (reverse log)))",
+    );
+    let log = |slice| {
+        let options = CallOptions {
+            slice,
+            ..CallOptions::default()
+        };
+        let value = pollster::block_on(isolate.callable(&go).call_with([], options)).unwrap();
+        isolate.with(|cx| cx.write_string(&value)).unwrap()
+    };
+    assert_eq!(log(None), "(a b a b a b a b)");
+    assert_eq!(log(Some(u64::MAX)), "(a a a a b b b b)");
+}
+
+/// The call's own task is preempted too, so a task it spawned progresses
+/// while it is busy.
+#[test]
+fn the_calls_own_task_is_preempted() {
+    let answer = run("(define seen #f)
+         (define (go)
+           (let ((f (spawn (lambda () (set! seen #t)))))
+             (let loop ((i 0)) (if (and (not seen) (< i 1000000)) (loop (+ i 1)) i))))");
+    let turns: u64 = answer.unwrap().parse().unwrap();
+    assert!(turns < 10_000, "{turns}");
+}
+
+/// In an isolate that is not metered, a run that counts no fuel pauses
+/// once at `spawn`, and counts from then on, so it is preempted all the
+/// same.
+#[test]
+fn preemption_needs_no_metering() {
+    let (isolate, go, _) = load_with::<PreciseHeadered>(
+        "(define seen #f)
+         (define (go)
+           (let ((f (spawn (lambda () (set! seen #t)))))
+             (let loop ((i 0)) (if (and (not seen) (< i 1000000)) (loop (+ i 1)) i))))",
+        false,
+    );
+    let value = pollster::block_on(isolate.callable(&go).call([])).unwrap();
+    let turns: u64 = isolate
+        .with(|cx| cx.write_string(&value))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(turns < 10_000, "{turns}");
+}
+
+/// A poll budget smaller than a slice does not keep spawned tasks from
+/// running: after a poll whose budget the call's own task spent, they go
+/// first.
+#[test]
+fn a_small_poll_budget_still_runs_spawned_tasks() {
+    let (isolate, go, _) = load::<PreciseHeadered>(
+        "(define done #f)
+         (define (go)
+           (spawn (lambda () (set! done #t)))
+           (let loop ((i 0)) (if done i (loop (+ i 1)))))",
+    );
+    let options = CallOptions {
+        poll_budget: Some(100),
+        ..CallOptions::default()
+    };
+    let mut call = isolate.callable(&go).call_with([], options);
+    let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut pending = 0;
+    let value = loop {
+        match std::pin::Pin::new(&mut call).poll(&mut task) {
+            std::task::Poll::Ready(value) => break value.unwrap(),
+            std::task::Poll::Pending => pending += 1,
+        }
+    };
+    assert!(value.as_fixnum().is_some());
+    assert!(pending <= 3, "{pending}");
+}
+
+/// Nor does a busy spawned task keep the call's own from running: under a
+/// budget smaller than a slice, or with the slice off, they take turns, so
+/// the call takes a few times the polls it would alone, not one for each
+/// turn of its loop.
+#[test]
+fn a_small_poll_budget_still_runs_the_calls_own_task() {
+    let (isolate, go, _) = load::<PreciseHeadered>(
+        "(define stop #f)
+         (define (go)
+           (set! stop #f)
+           (let ((f (spawn (lambda () (let loop () (if (not stop) (loop)))))))
+             (let loop ((i 0)) (if (< i 10000) (loop (+ i 1))))
+             (set! stop #t)
+             (await f)
+             1))",
+    );
+    for slice in [None, Some(u64::MAX)] {
+        for budget in [100, 500, 1000, 2000] {
+            let options = CallOptions {
+                poll_budget: Some(budget),
+                slice,
+                ..CallOptions::default()
+            };
+            let mut call = isolate.callable(&go).call_with([], options);
+            let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+            let mut pending = 0;
+            while std::pin::Pin::new(&mut call).poll(&mut task).is_pending() {
+                pending += 1;
+            }
+            let alone = 10_000 / budget;
+            assert!(
+                pending <= 3 * alone + 5,
+                "budget {budget}, slice {slice:?}: {pending} polls, {alone} alone"
+            );
+        }
+    }
 }
