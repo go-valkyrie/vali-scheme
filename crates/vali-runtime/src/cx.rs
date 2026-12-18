@@ -113,9 +113,12 @@ pub struct Cx<S: Strategy> {
     /// The account of the call running, which a bridge's `CallContext`
     /// continues (ADR 0026 #15).
     pub(crate) account: Option<std::sync::Arc<crate::call::Account>>,
-    /// Why the isolate refuses to run: a core primitive panicked, and may
-    /// have left the heap half-updated.
+    /// Why the isolate refuses to run: a bridge or a core primitive
+    /// panicked, and may have left the heap half-updated (ADR 0026 #18).
     pub(crate) poisoned: Option<String>,
+    /// The panic that poisoned it, caught where a Rust procedure was called,
+    /// for the `Call` driving the run to unwind with from its poll.
+    pub(crate) panic: Option<Box<dyn std::any::Any + Send>>,
     /// Calls made, the fuel used so far (ADR 0009).
     pub(crate) fuel_used: u64,
     /// What it has done, counted (the `counters` feature).
@@ -270,6 +273,7 @@ impl<S: Strategy> Cx<S> {
             max_stack_words: crate::stack::MAX_STACK_WORDS,
             running: false,
             poisoned: None,
+            panic: None,
             fuel_used: 0,
             #[cfg(feature = "counters")]
             counters: crate::Counters::default(),

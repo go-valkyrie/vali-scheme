@@ -1442,7 +1442,11 @@ impl<S: Strategy> Cx<S> {
         self.tear_down_closed();
         let before = self.fuel_used;
         self.awaitable = false;
-        match self.run_vm(Some((procedure, args)))? {
+        let ran = self.run_vm(Some((procedure, args)));
+        // A synchronous call returns the poisoning as its error, and does
+        // not unwind with the panic, as a `Call` does.
+        self.panic = None;
+        match ran? {
             Ran::Returned(value) => Ok(value),
             Ran::Paused(pending) => {
                 self.task.pending = Some(pending);
@@ -1655,7 +1659,16 @@ impl<S: Strategy> Cx<S> {
             let answer = awaiting
                 .answer
                 .expect("a run is resumed once its future resolved");
-            let result = answer(self).map_err(|e| crate::bridge::named(&awaiting.bridge, e));
+            let converted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(self)));
+            let result = match converted {
+                Ok(result) => result.map_err(|e| crate::bridge::named(&awaiting.bridge, e)),
+                Err(panic) => {
+                    // The run is not resumed on a poisoned isolate.
+                    let error = self.poison(&awaiting.bridge, panic);
+                    self.task = idle;
+                    return Err(error);
+                }
+            };
             self.delivered = Some(result);
         }
         self.awaitable = true;
@@ -2274,27 +2287,19 @@ impl<S: Strategy> Cx<S> {
         // left by a procedure that failed would hold values the next
         // collection may free, for the next Rust procedure to call.
         self.task.tail_call = None;
-        let result = match code.kind() {
-            // A primitive works on raw heap words, so a panic in one may
-            // leave an object half-updated for Scheme code to reach. It
-            // poisons the isolate instead of becoming a condition, unlike a
-            // bridge's panic, which cannot touch the heap. It is caught
-            // here so it never unwinds through the frames it ran in.
-            Kind::Native(f) => {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self, args)))
-                    .unwrap_or_else(|panic| {
-                        let what = format!(
-                            "{}: panicked: {}",
-                            code.name,
-                            crate::bridge::panic_message(&*panic)
-                        );
-                        self.poisoned = Some(what.clone());
-                        Err(Error::Poisoned(what))
-                    })
-            }
+        // A panic is a programmer error, not a condition: a primitive works
+        // on raw heap words, so one may leave an object half-updated for
+        // Scheme code to reach, and a bridge's is treated the same, for one
+        // rule. It poisons the isolate, and no handler, `guard` or
+        // `dynamic-wind` thunk sees it (ADR 0026 #18). It is caught here so
+        // it never unwinds through the frames it ran in, and kept for the
+        // `Call` driving the run to unwind with.
+        let called = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match code.kind() {
+            Kind::Native(f) => f(self, args),
             Kind::Bridge(f) => f.invoke(self, args),
             _ => unreachable!("only Rust procedures are called here"),
-        };
+        }));
+        let result = called.unwrap_or_else(|panic| Err(self.poison(&code.name, panic)));
         if result.is_err() {
             self.task.tail_call = None;
         }
@@ -2340,6 +2345,24 @@ impl<S: Strategy> Cx<S> {
             answer: None,
         });
         Ok(value)
+    }
+
+    /// Poisons the isolate with `panic`, which the procedure `name` raised,
+    /// keeping it for the `Call` driving the run to unwind with: the error
+    /// the run ends with.
+    #[cold]
+    pub(crate) fn poison(&mut self, name: &str, panic: Box<dyn std::any::Any + Send>) -> Error {
+        let what = format!(
+            "{name}: panicked: {}",
+            crate::bridge::panic_message(&*panic)
+        );
+        if self.poisoned.is_none() {
+            self.poisoned = Some(what.clone());
+        }
+        if self.panic.is_none() {
+            self.panic = Some(panic);
+        }
+        Error::Poisoned(what)
     }
 
     /// A procedure calling `f`.
