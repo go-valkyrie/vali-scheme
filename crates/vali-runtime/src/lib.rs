@@ -32,6 +32,7 @@ mod flonums;
 pub mod futures;
 mod handle;
 mod hashing;
+mod instantiating;
 mod isolate;
 mod no_collection;
 mod numbers;
@@ -66,6 +67,7 @@ pub use counting::{
 };
 pub use cx::Cx;
 pub use handle::{Error, Frame, Handle, Limit, Position, SchemeError};
+pub use instantiating::LibrarySettled;
 pub use isolate::Isolate;
 pub use no_collection::{BumpHeap, NoCollection};
 pub use page::{

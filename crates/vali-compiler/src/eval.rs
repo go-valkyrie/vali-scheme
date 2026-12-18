@@ -32,6 +32,12 @@
 //! which other libraries may already link to, so a fixed source needs a new
 //! isolate.
 //!
+//! Until its body returns, only the call evaluating a library links to it.
+//! To another call it is not compiled yet, so the fetch walks to it again,
+//! and preparing returns `again`, loading nothing, for the next fetch to
+//! wait until the body returns or its run ends, abandoning it (ADR 0026
+//! #29).
+//!
 //! An environment is the import sets `environment` was given, checked when
 //! it is made. Environments are immutable, as R7RS defines them: a
 //! definition in evaluated code stays local to that evaluation.
@@ -50,7 +56,7 @@ use std::task::{Context as TaskContext, Poll, Waker};
 
 use vali_bytecode::Arity;
 use vali_runtime::bridge::{Answer, Context, FromScheme};
-use vali_runtime::{Cx, Error, Handle, NativeLibrary, RustObject, Strategy, Value};
+use vali_runtime::{Cx, Error, Handle, LibrarySettled, NativeLibrary, RustObject, Strategy, Value};
 use vali_syntax::{SourceId, Span};
 
 use crate::expand::Expander;
@@ -280,6 +286,9 @@ struct Planned {
     /// The graph the last fetch walked, into sources of its own, for
     /// preparing to take instead of walking again.
     walked: Option<(loader::Graph, vali_syntax::Sources)>,
+    /// The libraries the code needs that another call is instantiating,
+    /// which the next fetch waits for (ADR 0026 #29).
+    waits: Vec<LibrarySettled>,
 }
 
 fn lock(plan: &Mutex<Planned>) -> MutexGuard<'_, Planned> {
@@ -365,14 +374,7 @@ fn plan<S: Strategy>(
         }
     };
     evaluator.count += 1;
-    // A library whose body never returned is fetched again, to be loaded
-    // afresh.
-    let known = evaluator
-        .expander
-        .library_names()
-        .filter(|(_, identity)| !cx.is_abandoned(identity))
-        .map(|(name, _)| name.clone())
-        .collect();
+    let known = linkable(cx, &evaluator.expander);
     Ok(Planned {
         program: loader::Program {
             libraries: Vec::new(),
@@ -390,6 +392,7 @@ fn plan<S: Strategy>(
         missing_loads: Vec::new(),
         missing_includes: Vec::new(),
         walked: None,
+        waits: Vec::new(),
     })
 }
 
@@ -408,6 +411,13 @@ fn fetch(plan: PlanRef) -> Answer<Result<(), Error>> {
 }
 
 async fn fetch_plan(plan: Arc<Mutex<Planned>>) -> Result<(), Error> {
+    // Libraries another call is instantiating, which preparing found the
+    // code needs: once each has settled, the code links to it or loads it
+    // afresh.
+    let waits = std::mem::take(&mut lock(&plan).waits);
+    for settled in waits {
+        settled.await;
+    }
     let (program, identity, known, loader, missing_loads, missing_includes) = {
         let mut planned = lock(&plan);
         let Some(loader) = planned.loader.clone() else {
@@ -494,7 +504,9 @@ struct Fetched(Arc<Mutex<Planned>>);
 impl Fetched {
     fn missed(&self) -> bool {
         let planned = lock(&self.0);
-        !planned.missing_loads.is_empty() || !planned.missing_includes.is_empty()
+        !planned.missing_loads.is_empty()
+            || !planned.missing_includes.is_empty()
+            || !planned.waits.is_empty()
     }
 }
 
@@ -603,6 +615,18 @@ fn import_form(expr: &vali_syntax::Datum) -> Option<Result<Vec<ImportSet>, crate
     Some(sets.iter().map(library::import_set).collect())
 }
 
+/// The names of the libraries compiled that the running call may link to
+/// as they are, which the fetch leaves out: not one whose body never
+/// returned, which is fetched again to be loaded afresh, nor one another
+/// call is instantiating, which is fetched again to wait for it.
+fn linkable<S: Strategy>(cx: &Cx<S>, expander: &Expander) -> HashSet<LibraryName> {
+    expander
+        .library_names()
+        .filter(|(_, identity)| !cx.is_abandoned(identity) && !cx.instantiating_elsewhere(identity))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
 fn prepare<S: Strategy>(
     cx: &mut Cx<S>,
     evaluator: &mut Evaluator,
@@ -611,12 +635,7 @@ fn prepare<S: Strategy>(
 ) -> Result<Handle, Error> {
     // The libraries compiled now, which the fetch's walk left out if they
     // were compiled when the code was read.
-    let known: HashSet<LibraryName> = evaluator
-        .expander
-        .library_names()
-        .filter(|(_, identity)| !cx.is_abandoned(identity))
-        .map(|(name, _)| name.clone())
-        .collect();
+    let known = linkable(cx, &evaluator.expander);
     let (program, identity, interactive, walked) = {
         let mut planned = lock(&fetched.0);
         let walked = planned.walked.take().filter(|_| planned.known == known);
@@ -677,6 +696,20 @@ fn prepare<S: Strategy>(
         return Err(Error::scheme("eval: fetching again"));
     }
     let graph = graph.map_err(compile_error)?;
+    // A library another call is instantiating is linked to by none but
+    // that call until its body returns: the next fetch waits for it, and
+    // nothing is loaded now (ADR 0026 #29).
+    let mut waits = Vec::new();
+    for library in &graph.libraries {
+        let identity = library.identity.as_str();
+        if cx.instantiating_elsewhere(identity) {
+            waits.push(cx.library_settled(identity));
+        }
+    }
+    if !waits.is_empty() {
+        lock(&fetched.0).waits = waits;
+        return Err(Error::scheme("eval: waiting for a library"));
+    }
     expander.add_includes(graph.includes);
     // Answers hold for one evaluation: the loader may serve more
     // libraries by the next. A library compiled earlier still counts
