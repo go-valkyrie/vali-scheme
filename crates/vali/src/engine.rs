@@ -130,6 +130,24 @@ impl<S: Strategy, R: Runtime> Engine<S, R> {
     /// A fresh isolate, its primitives installed, whose `eval` finds
     /// libraries through the engine's loaders.
     pub fn isolate(&self) -> Result<Isolate<S, R>, Error> {
+        Ok(Isolate {
+            isolate: self.raw_isolate()?,
+            loader: Arc::clone(&self.shared.loader),
+        })
+    }
+
+    /// A REPL (R7RS 5.7) in a fresh isolate set up as [`Engine::isolate`]
+    /// sets one up, whose `(import ...)` finds libraries through the
+    /// engine's loaders. Starting it imports all of R7RS-small, so it is a
+    /// call into Scheme, and async.
+    pub async fn repl(&self) -> Result<vali_compiler::Repl<S, R>, Error> {
+        let loader: Arc<dyn Loader + Send + Sync> = self.shared.loader.clone();
+        vali_compiler::Repl::in_isolate(self.raw_isolate()?, Some(loader)).await
+    }
+
+    /// A fresh runtime isolate, its primitives installed and its console
+    /// ports set up.
+    fn raw_isolate(&self) -> Result<vali_runtime::Isolate<S, R>, Error> {
         let isolate = vali_runtime::Isolate::<S, R>::new(&self.shared.heap);
         isolate.with(|cx| {
             cx.install_primitives()?;
@@ -145,10 +163,7 @@ impl<S: Strategy, R: Runtime> Engine<S, R> {
             }
             Ok(())
         })?;
-        Ok(Isolate {
-            isolate,
-            loader: Arc::clone(&self.shared.loader),
-        })
+        Ok(isolate)
     }
 
     /// The loaders, as compiling asks them.

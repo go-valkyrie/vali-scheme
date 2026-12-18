@@ -59,13 +59,23 @@ impl<S: Strategy, R: Runtime> Repl<S, R> {
         config: &HeapConfig,
         loader: Option<Arc<dyn Loader + Send + Sync>>,
     ) -> Result<Repl<S, R>, Error> {
+        let isolate = Isolate::<S, R>::new(config);
+        isolate.with(|cx| cx.install_primitives())?;
+        Repl::in_isolate(isolate, loader).await
+    }
+
+    /// A REPL in `isolate`, which the host has set up: its primitives
+    /// installed, and its console ports where the host wants them. `loader`
+    /// is as for [`Repl::new`].
+    pub async fn in_isolate(
+        isolate: Isolate<S, R>,
+        loader: Option<Arc<dyn Loader + Send + Sync>>,
+    ) -> Result<Repl<S, R>, Error> {
         let identity = Identity::new("vali:repl");
         let fetcher = crate::eval::Fetcher(loader.as_deref());
         let program = crate::compile_program(BOOT, &identity, &fetcher)
             .map_err(|e| Error::scheme(format!("starting the REPL: {e}")))?;
-        let isolate = Isolate::<S, R>::new(config);
         let (id, body) = isolate.with(|cx| {
-            cx.install_primitives()?;
             let id = match loader {
                 Some(loader) => crate::load_with(cx, program, loader)?,
                 None => crate::load(cx, program)?,
