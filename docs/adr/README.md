@@ -41,6 +41,6 @@ Each record states one decision about Vali's design: the context that forced it,
 | [0023](0023-resource-limits.md) | Resource limits | Accepted |
 | [0024](0024-objects-shapes-and-dispatch.md) | Objects, shapes and dispatch | Proposed |
 | [0025](0025-weak-references-and-ephemerons.md) | Weak references and ephemerons | Proposed |
-| [0026](0026-async-integration.md) | Async integration | Accepted, not built |
+| [0026](0026-async-integration.md) | Async integration | Accepted, partly built |
 
 0003 stays a proposal: all five strategy variants stay built and tested until the optimising compiler's ownership inference can be measured too.

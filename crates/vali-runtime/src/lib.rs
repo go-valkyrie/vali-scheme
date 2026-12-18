@@ -64,6 +64,7 @@ pub use page::{
 pub use primitives::{features, primitive_names};
 pub use rust_objects::RustObject;
 pub use strategy::{Allocate, References, Space, Strategy};
+pub use task::{Paused, Run};
 pub use vali_macros::{bridge, object};
 pub use value::Value;
 

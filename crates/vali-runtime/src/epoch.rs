@@ -35,12 +35,43 @@ impl<S: Strategy> Cx<S> {
     /// # Safety
     ///
     /// `fp` must be a bytecode function's frame at a safepoint.
-    pub(crate) unsafe fn stack_roots(&self, mut fp: *mut u64) -> Vec<Value> {
-        let mut roots = Vec::new();
+    pub(crate) unsafe fn stack_roots(&self, fp: *mut u64) -> Vec<Value> {
         // Precise counting counts the stack's references, and the handlers'.
+        if S::PRECISE {
+            return Vec::new();
+        }
+        // SAFETY: passed on to the caller.
+        let mut roots = unsafe { self.frame_roots(fp) };
+        roots.extend(self.control_values().filter(|v| v.is_pointer()));
+        roots
+    }
+
+    /// The values the parked tasks hold, their frames' and the others, as
+    /// `stack_roots` finds the current task's (ADR 0026 #21).
+    fn parked_roots(&self) -> Vec<Value> {
+        let mut roots = Vec::new();
         if S::PRECISE {
             return roots;
         }
+        for parked in self.parked.iter().flatten() {
+            if let Some(pending) = parked.task.pending {
+                // SAFETY: a paused run stops at a safepoint, between two
+                // instructions of a bytecode function.
+                roots.extend(unsafe { self.frame_roots(pending.fp) });
+            }
+            roots.extend(Self::task_control_values(&parked.task).filter(|v| v.is_pointer()));
+        }
+        roots
+    }
+
+    /// The values the frames from `fp` out hold, as `stack_roots` finds
+    /// them, clearing the words no frame scans.
+    ///
+    /// # Safety
+    ///
+    /// As for `stack_roots`.
+    unsafe fn frame_roots(&self, mut fp: *mut u64) -> Vec<Value> {
+        let mut roots = Vec::new();
         // SAFETY: frames link to their callers up to the entry frame, and
         // each frame's slot 0 holds its closure.
         unsafe {
@@ -84,7 +115,6 @@ impl<S: Strategy> Cx<S> {
                 }
             }
         }
-        roots.extend(self.control_values().filter(|v| v.is_pointer()));
         roots
     }
 
@@ -115,6 +145,8 @@ impl<S: Strategy> Cx<S> {
     /// calls it.
     pub fn collect_garbage(&mut self) {
         if !self.running {
+            // A discarded run's values are garbage too.
+            self.tear_down_closed();
             self.run_epoch(&[], true);
         }
     }
@@ -124,7 +156,9 @@ impl<S: Strategy> Cx<S> {
             return;
         }
         self.safepoint();
-        for &v in roots {
+        // Parked tasks' stacks are roots too.
+        let parked = self.parked_roots();
+        for &v in roots.iter().chain(&parked) {
             S::retain(self.heap_mut(), v);
         }
         let mut work = Vec::new();
@@ -151,7 +185,7 @@ impl<S: Strategy> Cx<S> {
         if emptied > 0 {
             S::release_external(self.heap_mut(), emptied * crate::cx::SYNTAX_SLOT_BYTES);
         }
-        for &v in roots {
+        for &v in roots.iter().chain(&parked) {
             S::release(self.heap_mut(), v);
         }
         S::epoch_done(self.heap_mut());
