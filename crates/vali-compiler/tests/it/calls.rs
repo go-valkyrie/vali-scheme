@@ -15,7 +15,7 @@ use vali_runtime::{
 struct NoLibraries;
 
 impl Loader for NoLibraries {
-    fn load(
+    async fn load(
         &self,
         _name: &LibraryName,
         _importer: Option<&Identity>,
@@ -35,8 +35,12 @@ const PROGRAM: &str = r#"(import (scheme base))
 
 /// An isolate on runtime `R` with `PROGRAM` loaded and run, metered or not.
 fn program<S: Strategy, R: Runtime>(metered: bool) -> (Isolate<S, R>, vali_runtime::ModuleId) {
-    let program = compile_program(PROGRAM, &Identity::new("calls"), &NoLibraries)
-        .unwrap_or_else(|e| panic!("{}", e.message));
+    let program = pollster::block_on(compile_program(
+        PROGRAM,
+        &Identity::new("calls"),
+        &NoLibraries,
+    ))
+    .unwrap_or_else(|e| panic!("{}", e.message));
     let isolate = Isolate::<S, R>::new(&HeapConfig {
         metered,
         ..Default::default()
@@ -282,7 +286,7 @@ fn calls_run_on_tokio() {
 struct Served;
 
 impl Loader for Served {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         _importer: Option<&Identity>,
@@ -330,7 +334,7 @@ impl Loader for Served {
 fn served() -> (Isolate<DeferredHeadered>, vali_runtime::ModuleId) {
     let source = "(import (scheme base) (scheme eval) (app handlers) (app v 2))
                   (define (load-later) (eval '(later) (environment '(app later))))";
-    let program = compile_program(source, &Identity::new("served"), &Served)
+    let program = pollster::block_on(compile_program(source, &Identity::new("served"), &Served))
         .unwrap_or_else(|e| panic!("{}", e.message));
     let isolate = Isolate::<DeferredHeadered>::new(&HeapConfig {
         metered: true,
@@ -411,7 +415,7 @@ fn a_host_calls_a_library_export_by_name() {
 struct Versions(u32);
 
 impl Loader for Versions {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         _importer: Option<&Identity>,
@@ -439,11 +443,11 @@ impl Loader for Versions {
 fn a_refused_load_keeps_the_names_of_what_is_loaded() {
     let isolate = Isolate::<DeferredHeadered>::new(&HeapConfig::default());
     let load = |version| {
-        let program = compile_program(
+        let program = pollster::block_on(compile_program(
             "(import (scheme base) (app h))",
             &Identity::new("versions"),
             &Versions(version),
-        )
+        ))
         .unwrap_or_else(|e| panic!("{}", e.message));
         isolate.with(|cx| {
             cx.install_primitives()?;

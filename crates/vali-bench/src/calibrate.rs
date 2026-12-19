@@ -424,9 +424,12 @@ pub(crate) fn calibrate(args: &[String]) -> Result<(), String> {
     let unit = units[units.len() / 2];
     println!("median             {unit:>7.2} ns a unit\n");
 
-    let program =
-        vali_compiler::compile_program(PROGRAM, &Identity::new("calibrate"), &NoLibraries)
-            .map_err(|e| e.to_string())?;
+    let program = pollster::block_on(vali_compiler::compile_program(
+        PROGRAM,
+        &Identity::new("calibrate"),
+        &NoLibraries,
+    ))
+    .map_err(|e| e.to_string())?;
     let mut cx = Cx::<S>::new(&HeapConfig {
         metered: true,
         ..Default::default()

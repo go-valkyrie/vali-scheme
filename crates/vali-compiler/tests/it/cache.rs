@@ -34,7 +34,7 @@ impl Map {
 }
 
 impl Loader for Map {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         _importer: Option<&Identity>,
@@ -84,8 +84,13 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn compile(loader: &Map, cache: &Cache) -> Program {
-    compile_program_cached(PROGRAM, &Identity::new("main"), loader, cache)
-        .unwrap_or_else(|e| panic!("{e}"))
+    pollster::block_on(compile_program_cached(
+        PROGRAM,
+        &Identity::new("main"),
+        loader,
+        cache,
+    ))
+    .unwrap_or_else(|e| panic!("{e}"))
 }
 
 fn run(program: Program) -> String {
@@ -312,12 +317,12 @@ fn a_changed_library_test_in_a_body_invalidates() {
                (else (define which 'without)))))",
     )]);
     let compile = |loader: &Map| {
-        compile_program_cached(
+        pollster::block_on(compile_program_cached(
             "(import (scheme base) (test probe)) which",
             &Identity::new("main"),
             loader,
             &cache,
-        )
+        ))
         .unwrap_or_else(|e| panic!("{e}"))
     };
     let cold = compile(&loader);
@@ -358,12 +363,12 @@ fn a_library_test_made_from_a_macro_argument_invalidates() {
     let feature = "(define-library (opt feature)
                      (import (scheme base)) (export x) (begin (define x 1)))";
     let compile = |loader: &Map| {
-        compile_program_cached(
+        pollster::block_on(compile_program_cached(
             "(import (scheme base) (test user)) which",
             &Identity::new("main"),
             loader,
             &cache,
-        )
+        ))
         .unwrap_or_else(|e| panic!("{e}"))
     };
     let first = compile(&loader);
@@ -421,12 +426,12 @@ fn a_library_test_made_by_another_librarys_macro_invalidates() {
     let feature = "(define-library (opt feature)
                      (import (scheme base)) (export x) (begin (define x 1)))";
     let compile = |loader: &Map| {
-        compile_program_cached(
+        pollster::block_on(compile_program_cached(
             "(import (scheme base) (test user)) which",
             &Identity::new("main"),
             loader,
             &cache,
-        )
+        ))
         .unwrap_or_else(|e| panic!("{e}"))
     };
     // Without the feature, then with it, then without it again.

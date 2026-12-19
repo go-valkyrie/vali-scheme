@@ -342,7 +342,7 @@ impl Host {
 }
 
 impl Loader for Host {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         importer: Option<&Identity>,
@@ -385,12 +385,12 @@ impl Loader for Host {
         if served.is_some() {
             return Ok(served);
         }
-        self.libraries.load(name, importer)
+        self.libraries.load(name, importer).await
     }
 
     /// Files beside the library or program that includes them, or below
     /// its search path root (ADR 0009 #8).
-    fn include(&self, path: &str, from: &Identity) -> Result<Option<String>, LoadError> {
-        self.libraries.include(path, from)
+    async fn include(&self, path: &str, from: &Identity) -> Result<Option<String>, LoadError> {
+        self.libraries.include(path, from).await
     }
 }

@@ -10,15 +10,14 @@
 //! the fetch may await (ADR 0026 #28), so `eval`, in Scheme, goes in three
 //! steps. `%eval-plan` reads the code and notes what the expander has
 //! compiled. `%eval-fetch`, an async bridge, walks the code's imports with
-//! the host's loader, which may be an [`AsyncLoader`](crate::AsyncLoader),
-//! into sources of its own, keeping the graph and every answer; with a
-//! synchronous loader it answers at once, so `eval` also runs where
-//! nothing can await. `%eval-prepare` takes the graph, its texts added to
-//! the expander's sources, or, if what is compiled changed since the code
-//! was read, walks again over the answers kept; then it expands, compiles
-//! and loads, and returns thunks: the body of each library newly loaded,
-//! then the code's own. If it needs an answer the fetch did not get,
-//! because another evaluation changed what is compiled meanwhile or a
+//! the host's loader into sources of its own, keeping the graph and every
+//! answer. It answers at once if the loader does, so `eval` then also runs
+//! where nothing can await. `%eval-prepare` takes the graph, its texts
+//! added to the expander's sources, or, if what is compiled changed since
+//! the code was read, walks again over the answers kept; then it expands,
+//! compiles and loads, and returns thunks: the body of each library newly
+//! loaded, then the code's own. If it needs an answer the fetch did not
+//! get, because another evaluation changed what is compiled meanwhile or a
 //! macro made the name of a library a `cond-expand` tests, it returns
 //! `again`, and `eval` fetches what it needs and prepares again.
 //!
@@ -50,7 +49,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{Context as TaskContext, Poll, Waker};
 
@@ -61,74 +59,13 @@ use vali_syntax::{SourceId, Span};
 
 use crate::expand::Expander;
 use crate::library::{self, ImportSet, LibraryName};
-use crate::loader::{self, AsyncLoader, Fetch, Identity, LoadError, Loader, Source};
-
-/// A future `eval`'s loader gives, which an async bridge can hold.
-type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
-
-/// The host's loader as `eval` keeps it: synchronous or not, its futures
-/// owning what they need.
-pub(crate) trait EvalLoader: Send + Sync {
-    fn load(
-        self: Arc<Self>,
-        name: LibraryName,
-        importer: Option<Identity>,
-    ) -> BoxFuture<Result<Option<Source>, LoadError>>;
-
-    fn include(
-        self: Arc<Self>,
-        path: String,
-        from: Identity,
-    ) -> BoxFuture<Result<Option<String>, LoadError>>;
-}
-
-/// A synchronous loader, whose answers are ready at once.
-pub(crate) struct SyncLoader(pub(crate) Arc<dyn Loader + Send + Sync>);
-
-impl EvalLoader for SyncLoader {
-    fn load(
-        self: Arc<Self>,
-        name: LibraryName,
-        importer: Option<Identity>,
-    ) -> BoxFuture<Result<Option<Source>, LoadError>> {
-        Box::pin(std::future::ready(self.0.load(&name, importer.as_ref())))
-    }
-
-    fn include(
-        self: Arc<Self>,
-        path: String,
-        from: Identity,
-    ) -> BoxFuture<Result<Option<String>, LoadError>> {
-        Box::pin(std::future::ready(self.0.include(&path, &from)))
-    }
-}
-
-/// An asynchronous loader.
-pub(crate) struct AsyncOf<L>(pub(crate) L);
-
-impl<L: AsyncLoader + Send + Sync + 'static> EvalLoader for AsyncOf<L> {
-    fn load(
-        self: Arc<Self>,
-        name: LibraryName,
-        importer: Option<Identity>,
-    ) -> BoxFuture<Result<Option<Source>, LoadError>> {
-        Box::pin(async move { AsyncLoader::load(&self.0, &name, importer.as_ref()).await })
-    }
-
-    fn include(
-        self: Arc<Self>,
-        path: String,
-        from: Identity,
-    ) -> BoxFuture<Result<Option<String>, LoadError>> {
-        Box::pin(async move { AsyncLoader::include(&self.0, &path, &from).await })
-    }
-}
+use crate::loader::{self, AnyLoader, BoxFuture, Identity, LoadError, Loader, Source};
 
 /// What `eval` needs, kept in the isolate.
 pub(crate) struct Evaluator {
     pub(crate) expander: Expander,
     /// The loader for libraries the program did not load.
-    pub(crate) loader: Option<Arc<dyn EvalLoader>>,
+    pub(crate) loader: Option<Arc<dyn AnyLoader>>,
     /// How many evaluations there have been, to name each one.
     count: usize,
     /// What the interaction environment imports.
@@ -281,7 +218,7 @@ struct Planned {
     /// The names of the libraries the expander had compiled when the code
     /// was read, which the fetch leaves out.
     known: HashSet<LibraryName>,
-    loader: Option<Arc<dyn EvalLoader>>,
+    loader: Option<Arc<dyn AnyLoader>>,
     /// The loader's answers so far, and what preparing asked for that the
     /// fetch did not get.
     loads: HashMap<(LibraryName, Option<Identity>), Result<Option<Source>, LoadError>>,
@@ -439,7 +376,7 @@ async fn fetch_plan(plan: Arc<Mutex<Planned>>) -> Result<(), Error> {
     };
     let recording = Recording { plan, loader };
     for (name, importer) in missing_loads {
-        let _ = recording.fetch(&name, importer.as_ref()).await;
+        let _ = recording.load(&name, importer.as_ref()).await;
     }
     for (path, from) in missing_includes {
         let _ = recording.include(&path, &from).await;
@@ -448,7 +385,7 @@ async fn fetch_plan(plan: Arc<Mutex<Planned>>) -> Result<(), Error> {
     // preparing adds them to the expander's. A walk that fails is walked
     // again there, over the answers kept, which reports the error.
     let mut sources = vali_syntax::Sources::new();
-    let walked = loader::fetch_with(&program, &identity, &recording, &mut sources, &|name| {
+    let walked = loader::fetch_beyond(&program, &identity, &recording, &mut sources, &|name| {
         known.contains(name)
     })
     .await;
@@ -459,15 +396,15 @@ async fn fetch_plan(plan: Arc<Mutex<Planned>>) -> Result<(), Error> {
 /// The loader as the fetch walks with it, keeping each answer.
 struct Recording {
     plan: Arc<Mutex<Planned>>,
-    loader: Arc<dyn EvalLoader>,
+    loader: Arc<dyn AnyLoader>,
 }
 
-impl Fetch for Recording {
-    fn fetch(
+impl Loader for Recording {
+    fn load(
         &self,
         name: &LibraryName,
         importer: Option<&Identity>,
-    ) -> impl Future<Output = Result<Option<Source>, LoadError>> {
+    ) -> impl Future<Output = Result<Option<Source>, LoadError>> + Send {
         let key = (name.clone(), importer.cloned());
         let kept = lock(&self.plan).loads.get(&key).cloned();
         let plan = Arc::clone(&self.plan);
@@ -476,7 +413,7 @@ impl Fetch for Recording {
             if let Some(kept) = kept {
                 return kept;
             }
-            let answer = loader.load(key.0.clone(), key.1.clone()).await;
+            let answer = loader.load_owned(key.0.clone(), key.1.clone()).await;
             lock(&plan).loads.insert(key, answer.clone());
             answer
         }
@@ -486,7 +423,7 @@ impl Fetch for Recording {
         &self,
         path: &str,
         from: &Identity,
-    ) -> impl Future<Output = Result<Option<String>, LoadError>> {
+    ) -> impl Future<Output = Result<Option<String>, LoadError>> + Send {
         let key = (path.to_owned(), from.clone());
         let kept = lock(&self.plan).includes.get(&key).cloned();
         let plan = Arc::clone(&self.plan);
@@ -495,7 +432,7 @@ impl Fetch for Recording {
             if let Some(kept) = kept {
                 return kept;
             }
-            let answer = loader.include(key.0.clone(), key.1.clone()).await;
+            let answer = loader.include_owned(key.0.clone(), key.1.clone()).await;
             lock(&plan).includes.insert(key, answer.clone());
             answer
         }
@@ -516,7 +453,7 @@ impl Fetched {
 }
 
 impl Loader for Fetched {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         importer: Option<&Identity>,
@@ -535,7 +472,7 @@ impl Loader for Fetched {
         }
     }
 
-    fn include(&self, path: &str, from: &Identity) -> Result<Option<String>, LoadError> {
+    async fn include(&self, path: &str, from: &Identity) -> Result<Option<String>, LoadError> {
         let mut planned = lock(&self.0);
         if planned.loader.is_none() {
             return Ok(None);
@@ -598,23 +535,6 @@ fn eval_prepare<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Er
         }
     }
     prepared
-}
-
-/// A loader to compile with: the host's, or none.
-pub(crate) struct Fetcher<'a>(pub(crate) Option<&'a (dyn Loader + Send + Sync)>);
-
-impl Loader for Fetcher<'_> {
-    fn load(
-        &self,
-        name: &LibraryName,
-        importer: Option<&Identity>,
-    ) -> Result<Option<Source>, LoadError> {
-        self.0.map_or(Ok(None), |l| l.load(name, importer))
-    }
-
-    fn include(&self, path: &str, from: &Identity) -> Result<Option<String>, LoadError> {
-        self.0.map_or(Ok(None), |l| l.include(path, from))
-    }
 }
 
 /// The import sets of `(import set ...)`, if `expr` is that.
@@ -694,7 +614,7 @@ fn prepare<S: Strategy>(
             Ok(graph)
         }
         // Otherwise it walks again, over the answers the fetch kept.
-        None => loader::fetch_beyond(
+        None => loader::at_once(loader::fetch_beyond(
             &program,
             &identity,
             fetched,
@@ -702,8 +622,7 @@ fn prepare<S: Strategy>(
             // A library whose body never returned is fetched again, to be
             // loaded afresh.
             &|name| known.contains(name),
-            &loader::Available::new(),
-        ),
+        )),
     };
     expander.sources = sources;
     if fetched.missed() {
@@ -863,8 +782,12 @@ mod tests {
                       (eval '(twice (set! counter (+ counter 1))) (interaction-environment))
                       (loop (+ i 1)
                             (cons (eval `(lambda (y) (+ y ,i)) env) kept))))))";
-        let program = crate::compile_program(source, &Identity::new("leak"), &Fetcher(None))
-            .expect("the program compiles");
+        let program = pollster::block_on(crate::compile_program(
+            source,
+            &Identity::new("leak"),
+            &crate::NoLibraries,
+        ))
+        .expect("the program compiles");
         let mut cx = Cx::<DeferredHeadered>::new(&HeapConfig::default());
         cx.install_primitives().unwrap();
         let id = crate::load(&mut cx, program).unwrap();
@@ -905,8 +828,12 @@ mod tests {
               (eval '(define y 1) (interaction-environment))
               (do ((i 0 (+ i 1))) ((= i n))
                 (eval (nest depth) (interaction-environment))))";
-        let program = crate::compile_program(source, &Identity::new("caches"), &Fetcher(None))
-            .expect("the program compiles");
+        let program = pollster::block_on(crate::compile_program(
+            source,
+            &Identity::new("caches"),
+            &crate::NoLibraries,
+        ))
+        .expect("the program compiles");
         let mut cx = Cx::<DeferredHeadered>::new(&HeapConfig::default());
         cx.install_primitives().unwrap();
         let id = crate::load(&mut cx, program).unwrap();
@@ -933,8 +860,12 @@ mod tests {
             (define (run text n)
               (do ((i 0 (+ i 1))) ((= i n))
                 (eval (read (open-input-string text)) (interaction-environment))))";
-        let program = crate::compile_program(source, &Identity::new("locals"), &Fetcher(None))
-            .expect("the program compiles");
+        let program = pollster::block_on(crate::compile_program(
+            source,
+            &Identity::new("locals"),
+            &crate::NoLibraries,
+        ))
+        .expect("the program compiles");
         let mut cx = Cx::<DeferredHeadered>::new(&HeapConfig::default());
         cx.install_primitives().unwrap();
         let id = crate::load(&mut cx, program).unwrap();
@@ -1043,8 +974,12 @@ mod tests {
     type World<S> = (Cx<S>, vali_runtime::ModuleId, usize);
 
     fn world<S: Strategy>() -> World<S> {
-        let program = crate::compile_program(WORLD, &Identity::new("world"), &Fetcher(None))
-            .expect("the program compiles");
+        let program = pollster::block_on(crate::compile_program(
+            WORLD,
+            &Identity::new("world"),
+            &crate::NoLibraries,
+        ))
+        .expect("the program compiles");
         let mut cx = Cx::<S>::new(&HeapConfig::default());
         cx.install_primitives().unwrap();
         let id = crate::load(&mut cx, program).unwrap();
@@ -1136,7 +1071,12 @@ mod tests {
             (define (churn n)
               (let loop ((i 0)) (if (= i n) n (begin (eval '(+ 1 2) env) (loop (+ i 1))))))
             (define (try) (guard (e (#t 'immutable)) (set-car! (car (cdr (cdr (get)))) 9)))";
-        let program = crate::compile_program(source, &Identity::new("c"), &Fetcher(None)).unwrap();
+        let program = pollster::block_on(crate::compile_program(
+            source,
+            &Identity::new("c"),
+            &crate::NoLibraries,
+        ))
+        .unwrap();
         let mut cx = Cx::<PreciseHeadered>::new(&HeapConfig::default());
         cx.install_primitives().unwrap();
         let id = crate::load(&mut cx, program).unwrap();
@@ -1169,7 +1109,11 @@ mod tests {
     /// bounded.
     fn repl_inputs_are_freed<S: Strategy>() {
         use pollster::block_on;
-        let repl = block_on(crate::Repl::<S>::new(&HeapConfig::default(), None)).unwrap();
+        let repl = block_on(crate::Repl::<S>::new(
+            &HeapConfig::default(),
+            crate::NoLibraries,
+        ))
+        .unwrap();
         let loaded = |repl: &crate::Repl<S>| {
             repl.isolate()
                 .with(|cx| {

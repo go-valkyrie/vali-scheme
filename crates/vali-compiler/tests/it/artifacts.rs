@@ -10,7 +10,7 @@ use vali_runtime::{Cx, HeapConfig, NoCollection};
 struct Map(Vec<(&'static str, String)>);
 
 impl Loader for Map {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         _importer: Option<&Identity>,
@@ -389,7 +389,7 @@ struct Including {
 }
 
 impl Loader for Including {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         _importer: Option<&Identity>,
@@ -403,7 +403,7 @@ impl Loader for Including {
         }))
     }
 
-    fn include(&self, path: &str, _from: &Identity) -> Result<Option<String>, LoadError> {
+    async fn include(&self, path: &str, _from: &Identity) -> Result<Option<String>, LoadError> {
         Ok((path == "answer.scm").then(|| self.file.to_owned()))
     }
 }

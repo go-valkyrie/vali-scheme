@@ -37,7 +37,7 @@ use vali_runtime::{
 struct NoLibraries;
 
 impl Loader for NoLibraries {
-    fn load(
+    async fn load(
         &self,
         _name: &LibraryName,
         _importer: Option<&Identity>,
@@ -91,8 +91,12 @@ fn discover(only: &[String]) -> Result<Vec<Benchmark>, String> {
 }
 
 fn compile(b: &Benchmark) -> Result<Program, String> {
-    vali_compiler::compile_program(&b.source, &Identity::new(&b.name), &NoLibraries)
-        .map_err(|e| format!("{}: {e}", b.name))
+    pollster::block_on(vali_compiler::compile_program(
+        &b.source,
+        &Identity::new(&b.name),
+        &NoLibraries,
+    ))
+    .map_err(|e| format!("{}: {e}", b.name))
 }
 
 /// Loads and runs `b` once on a fresh isolate: how long running took, and

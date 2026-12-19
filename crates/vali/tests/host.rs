@@ -35,14 +35,13 @@ fn a_host_runs_a_program_that_uses_its_bridges() {
         .loader(Libraries::new().native(counters()))
         .build();
     let isolate = engine.isolate().unwrap();
-    let program = engine
-        .compile(
-            "(import (scheme base) (host counters))
+    let program = pollster::block_on(engine.compile(
+        "(import (scheme base) (host counters))
              (let ((c (make-counter 40)))
                (counter-add! c)
                (counter-add! c 1))",
-        )
-        .unwrap();
+    ))
+    .unwrap();
     let result = pollster::block_on(isolate.run(program).unwrap()).unwrap();
     let result = isolate.with(|cx| cx.write_string(&result)).unwrap();
     assert_eq!(result, "42");
@@ -74,7 +73,7 @@ fn a_host_calls_a_library_by_name() {
     let isolate = engine.isolate().unwrap();
     pollster::block_on(
         isolate
-            .run(engine.compile("(import (app main))").unwrap())
+            .run(pollster::block_on(engine.compile("(import (app main))")).unwrap())
             .unwrap(),
     )
     .unwrap();
@@ -133,14 +132,13 @@ fn loaders_chain() {
         )
         .build();
     let isolate = engine.isolate().unwrap();
-    let program = engine
-        .compile_as(
-            "(import (scheme base) (scheme eval) (app util) (app shadowed))
+    let program = pollster::block_on(engine.compile_as(
+        "(import (scheme base) (scheme eval) (app util) (app shadowed))
              (list (twice 21) which
                    (eval '(twice 5) (environment '(app util))))",
-            &Identity::new("loaders"),
-        )
-        .unwrap();
+        &Identity::new("loaders"),
+    ))
+    .unwrap();
     let result = pollster::block_on(isolate.run(program).unwrap()).unwrap();
     let result = isolate.with(|cx| cx.write_string(&result)).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
@@ -153,7 +151,7 @@ fn loaders_chain() {
 fn one_error_for_compiling_and_running() {
     fn go(engine: &Engine, source: &str) -> Result<(), vali::Error> {
         let isolate = engine.isolate()?;
-        pollster::block_on(isolate.run(engine.compile(source)?)?)?;
+        pollster::block_on(isolate.run(pollster::block_on(engine.compile(source))?)?)?;
         Ok(())
     }
     let engine = Engine::new();
@@ -201,14 +199,13 @@ fn output_goes_where_the_engine_says() {
         })
         .build();
     let isolate = engine.isolate().unwrap();
-    let program = engine
-        .compile(
-            "(import (scheme base) (scheme write))
+    let program = pollster::block_on(engine.compile(
+        "(import (scheme base) (scheme write))
              (display \"hello\")
              (write-string \"oops\" (current-error-port))
              (newline)",
-        )
-        .unwrap();
+    ))
+    .unwrap();
     pollster::block_on(isolate.run(program).unwrap()).unwrap();
     assert_eq!(out.text(), "hello\n");
     assert_eq!(err.text(), "oops");
@@ -216,9 +213,9 @@ fn output_goes_where_the_engine_says() {
 
     let engine = Engine::builder().buffered_output().build();
     let isolate = engine.isolate().unwrap();
-    let program = engine
-        .compile("(import (scheme base) (scheme write)) (display 42)")
-        .unwrap();
+    let program =
+        pollster::block_on(engine.compile("(import (scheme base) (scheme write)) (display 42)"))
+            .unwrap();
     pollster::block_on(isolate.run(program).unwrap()).unwrap();
     assert_eq!(isolate.with(|cx| Ok(cx.take_output())).unwrap(), "42");
 }
@@ -255,9 +252,8 @@ fn a_writers_failure_is_a_scheme_error() {
     ] {
         let engine = Engine::builder().output(move || Failing { write }).build();
         let isolate = engine.isolate().unwrap();
-        let program = engine
-            .compile(&format!("(import (scheme base)) {code}"))
-            .unwrap();
+        let program =
+            pollster::block_on(engine.compile(&format!("(import (scheme base)) {code}"))).unwrap();
         let said = match pollster::block_on(isolate.run(program).unwrap()).map_err(Error::from) {
             Ok(_) => String::new(),
             Err(Error::Scheme(e)) => e.message.clone(),
@@ -342,9 +338,13 @@ fn library_bodies_run_in_the_call() {
     let source = "(import (scheme base) (app slow)) (* value 2)";
 
     // It fails: nothing of it is kept.
-    let error = pollster::block_on(isolate.run(engine.compile(source).unwrap()).unwrap())
-        .map(|_| ())
-        .unwrap_err();
+    let error = pollster::block_on(
+        isolate
+            .run(pollster::block_on(engine.compile(source)).unwrap())
+            .unwrap(),
+    )
+    .map(|_| ())
+    .unwrap_err();
     assert!(error.to_string().contains("not yet"), "{error}");
 
     // Allowed to go on, it is loaded and run again, out of fuel on the way.
@@ -354,7 +354,7 @@ fn library_bodies_run_in_the_call() {
         ..CallOptions::default()
     };
     let mut call = isolate
-        .run_with(engine.compile(source).unwrap(), options)
+        .run_with(pollster::block_on(engine.compile(source)).unwrap(), options)
         .unwrap();
     let mut refuels = 0;
     let value = loop {
@@ -427,7 +427,9 @@ fn poll_once<F: std::future::Future + Unpin>(future: &mut F) -> std::task::Poll<
 fn a_half_built_library_is_out_of_the_hosts_reach() {
     let (engine, isolate, _) = half();
     let source = "(import (scheme base) (app half)) (f)";
-    let mut run = isolate.run(engine.compile(source).unwrap()).unwrap();
+    let mut run = isolate
+        .run(pollster::block_on(engine.compile(source)).unwrap())
+        .unwrap();
     assert!(poll_once(&mut run).is_pending());
     let error = isolate
         .function::<(), vali::Handle>("(app half)", "f")
@@ -459,13 +461,76 @@ fn a_half_built_library_is_out_of_the_hosts_reach() {
 fn a_run_waits_for_a_library_another_run_instantiates() {
     let (engine, isolate, open) = half();
     let source = "(import (scheme base) (app half)) (f)";
-    let mut first = isolate.run(engine.compile(source).unwrap()).unwrap();
+    let mut first = isolate
+        .run(pollster::block_on(engine.compile(source)).unwrap())
+        .unwrap();
     assert!(poll_once(&mut first).is_pending());
-    let mut second = isolate.run(engine.compile(source).unwrap()).unwrap();
+    let mut second = isolate
+        .run(pollster::block_on(engine.compile(source)).unwrap())
+        .unwrap();
     assert!(poll_once(&mut second).is_pending());
     open.store(true, std::sync::atomic::Ordering::SeqCst);
     for run in [first, second] {
         let value = pollster::block_on(run).unwrap();
         assert_eq!(isolate.with(|cx| cx.write_string(&value)).unwrap(), "(g 1)");
     }
+}
+
+/// Serves `(app NAME)` for any name, after one pending poll, as a loader
+/// that fetches over the network would.
+struct Remote;
+
+impl vali::load::Loader for Remote {
+    async fn load(
+        &self,
+        name: &vali::load::LibraryName,
+        _importer: Option<&Identity>,
+    ) -> Result<Option<vali::load::Source>, vali::load::LoadError> {
+        let mut waited = false;
+        std::future::poll_fn(|task| {
+            if waited {
+                return std::task::Poll::Ready(());
+            }
+            waited = true;
+            task.waker().wake_by_ref();
+            std::task::Poll::Pending
+        })
+        .await;
+        let name = name.to_string();
+        Ok(name.starts_with("(app ").then(|| {
+            let text = format!(
+                "(define-library {name} (import (scheme base)) (export name)
+                   (begin (define name '{name})))"
+            );
+            vali::load::Source::scheme(Identity::new(&name), text)
+        }))
+    }
+}
+
+/// Compiling awaits the engine's loaders, and so does `eval`, in a program
+/// and in a REPL. The future can move between threads.
+#[test]
+fn the_engine_awaits_its_loaders() {
+    fn sendable<T: Send>(future: T) -> T {
+        future
+    }
+    let remote = std::sync::Arc::new(Remote);
+    let engine = Engine::builder()
+        .loader(Libraries::new())
+        .loader(std::sync::Arc::clone(&remote))
+        .build();
+    let isolate = engine.isolate().unwrap();
+    let program = pollster::block_on(sendable(engine.compile(
+        "(import (scheme base) (scheme eval) (prefix (app one) one:))
+         (list one:name (eval 'name (environment '(app two))))",
+    )))
+    .unwrap();
+    let value = pollster::block_on(isolate.run(program).unwrap()).unwrap();
+    assert_eq!(
+        isolate.with(|cx| cx.write_string(&value)).unwrap(),
+        "((app one) (app two))"
+    );
+    let repl = pollster::block_on(engine.repl()).unwrap();
+    let shown = pollster::block_on(repl.eval("(import (app three)) name")).unwrap();
+    assert_eq!(shown, ["(app three)"]);
 }

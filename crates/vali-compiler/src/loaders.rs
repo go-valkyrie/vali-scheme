@@ -6,8 +6,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use blocking::unblock;
+
 use crate::library::{LibraryName, NamePart};
-use crate::loader::{Identity, LoadError, Loader, Source};
+use crate::loader::{AnyLoader, Identity, LoadError, Loader, Source};
 
 /// Libraries held in memory, by name: Scheme text, or native libraries.
 /// Each library's identity is its name, as `(app main)` writes it, with
@@ -60,7 +62,7 @@ impl Libraries {
 }
 
 impl Loader for Libraries {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         _importer: Option<&Identity>,
@@ -73,7 +75,8 @@ impl Loader for Libraries {
 /// `app/main.sld` under the first root that has it. A library's identity
 /// is that path, never the machine's (ADR 0009 #2 and #11). What a library
 /// includes is read beside it, and only from below its root, links and
-/// `..` resolved first (ADR 0009 #8 and #12).
+/// `..` resolved first (ADR 0009 #8 and #12). It reads files on a pool of
+/// threads, not the one that awaits it.
 #[derive(Debug, Default)]
 pub struct Directory {
     roots: Vec<PathBuf>,
@@ -118,9 +121,8 @@ impl Directory {
         self.served.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The file `name` is, relative to a root, if there is one: its path
-    /// under the root, the file, and the root.
-    fn find(&self, name: &LibraryName) -> Option<(String, PathBuf, PathBuf)> {
+    /// The path of the file that would hold `name`, below any root.
+    fn relative(name: &LibraryName) -> Option<String> {
         let mut relative = String::new();
         for part in &name.0 {
             let part = match part {
@@ -137,59 +139,84 @@ impl Directory {
             relative.push_str(&part);
         }
         relative.push_str(".sld");
-        self.roots.iter().find_map(|root| {
-            let file = root.join(&relative);
-            file.is_file()
-                .then(|| (relative.clone(), file, root.clone()))
-        })
+        Some(relative)
     }
 }
 
 impl Loader for Directory {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         _importer: Option<&Identity>,
     ) -> Result<Option<Source>, LoadError> {
-        let Some((relative, file, root)) = self.find(name) else {
+        let Some(relative) = Directory::relative(name) else {
             return Ok(None);
         };
-        let text = std::fs::read_to_string(&file).map_err(|e| LoadError {
-            message: format!("{}: {e}", file.display()),
-        })?;
         let identity = Identity::new(&relative);
-        if let (Ok(file), Ok(root)) = (file.canonicalize(), root.canonicalize()) {
-            self.served().insert(identity.clone(), (file, root));
+        let roots = self.roots.clone();
+        let Some((text, resolved)) = unblock(move || read_library(&roots, &relative)).await? else {
+            return Ok(None);
+        };
+        if let Some(resolved) = resolved {
+            self.served().insert(identity.clone(), resolved);
         }
         Ok(Some(Source::scheme(identity, text)))
     }
 
-    fn include(&self, path: &str, from: &Identity) -> Result<Option<String>, LoadError> {
+    async fn include(&self, path: &str, from: &Identity) -> Result<Option<String>, LoadError> {
         let Some((file, root)) = self.served().get(from).cloned() else {
             return Ok(None);
         };
-        let Some(dir) = file.parent() else {
-            return Ok(None);
-        };
-        let Ok(resolved) = dir.join(path).canonicalize() else {
-            return Ok(None);
-        };
-        if !resolved.starts_with(&root) {
-            return Ok(None);
-        }
-        std::fs::read_to_string(&resolved)
-            .map(Some)
-            .map_err(|e| LoadError {
-                message: format!("{}: {e}", resolved.display()),
-            })
+        let path = path.to_owned();
+        unblock(move || read_include(&path, &file, &root)).await
     }
+}
+
+/// The text of the library at `relative` below the first root that has it,
+/// and its file and root, resolved, if they can be.
+#[allow(clippy::type_complexity)]
+fn read_library(
+    roots: &[PathBuf],
+    relative: &str,
+) -> Result<Option<(String, Option<(PathBuf, PathBuf)>)>, LoadError> {
+    let found = roots
+        .iter()
+        .map(|root| (root.join(relative), root))
+        .find(|(file, _)| file.is_file());
+    let Some((file, root)) = found else {
+        return Ok(None);
+    };
+    let text = read(&file)?;
+    let resolved = file.canonicalize().ok().zip(root.canonicalize().ok());
+    Ok(Some((text, resolved)))
+}
+
+/// The text of the file `path`, which `file` includes, if it is below
+/// `root`.
+fn read_include(path: &str, file: &Path, root: &Path) -> Result<Option<String>, LoadError> {
+    let Some(dir) = file.parent() else {
+        return Ok(None);
+    };
+    let Ok(resolved) = dir.join(path).canonicalize() else {
+        return Ok(None);
+    };
+    if !resolved.starts_with(root) {
+        return Ok(None);
+    }
+    read(&resolved).map(Some)
+}
+
+fn read(file: &Path) -> Result<String, LoadError> {
+    std::fs::read_to_string(file).map_err(|e| LoadError {
+        message: format!("{}: {e}", file.display()),
+    })
 }
 
 /// Loaders asked in turn: the first that has a library serves it, and an
 /// include is read by the first that allows it.
 #[derive(Clone, Default)]
 pub struct Chain {
-    loaders: Vec<Arc<dyn Loader + Send + Sync>>,
+    loaders: Vec<Arc<dyn AnyLoader>>,
 }
 
 impl std::fmt::Debug for Chain {
@@ -206,36 +233,37 @@ impl Chain {
         Chain::default()
     }
 
-    /// Asks `loader` too, after the loaders already given.
+    /// Asks `loader` too, after the loaders already given: an `Arc` of one,
+    /// if the host keeps a share of it.
     pub fn with(mut self, loader: impl Loader + Send + Sync + 'static) -> Chain {
         self.loaders.push(Arc::new(loader));
-        self
-    }
-
-    /// As [`Chain::with`], for a loader already shared.
-    pub fn with_shared(mut self, loader: Arc<dyn Loader + Send + Sync>) -> Chain {
-        self.loaders.push(loader);
         self
     }
 }
 
 impl Loader for Chain {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         importer: Option<&Identity>,
     ) -> Result<Option<Source>, LoadError> {
         for loader in &self.loaders {
-            if let Some(source) = loader.load(name, importer)? {
+            if let Some(source) = Arc::clone(loader)
+                .load_owned(name.clone(), importer.cloned())
+                .await?
+            {
                 return Ok(Some(source));
             }
         }
         Ok(None)
     }
 
-    fn include(&self, path: &str, from: &Identity) -> Result<Option<String>, LoadError> {
+    async fn include(&self, path: &str, from: &Identity) -> Result<Option<String>, LoadError> {
         for loader in &self.loaders {
-            if let Some(text) = loader.include(path, from)? {
+            if let Some(text) = Arc::clone(loader)
+                .include_owned(path.to_owned(), from.clone())
+                .await?
+            {
                 return Ok(Some(text));
             }
         }

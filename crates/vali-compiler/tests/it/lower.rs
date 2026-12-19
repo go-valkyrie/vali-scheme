@@ -5,7 +5,7 @@ use vali_compiler::{Identity, LibraryName, LoadError, Loader, Source};
 struct NoLibraries;
 
 impl Loader for NoLibraries {
-    fn load(
+    async fn load(
         &self,
         _name: &LibraryName,
         _importer: Option<&Identity>,

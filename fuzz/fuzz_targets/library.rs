@@ -48,7 +48,7 @@ const PROGRAM: &str = "
 struct NoSource;
 
 impl Loader for NoSource {
-    fn load(
+    async fn load(
         &self,
         _name: &LibraryName,
         _importer: Option<&Identity>,

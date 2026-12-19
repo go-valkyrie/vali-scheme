@@ -10,7 +10,7 @@ use vali_runtime::{
 struct NoLibraries;
 
 impl Loader for NoLibraries {
-    fn load(
+    async fn load(
         &self,
         _name: &LibraryName,
         _importer: Option<&Identity>,
@@ -48,8 +48,12 @@ const KEYWORD: &str = r#"(string->keyword (string-append "limit-test-" (number->
 const SYNTAX: &str = "(datum->syntax context i)";
 
 fn load<S: Strategy>(source: &str, config: &HeapConfig) -> (Cx<S>, vali_runtime::ModuleId) {
-    let program = compile_program(source, &Identity::new("limits"), &NoLibraries)
-        .unwrap_or_else(|e| panic!("{source}\n{}", e.message));
+    let program = pollster::block_on(compile_program(
+        source,
+        &Identity::new("limits"),
+        &NoLibraries,
+    ))
+    .unwrap_or_else(|e| panic!("{source}\n{}", e.message));
     let mut cx = Cx::<S>::new(config);
     cx.install_primitives().unwrap();
     let id = vali_compiler::load(&mut cx, program).unwrap();

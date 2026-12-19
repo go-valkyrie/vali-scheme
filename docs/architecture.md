@@ -42,7 +42,7 @@ Hosts depend on the `vali` crate, which re-exports what they need. Paths marked 
 | `vali::{Value, Handle}` | Raw values, for the runtime's own code, and handles: `Send`, `'static` roots used through their isolate's context (ADR 0003) |
 | `vali::num`, also re-exported at the top level | `Number`, `Integer`, `Rational`, `Complex` (ADR 0007) |
 | `vali::{bridge, object}` (macros), `vali::bridge` (module) | `#[bridge]` and `#[object]`, which work through `vali` alone; the module holds `NativeLibrary`, `FromScheme`, `IntoScheme`, `RustObject` and `Context`, the strategy-erased context bridges see (ADR 0016) |
-| `vali::load` (`eval`) | `Loader`, `AsyncLoader`, `LibraryName`, `Identity`, `Source` (ADR 0009); the loaders `Libraries`, `Directory` and `Chain` (ADR 0028 #3) |
+| `vali::load` (`eval`) | `Loader`, `LibraryName`, `Identity`, `Source` (ADR 0009); the loaders `Libraries`, `Directory` and `Chain` (ADR 0028 #3) |
 | `vali::compile` and `vali::Repl` (`eval`) | `compile_program`, `load` and the REPL |
 | `vali::stdlib` (`prebuilt`) | `install`, which makes the compiler load the standard libraries from their embedded artifacts; an engine calls it |
 | `vali::ports` | The console and the port types bridges take and return |

@@ -25,7 +25,7 @@ const SECTIONS: &[&str] = &["build", "source", "library", "syntax", "invoke", "d
 struct Map(Vec<(&'static str, String)>);
 
 impl Loader for Map {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         _importer: Option<&Identity>,

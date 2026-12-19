@@ -105,7 +105,11 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 struct RunnerLoader;
 
 impl Loader for RunnerLoader {
-    fn load(&self, name: &LibraryName, _: Option<&Identity>) -> Result<Option<Source>, LoadError> {
+    async fn load(
+        &self,
+        name: &LibraryName,
+        _: Option<&Identity>,
+    ) -> Result<Option<Source>, LoadError> {
         Ok((name.to_string() == "(vali eval fetch)").then(|| {
             Source::native(
                 Identity::new(crate::eval::FETCH_IDENTITY),
@@ -121,10 +125,9 @@ impl Loader for RunnerLoader {
 pub fn prepare_run<S: Strategy>(
     cx: &mut Cx<S>,
     program: Program,
-    loader: Arc<dyn Loader + Send + Sync>,
+    loader: impl Loader + Send + Sync + 'static,
 ) -> Result<(Handle, Handle), Error> {
-    let loader: Arc<dyn crate::eval::EvalLoader> = Arc::new(crate::eval::SyncLoader(loader));
-    let linked = crate::link(cx, program, Some(loader))?;
+    let linked = crate::link(cx, program, Some(Arc::new(loader)))?;
     let runner = runner(cx)?;
     let pending = cx.object(Pending(Arc::new(PendingState {
         modules: Mutex::new(Some(linked)),

@@ -8,7 +8,7 @@ use vali_runtime::{Cx, HeapConfig, NoCollection};
 struct NoLibraries;
 
 impl Loader for NoLibraries {
-    fn load(
+    async fn load(
         &self,
         _name: &LibraryName,
         _importer: Option<&Identity>,
@@ -70,12 +70,12 @@ fn a_prebuilt_artifact_that_does_not_fit_is_compiled_from_source_instead() {
         ),
     ]));
     vali_compiler::prebuilt::install(artifacts);
-    let program = compile_program(
+    let program = pollster::block_on(compile_program(
         "(import (scheme base) (scheme write) (scheme cxr))
          (let ((p (open-output-string))) (write (caddr '(a b ok)) p) (get-output-string p))",
         &Identity::new("main"),
         &NoLibraries,
-    )
+    ))
     .unwrap();
     let loaded: Vec<&str> = program.loaded.iter().map(Identity::as_str).collect();
     assert_eq!(loaded, ["vali:scheme/base"]);

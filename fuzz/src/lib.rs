@@ -39,7 +39,7 @@ pub const USER_PROGRAM: &str = "
 (list (greet \"you\") n (unbox b) (box? b))";
 
 impl Loader for UserLoader {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         _importer: Option<&Identity>,

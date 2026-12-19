@@ -21,7 +21,7 @@ fn library() -> NativeLibrary {
 struct Libraries;
 
 impl Loader for Libraries {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         _importer: Option<&Identity>,
@@ -85,8 +85,12 @@ const PROGRAM: &str = r#"(import (scheme base) (scheme char) (scheme inexact) (s
 "#;
 
 fn program<S: Strategy>() -> (Cx<S>, ModuleId) {
-    let program = compile_program(PROGRAM, &Identity::new("costs"), &Libraries)
-        .unwrap_or_else(|e| panic!("{}", e.message));
+    let program = pollster::block_on(compile_program(
+        PROGRAM,
+        &Identity::new("costs"),
+        &Libraries,
+    ))
+    .unwrap_or_else(|e| panic!("{}", e.message));
     let mut cx = Cx::<S>::new(&HeapConfig {
         metered: true,
         ..Default::default()
@@ -375,8 +379,12 @@ fn a_size_no_object_could_have_is_refused_cheaply() {
 /// Within the heap's limit, a size past it is refused the same way.
 #[test]
 fn a_size_past_the_heap_limit_is_refused() {
-    let program = compile_program(PROGRAM, &Identity::new("costs"), &Libraries)
-        .unwrap_or_else(|e| panic!("{}", e.message));
+    let program = pollster::block_on(compile_program(
+        PROGRAM,
+        &Identity::new("costs"),
+        &Libraries,
+    ))
+    .unwrap_or_else(|e| panic!("{}", e.message));
     let mut cx = Cx::<DeferredHeadered>::new(&HeapConfig {
         metered: true,
         max_bytes: Some(64 << 20),

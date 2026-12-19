@@ -61,7 +61,7 @@ fn library() -> NativeLibrary {
 struct Bridges;
 
 impl Loader for Bridges {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         _importer: Option<&Identity>,
@@ -78,11 +78,11 @@ impl Loader for Bridges {
 /// Runs `source`, a program body that sees `(scheme base)` and `(test
 /// bridges)`, under strategy `S`.
 fn run_under<S: Strategy>(source: &str) -> Result<String, Error> {
-    let program = vali_compiler::compile_program(
+    let program = pollster::block_on(vali_compiler::compile_program(
         &format!("(import (scheme base) (test bridges)) {source}"),
         &Identity::new("test"),
         &Bridges,
-    )
+    ))
     .unwrap_or_else(|e| panic!("{source}\n{e}"));
     let mut cx = Cx::<S>::new(&HeapConfig::default());
     let id = vali_compiler::load(&mut cx, program)?;
@@ -179,7 +179,7 @@ fn errors_name_the_procedure_and_argument() {
 struct Natives(std::sync::Arc<NativeLibrary>);
 
 impl Loader for Natives {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         _importer: Option<&Identity>,
@@ -203,8 +203,12 @@ impl Loader for Natives {
 
 fn run_imported(source: &str) -> Result<String, String> {
     let loader = Natives(std::sync::Arc::new(library()));
-    let program = vali_compiler::compile_program(source, &Identity::new("main"), &loader)
-        .map_err(|e| e.message)?;
+    let program = pollster::block_on(vali_compiler::compile_program(
+        source,
+        &Identity::new("main"),
+        &loader,
+    ))
+    .map_err(|e| e.message)?;
     let mut cx = Cx::<DeferredHeadered>::new(&HeapConfig::default());
     cx.install_primitives().map_err(|e| e.to_string())?;
     let id = vali_compiler::load(&mut cx, program).map_err(|e| e.to_string())?;
@@ -327,11 +331,11 @@ fn greeters() -> NativeLibrary {
 #[test]
 fn the_macros_write_the_bridges() {
     let run = |source: &str| -> Result<String, String> {
-        let program = vali_compiler::compile_program(
+        let program = pollster::block_on(vali_compiler::compile_program(
             &format!("(import (scheme base) (test greeters)) {source}"),
             &Identity::new("test"),
             &Greeters,
-        )
+        ))
         .map_err(|e| e.message)?;
         let mut cx = Cx::<PreciseHeadered>::new(&HeapConfig::default());
         let id = vali_compiler::load(&mut cx, program).map_err(|e| e.to_string())?;
@@ -378,7 +382,7 @@ fn the_macros_write_the_bridges() {
 struct Greeters;
 
 impl Loader for Greeters {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         _importer: Option<&Identity>,
@@ -397,7 +401,7 @@ impl Loader for Greeters {
 /// (ADR 0026 #18).
 #[test]
 fn a_panic_in_a_macro_eval_expands_poisons_the_isolate() {
-    let program = vali_compiler::compile_program(
+    let program = pollster::block_on(vali_compiler::compile_program(
         "(import (scheme base) (scheme eval) (test greeters))
          (define (expand text)
            (guard (e (#t 'caught))
@@ -407,7 +411,7 @@ fn a_panic_in_a_macro_eval_expands_poisons_the_isolate() {
                    (environment '(scheme base) '(test greeters)))))",
         &Identity::new("main"),
         &Greeters,
-    )
+    ))
     .unwrap();
     let isolate = vali_runtime::Isolate::<PreciseHeadered>::new(&HeapConfig::default());
     let expand = isolate
@@ -435,8 +439,12 @@ fn a_panic_in_a_macro_eval_expands_poisons_the_isolate() {
 #[test]
 fn expansion_safe_functions_run_at_expansion_time() {
     let compile = |source: &str| {
-        vali_compiler::compile_program(source, &Identity::new("main"), &Greeters)
-            .map_err(|e| e.message)
+        pollster::block_on(vali_compiler::compile_program(
+            source,
+            &Identity::new("main"),
+            &Greeters,
+        ))
+        .map_err(|e| e.message)
     };
     let program = compile(
         "(import (scheme base) (test greeters))
@@ -511,11 +519,11 @@ fn required_then_optional_then_rest_is_accepted() {
 fn host_writes_to_literal_vectors() {
     let mut cx = Cx::<NoCollection>::new(&HeapConfig::default());
     let mut eval = |source: &str| {
-        let program = vali_compiler::compile_program(
+        let program = pollster::block_on(vali_compiler::compile_program(
             &format!("(import (scheme base)) {source}"),
             &Identity::new("test"),
             &Bridges,
-        )
+        ))
         .unwrap();
         let id = vali_compiler::load(&mut cx, program).unwrap();
         cx.run(id).unwrap()
@@ -547,11 +555,11 @@ fn host_writes_to_literal_vectors() {
 fn host_writes_to_literal_pairs_under<S: Strategy>() {
     let mut cx = Cx::<S>::new(&HeapConfig::default());
     let mut eval = |source: &str| {
-        let program = vali_compiler::compile_program(
+        let program = pollster::block_on(vali_compiler::compile_program(
             &format!("(import (scheme base)) {source}"),
             &Identity::new("test"),
             &Bridges,
-        )
+        ))
         .unwrap();
         let id = vali_compiler::load(&mut cx, program).unwrap();
         cx.run(id).unwrap()

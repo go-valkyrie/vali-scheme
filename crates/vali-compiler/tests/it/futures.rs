@@ -15,7 +15,7 @@ use vali_runtime::{
 struct Later;
 
 impl Loader for Later {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         _importer: Option<&Identity>,
@@ -52,7 +52,7 @@ fn load_with<S: Strategy>(
 ) -> (Isolate<S>, Handle, vali_runtime::ModuleId) {
     let source =
         format!("(import (scheme base) (scheme write) (vali async) (test later))\n{definitions}");
-    let program = compile_program(&source, &Identity::new("futures"), &Later)
+    let program = pollster::block_on(compile_program(&source, &Identity::new("futures"), &Later))
         .unwrap_or_else(|e| panic!("{}", e.message));
     let isolate = Isolate::<S>::new(&HeapConfig {
         metered,

@@ -924,6 +924,7 @@ version = "0.0.0"
 name = "vali-bench"
 version = "0.0.0"
 dependencies = [
+ "pollster",
  "vali-compiler",
  "vali-runtime",
  "vali-stdlib",
@@ -948,6 +949,7 @@ dependencies = [
 name = "vali-compiler"
 version = "0.0.0"
 dependencies = [
+ "blocking",
  "pollster",
  "stacker",
  "tokio",
@@ -1037,6 +1039,7 @@ name = "vali-test"
 version = "0.0.0"
 dependencies = [
  "libtest-mimic",
+ "pollster",
  "vali-bytecode",
  "vali-compiler",
  "vali-dist",

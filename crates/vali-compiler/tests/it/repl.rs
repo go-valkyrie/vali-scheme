@@ -2,13 +2,13 @@
 //! next.
 
 use pollster::block_on;
-use vali_compiler::Repl;
+use vali_compiler::{Chain, Repl};
 use vali_runtime::{DeferredHeadered, HeapConfig, PreciseSideCounts, Strategy};
 
 /// Runs `inputs` in order in a fresh REPL under strategy `S`, returning
 /// what each printed, or its error.
 fn session<S: Strategy>(inputs: &[&str]) -> Vec<Result<Vec<String>, String>> {
-    let repl = block_on(Repl::<S>::new(&HeapConfig::default(), None)).expect("a REPL");
+    let repl = block_on(Repl::<S>::new(&HeapConfig::default(), Chain::new())).expect("a REPL");
     inputs
         .iter()
         .map(|input| block_on(repl.eval(input)).map_err(|e| e.to_string()))
@@ -233,7 +233,7 @@ fn a_top_level_macro_keeps_the_local_macros_its_output_names() {
 struct Helped;
 
 impl vali_compiler::Loader for Helped {
-    fn load(
+    async fn load(
         &self,
         name: &vali_compiler::LibraryName,
         _importer: Option<&vali_compiler::Identity>,
@@ -257,10 +257,9 @@ impl vali_compiler::Loader for Helped {
 /// that input compiled.
 #[test]
 fn a_library_first_imported_in_an_input_keeps_its_local_macros() {
-    let loader = std::sync::Arc::new(Helped);
     let repl = block_on(Repl::<DeferredHeadered>::new(
         &HeapConfig::default(),
-        Some(loader),
+        Helped,
     ))
     .expect("a REPL");
     let eval = |input: &str| block_on(repl.eval(input)).map_err(|e| e.to_string());

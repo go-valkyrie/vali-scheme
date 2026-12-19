@@ -10,6 +10,8 @@ repository.workspace = true
 [dependencies]
 vali-abi.workspace = true
 stacker = "0.1"
+# The pool `Directory` reads files on, which smol uses too.
+blocking = "1.7.0"
 vali-bytecode.workspace = true
 vali-dist.workspace = true
 vali-opt.workspace = true

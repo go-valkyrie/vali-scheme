@@ -9,9 +9,9 @@
 //! share across threads.
 //!
 //! Every call into Scheme is a [`Call`], a future: running a program, and
-//! calling a procedure a library exports. Async hosts await it, and a
-//! synchronous host drives it with any executor's `block_on`, such as
-//! `pollster`'s. On [`Smol`], the default runtime, nothing else is needed.
+//! calling a procedure a library exports. Compiling is async too, as it
+//! awaits the loaders. Async hosts await both, and a synchronous host drives
+//! them with any executor's `block_on`, such as `pollster`'s. On [`Smol`], the default runtime, nothing else is needed.
 //! [`Isolate::function`] gives a [`SchemeFn`], which takes and returns
 //! Rust types.
 //!
@@ -31,7 +31,8 @@
 //!               (begin (define (greet name) (string-append (shout \"hello, \") name))))"))
 //!     .build();
 //! let isolate = engine.isolate()?;
-//! pollster::block_on(isolate.run(engine.compile("(import (app main))")?)?)?;
+//! let program = pollster::block_on(engine.compile("(import (app main))"))?;
+//! pollster::block_on(isolate.run(program)?)?;
 //! let greet = isolate.function::<(String,), String>("(app main)", "greet")?;
 //! assert_eq!(pollster::block_on(greet.call(("world".to_owned(),)))?, "HELLO, world");
 //! # Ok::<(), Box<dyn std::error::Error>>(())
@@ -121,8 +122,7 @@ pub mod diag {
 #[cfg(feature = "eval")]
 pub mod load {
     pub use vali_compiler::{
-        AsyncLoader, Chain, Directory, Identity, Libraries, LibraryName, LoadError, Loader,
-        NamePart, Source,
+        Chain, Directory, Identity, Libraries, LibraryName, LoadError, Loader, NamePart, Source,
     };
 }
 
