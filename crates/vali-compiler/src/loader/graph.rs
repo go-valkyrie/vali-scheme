@@ -384,7 +384,8 @@ pub(super) async fn cond_expand(
     for c in clauses {
         let (requirement, body) = clause(c, span)?;
         if crate::features::is_else(requirement)
-            || crate::features::satisfied(requirement, &mut |n| available.contains(n))?
+            || crate::features::satisfied(requirement, &mut |n| Some(available.contains(n)))?
+                == Some(true)
         {
             return Ok(body.to_vec());
         }

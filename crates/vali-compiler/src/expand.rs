@@ -575,17 +575,24 @@ impl Expander {
             let importer = self.units.last().map(|u| u.identity.clone());
             let importer = importer.unwrap_or_default();
             let mut asked = Vec::new();
-            let satisfied = crate::features::is_else(&requirement)
-                || crate::features::satisfied(&requirement, &mut |n| {
+            let satisfied = if crate::features::is_else(&requirement) {
+                Some(true)
+            } else {
+                crate::features::satisfied(&requirement, &mut |n| {
                     if crate::loader::is_standard(n) {
-                        return true;
+                        return Some(true);
                     }
-                    let Some(found) = self.library_answer(n, &importer) else {
-                        return false;
-                    };
+                    let found = self.library_answer(n, &importer)?;
                     asked.push((n.to_string(), found));
-                    found
-                })?;
+                    Some(found)
+                })?
+            };
+            // An answer that cannot change whether the clause holds is not
+            // needed (#67). A resolver has noted that it has none, though,
+            // and whoever set it evaluates again with one.
+            if satisfied.is_some() && self.resolver.is_none() {
+                self.needed = None;
+            }
             if let Some((name, _)) = &self.needed {
                 return Err(error(
                     format!("cond-expand: library {name} was not asked about"),
@@ -600,7 +607,7 @@ impl Expander {
                     }
                 }
             }
-            if satisfied {
+            if satisfied == Some(true) {
                 return Ok(body.to_vec());
             }
         }
