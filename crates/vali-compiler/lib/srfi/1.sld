@@ -8,7 +8,7 @@
 ;;; shortest, so any of them may be circular as long as one is finite.
 
 (define-library (srfi 1)
-  (import (scheme base) (scheme cxr))
+  (import (scheme base) (scheme cxr) (only (vali primitive) %reverse-own))
   (export
    ;; Constructors.
    cons list xcons cons* make-list list-tabulate list-copy circular-list iota
@@ -50,7 +50,7 @@
     ;; out, and their cdrs.
     (define (%cars lists)
       (let loop ((lists lists) (cars '()))
-        (cond ((null? lists) (reverse cars))
+        (cond ((null? lists) (%reverse-own cars))
               ((pair? (car lists)) (loop (cdr lists) (cons (caar lists) cars)))
               (else #f))))
 
@@ -142,7 +142,7 @@
     (define (take x i)
       (let loop ((x x) (i i) (acc '()))
         (if (= i 0)
-            (reverse acc)
+            (%reverse-own acc)
             (loop (cdr x) (- i 1) (cons (car x) acc)))))
 
     (define (drop x i)
@@ -157,7 +157,7 @@
       (let loop ((lag x) (lead (drop x i)) (acc '()))
         (if (pair? lead)
             (loop (cdr lag) (cdr lead) (cons (car lag) acc))
-            (reverse acc))))
+            (%reverse-own acc))))
 
     (define take! take)
     (define drop-right! drop-right)
@@ -301,7 +301,7 @@
           (if cars
               (let ((x (apply f cars)))
                 (loop (%cdrs ls) (if x (cons x acc) acc)))
-              (reverse acc)))))
+              (%reverse-own acc)))))
 
     ;; Base's map already goes from left to right.
     (define map-in-order map)
@@ -310,13 +310,13 @@
 
     (define (filter pred l)
       (let loop ((l l) (acc '()))
-        (cond ((null? l) (reverse acc))
+        (cond ((null? l) (%reverse-own acc))
               ((pred (car l)) (loop (cdr l) (cons (car l) acc)))
               (else (loop (cdr l) acc)))))
 
     (define (partition pred l)
       (let loop ((l l) (in '()) (out '()))
-        (cond ((null? l) (values (reverse in) (reverse out)))
+        (cond ((null? l) (values (%reverse-own in) (%reverse-own out)))
               ((pred (car l)) (loop (cdr l) (cons (car l) in) out))
               (else (loop (cdr l) in (cons (car l) out))))))
 
@@ -381,7 +381,7 @@
       (let loop ((l l) (acc '()))
         (if (and (pair? l) (pred (car l)))
             (loop (cdr l) (cons (car l) acc))
-            (reverse acc))))
+            (%reverse-own acc))))
     (define take-while! take-while)
 
     (define (drop-while pred l)
@@ -392,7 +392,7 @@
       (let loop ((l l) (acc '()))
         (if (and (pair? l) (pred (car l)))
             (loop (cdr l) (cons (car l) acc))
-            (values (reverse acc) l))))
+            (values (%reverse-own acc) l))))
     (define (break pred l) (span (lambda (x) (not (pred x))) l))
     (define span! span)
     (define break! break)
@@ -409,7 +409,7 @@
     (define (delete-duplicates l . same)
       (let ((same? (if (pair? same) (car same) equal?)))
         (let loop ((l l) (kept '()))
-          (cond ((null? l) (reverse kept))
+          (cond ((null? l) (%reverse-own kept))
                 ((any (lambda (k) (same? k (car l))) kept) (loop (cdr l) kept))
                 (else (loop (cdr l) (cons (car l) kept)))))))
     (define delete-duplicates! delete-duplicates)

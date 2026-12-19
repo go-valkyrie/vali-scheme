@@ -524,14 +524,14 @@
     ;; The cars and the cdrs of `lists`, or #f once one of them has run out.
     (define (%cars lists)
       (let loop ((lists lists) (cars '()))
-        (cond ((null? lists) (reverse cars))
+        (cond ((null? lists) (%reverse-own cars))
               ((pair? (car lists)) (loop (cdr lists) (cons (car (car lists)) cars)))
               (else #f))))
 
     (define (%cdrs lists)
       (let loop ((lists lists) (cdrs '()))
         (if (null? lists)
-            (reverse cdrs)
+            (%reverse-own cdrs)
             (loop (cdr lists) (cons (cdr (car lists)) cdrs)))))
 
     ;; map, for-each, list-copy and member and assoc with a predicate call
@@ -542,18 +542,20 @@
     ;; costs next to nothing.
     ;;
     ;; map and for-each stop at the shortest list. map builds its result in
-    ;; reverse, so a long list never deepens the stack.
+    ;; reverse, so a long list never deepens the stack. Only its own frame
+    ;; holds that list, unless `f` captures a continuation, so %reverse-own
+    ;; may reverse it in place.
     (define (map f list1 . lists)
       (if (null? lists)
           (let loop ((xs (begin (%check-acyclic "map" list1) list1)) (acc '()))
             (if (pair? xs)
                 (loop (cdr xs) (cons (f (car xs)) acc))
-                (reverse acc)))
+                (%reverse-own acc)))
           (let loop ((lists (cons list1 lists)) (acc '()))
             (let ((cars (%cars lists)))
               (if cars
                   (loop (%cdrs lists) (cons (apply f cars) acc))
-                  (reverse acc))))))
+                  (%reverse-own acc))))))
 
     (define (for-each f list1 . lists)
       (if (null? lists)
