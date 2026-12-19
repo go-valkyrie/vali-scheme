@@ -21,6 +21,24 @@
     {
       "unresolved": false,
       "key": {
+        "uuid": "531655de_d575eb03",
+        "filename": "crates/vali-compiler/src/lib.rs",
+        "patchSetId": 1
+      },
+      "lineNbr": 140,
+      "author": {
+        "id": 1004381
+      },
+      "writtenOn": "2026-12-19T19:29:57Z",
+      "side": 1,
+      "message": "Agreed. Nothing calls them with a loader that waits today, so we will fix it in a follow-up cleanup change.",
+      "parentUuid": "54378cd7_15b74b3f",
+      "revId": "e5f340b3ee82d81994dd48fa8b6ca67641748b64",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
+      "unresolved": false,
+      "key": {
         "uuid": "9934ff5e_13578fe6",
         "filename": "crates/vali/src/lib.rs",
         "patchSetId": 1
