@@ -109,6 +109,9 @@ pub(crate) struct Cycles {
     work: Vec<Value>,
     black: Vec<Value>,
     children: Vec<Value>,
+    /// What a collection found to be garbage, with each object's size in
+    /// words, to free once nothing more is looked at.
+    garbage: Vec<(Value, usize)>,
 }
 
 impl Cycles {
@@ -208,9 +211,14 @@ impl Cycles {
         }
         for &s in &roots {
             C::set_buffered(s, false);
-            // SAFETY: what is white is garbage, and the buffer no longer
-            // refers to `s`.
-            unsafe { self.collect_white::<C>(heap, s, describe, finalize) };
+            // SAFETY: the roots and what they reach are still there, as
+            // nothing white is freed until the walks are done.
+            unsafe { self.collect_white::<C>(s, describe, finalize) };
+        }
+        for (v, words) in self.garbage.drain(..) {
+            // SAFETY: only garbage refers to it, none of which is looked at
+            // again, and the buffer no longer does. It is here once.
+            unsafe { C::reclaim(heap, v, words) };
         }
         roots.clear();
         // Keep the buffer's memory for the next round.
@@ -284,11 +292,13 @@ impl Cycles {
         }
     }
 
-    /// Frees the white objects `s` reaches. A white candidate still in the
-    /// buffer is left for its own turn, so nothing is freed twice.
+    /// Gathers the white objects `s` reaches as garbage, finalizing each. A
+    /// white candidate still in the buffer is left for its own turn, so
+    /// nothing is gathered twice. None is freed yet: garbage looked at
+    /// later, from `s` or from another root, may refer to it, and reads its
+    /// colour.
     unsafe fn collect_white<C: Counted>(
         &mut self,
-        heap: &mut C::Heap,
         s: Value,
         describe: Describe,
         finalize: &mut dyn FnMut(Value),
@@ -310,8 +320,128 @@ impl Cycles {
                     }
                 }
                 finalize(x);
-                C::reclaim(heap, x, words);
+                self.garbage.push((x, words));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    /// An object of a pretend heap, named by its index, a fixnum.
+    struct Node {
+        count: usize,
+        colour: Colour,
+        buffered: bool,
+        freed: bool,
+        children: Vec<usize>,
+    }
+
+    thread_local! {
+        static NODES: RefCell<Vec<Node>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// What `f` gives for the object `v`, which must not be freed.
+    fn node<T>(v: Value, f: impl FnOnce(&mut Node) -> T) -> T {
+        let n = v.as_fixnum().expect("a node") as usize;
+        NODES.with_borrow_mut(|nodes| {
+            assert!(!nodes[n].freed, "object {n} is used after it is freed");
+            f(&mut nodes[n])
+        })
+    }
+
+    fn value(n: usize) -> Value {
+        Value::fixnum(n as i64).expect("small")
+    }
+
+    /// Counts the pretend heap's objects, and refuses a freed one.
+    struct Checked;
+
+    impl Counted for Checked {
+        type Heap = ();
+
+        fn count(v: Value) -> usize {
+            node(v, |n| n.count)
+        }
+        fn stuck(v: Value) -> bool {
+            node(v, |_| false)
+        }
+        fn increment(v: Value) {
+            node(v, |n| n.count += 1);
+        }
+        fn decrement(v: Value) {
+            node(v, |n| n.count -= 1);
+        }
+        fn colour(v: Value) -> Colour {
+            node(v, |n| n.colour)
+        }
+        fn set_colour(v: Value, colour: Colour) {
+            node(v, |n| n.colour = colour);
+        }
+        fn buffered(v: Value) -> bool {
+            node(v, |n| n.buffered)
+        }
+        fn set_buffered(v: Value, on: bool) {
+            node(v, |n| n.buffered = on);
+        }
+        unsafe fn reclaim(_: &mut (), v: Value, _: usize) {
+            node(v, |n| n.freed = true);
+        }
+    }
+
+    unsafe fn describe(v: Value, children: &mut Vec<Value>) -> usize {
+        node(v, |n| children.extend(n.children.iter().map(|&c| value(c))));
+        1
+    }
+
+    /// Collects a heap of objects with these `children`, the `candidates`
+    /// buffered and `held` referred to from outside: which are freed.
+    fn collect(children: &[&[usize]], candidates: &[usize], held: &[usize]) -> Vec<bool> {
+        let count = |n| {
+            let inner = children.iter().copied().flatten().filter(|&&c| c == n);
+            inner.count() + held.iter().filter(|&&h| h == n).count()
+        };
+        let nodes = children.iter().enumerate().map(|(n, children)| Node {
+            count: count(n),
+            colour: match candidates.contains(&n) {
+                true => Colour::Purple,
+                false => Colour::Black,
+            },
+            buffered: candidates.contains(&n),
+            freed: false,
+            children: children.to_vec(),
+        });
+        NODES.set(nodes.collect());
+        let mut cycles = Cycles {
+            candidates: candidates.iter().map(|&n| value(n)).collect(),
+            ..Cycles::default()
+        };
+        // SAFETY: the counts are exact, and `Checked` checks the rest.
+        unsafe { cycles.collect::<Checked>(&mut (), describe, &mut |_| {}) };
+        NODES.with_borrow(|nodes| nodes.iter().map(|n| n.freed).collect())
+    }
+
+    /// Garbage that refers to garbage collected before it does not make
+    /// the collector look at freed memory (#84).
+    #[test]
+    fn nothing_freed_is_looked_at() {
+        // Within one candidate's cycle.
+        assert_eq!(collect(&[&[1], &[0]], &[0], &[]), [true, true]);
+        // Through candidates that reach each other.
+        assert_eq!(
+            collect(&[&[1], &[2], &[0, 1]], &[2, 0, 1], &[]),
+            [true, true, true]
+        );
+        // From a later candidate's garbage to an earlier one's.
+        assert_eq!(collect(&[&[0], &[1, 0]], &[0, 1], &[]), [true, true]);
+        // What is held from outside stays, with what it reaches.
+        assert_eq!(
+            collect(&[&[1], &[0], &[2, 0]], &[0, 2], &[0]),
+            [false, false, true]
+        );
     }
 }
