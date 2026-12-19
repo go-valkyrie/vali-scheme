@@ -407,6 +407,42 @@ fn a_loader_that_waits_serves_libraries() {
     assert_eq!(cx.write_string(&result).unwrap(), "42");
 }
 
+/// A `cond-expand` test of a name only a macro made is put to a loader
+/// that waits, once, and the program built again with the answer (#68).
+#[test]
+fn a_loader_that_waits_answers_for_a_name_a_macro_made() {
+    /// A loader that waits, and the names it was asked for.
+    struct Asked(Slow, std::sync::Mutex<Vec<String>>);
+    impl Loader for Asked {
+        fn load(
+            &self,
+            name: &LibraryName,
+            importer: Option<&Identity>,
+        ) -> impl Future<Output = Result<Option<Source>, LoadError>> + Send {
+            self.1.lock().unwrap().push(name.to_string());
+            self.0.load(name, importer)
+        }
+    }
+    let program = format!(
+        "(import {BASE}) {IF_LIB}
+         (list (if-lib (opt feature) (quote yes) (quote no))
+               (if-lib (opt other) (quote yes) (quote no))
+               (if-lib (opt feature) (quote yes) (quote no)))"
+    );
+    let feature = "(define-library (opt feature)
+                     (import (scheme base)) (export) (begin))";
+    for (libraries, expected) in [
+        (vec![("(opt feature)", feature)], "(yes no yes)"),
+        (vec![], "(no no no)"),
+    ] {
+        let loader = Asked(Slow(Map(libraries)), Default::default());
+        assert_eq!(run_with(&program, &loader).unwrap(), expected);
+        let mut asked = loader.1.into_inner().unwrap();
+        asked.retain(|name| name.starts_with("(opt "));
+        assert_eq!(asked, ["(opt feature)", "(opt other)"]);
+    }
+}
+
 #[test]
 fn standard_libraries() {
     check(&[
