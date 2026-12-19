@@ -21,6 +21,24 @@
     {
       "unresolved": false,
       "key": {
+        "uuid": "749270f7_cec28c62",
+        "filename": "crates/vali-compiler/src/lib.rs",
+        "patchSetId": 4
+      },
+      "lineNbr": 724,
+      "author": {
+        "id": 1004381
+      },
+      "writtenOn": "2026-12-19T05:22:58Z",
+      "side": 1,
+      "message": "Done. `load_inner` now checks every library before it records any names or interfaces, and sets an interface only for a library it newly loads. Test: `a_refused_load_keeps_the_names_of_what_is_loaded`.",
+      "parentUuid": "c9135980_0c23d97b",
+      "revId": "4a0c800a2f29ee49e0bd483177ae362c9cdeb76a",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
+      "unresolved": false,
+      "key": {
         "uuid": "5fd45797_110490b7",
         "filename": "crates/vali-runtime/src/vm.rs",
         "patchSetId": 4
