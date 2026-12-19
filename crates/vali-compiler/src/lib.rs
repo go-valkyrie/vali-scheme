@@ -140,7 +140,7 @@ pub fn compile_program_with(
     let compiled = compile_with(source, identity, loader, artifacts, None, true);
     loader::if_at_once(compiled).unwrap_or_else(|| {
         Err(Diagnostic::new(
-            "a loader waited, and nothing here awaits it: use compile_program",
+            "a loader waited, and nothing here awaits it",
         ))
     })
 }
