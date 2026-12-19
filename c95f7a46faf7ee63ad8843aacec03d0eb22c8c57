@@ -21,6 +21,24 @@
     {
       "unresolved": false,
       "key": {
+        "uuid": "dc23c777_16bdb534",
+        "filename": "crates/vali-cli/src/main.rs",
+        "patchSetId": 4
+      },
+      "lineNbr": 340,
+      "author": {
+        "id": 1004381
+      },
+      "writtenOn": "2026-12-19T05:22:56Z",
+      "side": 1,
+      "message": "Done. The engine\u0027s standard error writer now flushes stdout before each write, which covers `run` and the REPL.",
+      "parentUuid": "c80fe3dd_94d09bfd",
+      "revId": "c95f7a46faf7ee63ad8843aacec03d0eb22c8c57",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
+      "unresolved": false,
+      "key": {
         "uuid": "188283bf_62c441f0",
         "filename": "crates/vali-compiler/src/repl.rs",
         "patchSetId": 4
