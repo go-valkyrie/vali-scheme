@@ -708,9 +708,15 @@ impl<S: Strategy> Cx<S> {
 
     /// Notes that the body of the library `identity`, registered with
     /// [`register_instantiating`](Cx::register_instantiating), returned.
+    /// Does nothing if the running task did not register it: a continuation
+    /// kept from an earlier run re-enters that run's loading, and another
+    /// task may be loading the library afresh.
     pub fn instantiated(&mut self, identity: &str) {
+        let registered = self.task.instantiating.len();
         self.task.instantiating.retain(|i| &**i != identity);
-        self.settle(identity);
+        if self.task.instantiating.len() < registered {
+            self.settle(identity);
+        }
     }
 
     /// Unregisters the library `identity` if its body has not returned,
