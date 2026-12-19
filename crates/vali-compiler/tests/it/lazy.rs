@@ -12,7 +12,7 @@ use vali_runtime::{
 struct Map(Vec<(&'static str, &'static str)>);
 
 impl Loader for Map {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         _importer: Option<&Identity>,
@@ -51,11 +51,11 @@ const IMPORT: &str = "(import (scheme base) (test lazy))";
 
 fn compile(program: &str) -> Program {
     let loader = Map(vec![("(test lazy)", LIBRARY)]);
-    compile_program(
+    pollster::block_on(compile_program(
         &format!("{IMPORT} {program}"),
         &Identity::new("main"),
         &loader,
-    )
+    ))
     .unwrap()
 }
 

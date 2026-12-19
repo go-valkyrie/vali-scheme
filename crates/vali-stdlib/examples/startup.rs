@@ -11,7 +11,7 @@ use vali_runtime::{Cx, DeferredHeadered, HeapConfig};
 struct NoLibraries;
 
 impl Loader for NoLibraries {
-    fn load(
+    async fn load(
         &self,
         _name: &LibraryName,
         _importer: Option<&Identity>,
@@ -44,8 +44,12 @@ fn main() {
         let mut load = Vec::new();
         for _ in 0..runs {
             let start = Instant::now();
-            let program = compile_program(source, &Identity::new("main"), &NoLibraries)
-                .unwrap_or_else(|e| panic!("{e}"));
+            let program = pollster::block_on(compile_program(
+                source,
+                &Identity::new("main"),
+                &NoLibraries,
+            ))
+            .unwrap_or_else(|e| panic!("{e}"));
             let compiled = Instant::now();
             let mut cx = Cx::<DeferredHeadered>::new(&HeapConfig::default());
             cx.install_primitives().expect("installing the primitives");
@@ -66,7 +70,7 @@ fn main() {
         let start = Instant::now();
         pollster::block_on(vali_compiler::Repl::<DeferredHeadered>::new(
             &HeapConfig::default(),
-            None,
+            vali_compiler::Chain::new(),
         ))
         .expect("starting the REPL");
         repl.push(start.elapsed());

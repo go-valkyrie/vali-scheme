@@ -8,7 +8,7 @@ use vali_runtime::{Cx, HeapConfig, NoCollection};
 struct Host;
 
 impl Loader for Host {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         _importer: Option<&Identity>,
@@ -29,7 +29,8 @@ impl Loader for Host {
 
 fn compile(source: &str) -> Program {
     vali_stdlib::install();
-    compile_program(source, &Identity::new("main"), &Host).unwrap_or_else(|e| panic!("{e}"))
+    pollster::block_on(compile_program(source, &Identity::new("main"), &Host))
+        .unwrap_or_else(|e| panic!("{e}"))
 }
 
 fn run(program: Program) -> String {
@@ -91,14 +92,24 @@ fn the_cache_holds_what_a_host_served_not_the_standard_libraries() {
     let cache = vali_compiler::Cache::new(&dir);
     let source = "(import (scheme base) (srfi 1) (scheme process-context))
          (list (fold + 0 '(1 2 3)) (get-environment-variable \"HOME\"))";
-    let cold = vali_compiler::compile_program_cached(source, &Identity::new("main"), &Host, &cache)
-        .unwrap_or_else(|e| panic!("{e}"));
+    let cold = pollster::block_on(vali_compiler::compile_program_cached(
+        source,
+        &Identity::new("main"),
+        &Host,
+        &cache,
+    ))
+    .unwrap_or_else(|e| panic!("{e}"));
     let stored: Vec<&str> = cold.cache.stored.iter().map(Identity::as_str).collect();
     assert_eq!(stored, ["host:process-context"]);
     assert!(loaded(&cold).contains(&"vali:srfi/1"));
     assert_eq!(run(cold), "(6 \"granted\")");
-    let warm = vali_compiler::compile_program_cached(source, &Identity::new("main"), &Host, &cache)
-        .unwrap_or_else(|e| panic!("{e}"));
+    let warm = pollster::block_on(vali_compiler::compile_program_cached(
+        source,
+        &Identity::new("main"),
+        &Host,
+        &cache,
+    ))
+    .unwrap_or_else(|e| panic!("{e}"));
     let hits: Vec<&str> = warm.cache.hits.iter().map(Identity::as_str).collect();
     assert_eq!(hits, ["host:process-context"]);
     assert!(warm.cache.stored.is_empty());

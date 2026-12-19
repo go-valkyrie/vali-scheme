@@ -106,7 +106,7 @@ fn library() -> NativeLibrary {
 struct Async;
 
 impl Loader for Async {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         _importer: Option<&Identity>,
@@ -151,7 +151,7 @@ const PROGRAM: &str = r#"(import (scheme base) (scheme write) (test async))
 
 /// An isolate with `PROGRAM` loaded and run, metered.
 fn program<S: Strategy>() -> (Isolate<S>, vali_runtime::ModuleId) {
-    let program = compile_program(PROGRAM, &Identity::new("async"), &Async)
+    let program = pollster::block_on(compile_program(PROGRAM, &Identity::new("async"), &Async))
         .unwrap_or_else(|e| panic!("{}", e.message));
     let isolate = Isolate::<S>::new(&HeapConfig {
         metered: true,
@@ -547,7 +547,7 @@ impl Store {
 struct Stores;
 
 impl Loader for Stores {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         _importer: Option<&Identity>,
@@ -569,7 +569,7 @@ fn the_bridge_macro_writes_async_bridges() {
                   (define (go)
                     (let ((s (make-store 40)))
                       (list (store-add s 2) (slow-length \"abc\") (slow-length \"ab\" \"cd\"))))";
-    let program = compile_program(source, &Identity::new("store"), &Stores)
+    let program = pollster::block_on(compile_program(source, &Identity::new("store"), &Stores))
         .unwrap_or_else(|e| panic!("{}", e.message));
     let isolate = Isolate::<PreciseHeadered>::new(&HeapConfig::default());
     let id = isolate
@@ -587,7 +587,7 @@ fn the_bridge_macro_writes_async_bridges() {
 struct One(Arc<NativeLibrary>);
 
 impl Loader for One {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         _importer: Option<&Identity>,
@@ -603,8 +603,12 @@ fn napping<R: Runtime>(
     library: NativeLibrary,
 ) -> Result<(Isolate<PreciseHeadered, R>, Handle), Error> {
     let source = "(import (scheme base) (test runtime)) (define (go) (+ 1 (nap 2)))";
-    let program = compile_program(source, &Identity::new("runtime"), &One(Arc::new(library)))
-        .unwrap_or_else(|e| panic!("{}", e.message));
+    let program = pollster::block_on(compile_program(
+        source,
+        &Identity::new("runtime"),
+        &One(Arc::new(library)),
+    ))
+    .unwrap_or_else(|e| panic!("{}", e.message));
     let isolate = Isolate::<PreciseHeadered, R>::new(&HeapConfig::default());
     let go = isolate.with(|cx| {
         cx.install_primitives()?;
@@ -637,8 +641,12 @@ fn timers<R: Runtime>() -> NativeLibrary {
 fn a_context_linked_before_it_is_an_isolate_is_checked() {
     let source = "(import (scheme base) (test runtime)) (define (go) (+ 1 (nap 2)))";
     let library = Arc::new(timers::<Tokio>());
-    let program = compile_program(source, &Identity::new("runtime"), &One(library))
-        .unwrap_or_else(|e| panic!("{}", e.message));
+    let program = pollster::block_on(compile_program(
+        source,
+        &Identity::new("runtime"),
+        &One(library),
+    ))
+    .unwrap_or_else(|e| panic!("{}", e.message));
     let mut cx = Cx::<PreciseHeadered>::new(&HeapConfig::default());
     cx.install_primitives().unwrap();
     vali_compiler::load(&mut cx, program).unwrap();
@@ -725,11 +733,11 @@ fn a_library_marked_for_two_runtimes_is_refused() {
 #[test]
 fn a_bare_context_links_any_library() {
     let source = "(import (scheme base) (test runtime)) (define (go) 1)";
-    let program = compile_program(
+    let program = pollster::block_on(compile_program(
         source,
         &Identity::new("runtime"),
         &One(Arc::new(timers::<Tokio>())),
-    )
+    ))
     .unwrap_or_else(|e| panic!("{}", e.message));
     let mut cx = Cx::<PreciseHeadered>::new(&HeapConfig::default());
     cx.install_primitives().unwrap();

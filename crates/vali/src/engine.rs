@@ -26,7 +26,8 @@ use vali_runtime::{
 ///     ))
 ///     .build();
 /// let isolate = engine.isolate()?;
-/// pollster::block_on(isolate.run(engine.compile("(import (app main))")?)?)?;
+/// let program = pollster::block_on(engine.compile("(import (app main))"))?;
+/// pollster::block_on(isolate.run(program)?)?;
 /// let double = isolate.function::<(i64,), i64>("(app main)", "double")?;
 /// assert_eq!(pollster::block_on(double.call((21,)))?, 42);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -129,6 +130,8 @@ impl Default for Engine {
 impl<S: Strategy, R: Runtime> Engine<S, R> {
     /// Compiles the program `source`, with the libraries it imports from
     /// the engine's loaders and Vali's own, and from the cache if it has one.
+    /// It awaits the loaders, then compiles, which takes a thread's time: an
+    /// async host that compiles much does it off the threads that serve.
     /// An error that it does not compile is [`Error::Compile`].
     ///
     /// The program's identity is `program`, and a library it defines in its
@@ -136,18 +139,20 @@ impl<S: Strategy, R: Runtime> Engine<S, R> {
     /// library `(h)`, differently, do not both run in one isolate, which
     /// refuses the second: compile them with [`Engine::compile_as`], each
     /// under an identity of its own.
-    pub fn compile(&self, source: &str) -> Result<Program, Error> {
-        self.compile_as(source, &Identity::new("program"))
+    pub async fn compile(&self, source: &str) -> Result<Program, Error> {
+        self.compile_as(source, &Identity::new("program")).await
     }
 
     /// As [`Engine::compile`], for a program whose identity is `identity`:
     /// what its errors and backtraces name it, and what a loader decides
     /// its includes by.
-    pub fn compile_as(&self, source: &str, identity: &Identity) -> Result<Program, Error> {
+    pub async fn compile_as(&self, source: &str, identity: &Identity) -> Result<Program, Error> {
         let loader = &*self.shared.loader;
         Ok(match &self.shared.cache {
-            Some(cache) => vali_compiler::compile_program_cached(source, identity, loader, cache)?,
-            None => vali_compiler::compile_program(source, identity, loader)?,
+            Some(cache) => {
+                vali_compiler::compile_program_cached(source, identity, loader, cache).await?
+            }
+            None => vali_compiler::compile_program(source, identity, loader).await?,
         })
     }
 
@@ -165,8 +170,8 @@ impl<S: Strategy, R: Runtime> Engine<S, R> {
     /// engine's loaders. Starting it imports all of R7RS-small, so it is a
     /// call into Scheme, and async.
     pub async fn repl(&self) -> Result<vali_compiler::Repl<S, R>, Error> {
-        let loader: Arc<dyn Loader + Send + Sync> = self.shared.loader.clone();
-        vali_compiler::Repl::in_isolate(self.raw_isolate()?, Some(loader)).await
+        let loader = Arc::clone(&self.shared.loader);
+        vali_compiler::Repl::in_isolate(self.raw_isolate()?, loader).await
     }
 
     /// A fresh runtime isolate, its primitives installed and its console
@@ -191,8 +196,8 @@ impl<S: Strategy, R: Runtime> Engine<S, R> {
     }
 
     /// The loaders, as compiling asks them.
-    pub fn loader(&self) -> Arc<dyn Loader + Send + Sync> {
-        self.shared.loader.clone()
+    pub fn loader(&self) -> &Chain {
+        &self.shared.loader
     }
 }
 
@@ -229,14 +234,9 @@ impl<S: Strategy, R: Runtime> Builder<S, R> {
 
     /// Serves libraries from `loader` too, asked after the loaders already
     /// given; Vali's own libraries come first, and no loader shadows them.
+    /// A host that keeps a share of it gives an `Arc` of one.
     pub fn loader(mut self, loader: impl Loader + Send + Sync + 'static) -> Builder<S, R> {
         self.loader = self.loader.with(loader);
-        self
-    }
-
-    /// As [`Builder::loader`], for a loader the host keeps a share of.
-    pub fn shared_loader(mut self, loader: Arc<dyn Loader + Send + Sync>) -> Builder<S, R> {
-        self.loader = self.loader.with_shared(loader);
         self
     }
 
@@ -390,7 +390,7 @@ impl<S: Strategy, R: Runtime> Isolate<S, R> {
     /// As [`Isolate::run`], with `options`: a fuel limit, say, which the
     /// libraries' bodies spend from too.
     pub fn run_with(&self, program: Program, options: CallOptions) -> Result<Call<R>, Error> {
-        let loader: Arc<dyn Loader + Send + Sync> = self.loader.clone();
+        let loader = Arc::clone(&self.loader);
         let (runner, pending) = self
             .isolate
             .with(|cx| vali_compiler::prepare_run(cx, program, loader))?;

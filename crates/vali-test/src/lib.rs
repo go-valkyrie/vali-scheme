@@ -172,7 +172,7 @@ fn install_runner<S: vali_runtime::Strategy>(
     host: &TestHost,
 ) -> Result<(), String> {
     let identity = vali_compiler::Identity::new("vali-test:runner");
-    let program = vali_compiler::compile_program(RUNNER, &identity, host)
+    let program = pollster::block_on(vali_compiler::compile_program(RUNNER, &identity, host))
         .map_err(|e| format!("compiling the test runner: {e}"))?;
     let id =
         vali_compiler::load_with(cx, program, Arc::new(host.clone())).map_err(|e| e.to_string())?;
@@ -184,8 +184,12 @@ fn install_runner<S: vali_runtime::Strategy>(
 /// returning how long running took.
 fn timed<S: vali_runtime::Strategy>(file: &TestFile, host: &TestHost) -> Result<Duration, String> {
     let identity = vali_compiler::Identity::new(&file.name);
-    let program = vali_compiler::compile_program(&file.source, &identity, host)
-        .map_err(|e| format!("compiling: {e}"))?;
+    let program = pollster::block_on(vali_compiler::compile_program(
+        &file.source,
+        &identity,
+        host,
+    ))
+    .map_err(|e| format!("compiling: {e}"))?;
     let mut cx = vali_runtime::Cx::<S>::new(&Default::default());
     cx.install_primitives().map_err(|e| e.to_string())?;
     install_runner(&mut cx, host)?;
@@ -254,8 +258,12 @@ fn run<S: vali_runtime::Strategy>(
     host: &TestHost,
 ) -> Result<(vali_runtime::Cx<S>, vali_runtime::ModuleId), String> {
     let identity = vali_compiler::Identity::new(&file.name);
-    let program = vali_compiler::compile_program(&file.source, &identity, host)
-        .map_err(|e| format!("compiling: {e}"))?;
+    let program = pollster::block_on(vali_compiler::compile_program(
+        &file.source,
+        &identity,
+        host,
+    ))
+    .map_err(|e| format!("compiling: {e}"))?;
     let mut cx = vali_runtime::Cx::<S>::new(&Default::default());
     cx.install_primitives()
         .map_err(|e| format!("under {}: {e}", S::NAME))?;
@@ -328,7 +336,7 @@ fn performance(file: &TestFile, host: &TestHost) -> Outcome {
         let mut best = Duration::MAX;
         for _ in 0..3 {
             let start = Instant::now();
-            vali_compiler::compile_program(&source, &identity, host)
+            pollster::block_on(vali_compiler::compile_program(&source, &identity, host))
                 .map_err(|e| format!("compiling (program n): {e}"))?;
             best = best.min(start.elapsed());
         }
@@ -575,7 +583,7 @@ impl TestHost {
 }
 
 impl vali_compiler::Loader for TestHost {
-    fn load(
+    async fn load(
         &self,
         name: &vali_compiler::LibraryName,
         _importer: Option<&vali_compiler::Identity>,
@@ -636,7 +644,7 @@ impl vali_compiler::Loader for TestHost {
     /// Files under the readable directory, if there is one, relative to the
     /// test's own directory; nothing else, `..` and links included, since
     /// paths are compared once resolved.
-    fn include(
+    async fn include(
         &self,
         path: &str,
         _from: &vali_compiler::Identity,

@@ -19,7 +19,7 @@ use vali_compiler::{
 struct NoLibraries;
 
 impl Loader for NoLibraries {
-    fn load(
+    async fn load(
         &self,
         _name: &LibraryName,
         _importer: Option<&Identity>,
@@ -154,7 +154,7 @@ struct Chain {
 }
 
 impl Loader for Chain {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         _importer: Option<&Identity>,
@@ -194,11 +194,11 @@ impl Loader for Chain {
 
 fn compile_chain(n: usize, reexport: bool) {
     let last = n - 1;
-    compile_program(
+    pollster::block_on(compile_program(
         &format!("(import (scheme base) (chain l{last})) (p{last} 1)"),
         &Identity::new("main"),
         &Chain { reexport },
-    )
+    ))
     .unwrap_or_else(|e| panic!("{}", e.message));
 }
 

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 
-use vali_compiler::{AsyncLoader, Identity, LibraryName, LoadError, Loader, Source};
+use vali_compiler::{Identity, LibraryName, LoadError, Loader, Source};
 use vali_runtime::bridge::Answer;
 use vali_runtime::{
     CallContext, Callable, Error, Handle, HeapConfig, Isolate, NativeLibrary, PreciseHeadered,
@@ -108,7 +108,7 @@ struct Slow {
     loads: AtomicUsize,
 }
 
-impl AsyncLoader for Slow {
+impl Loader for Slow {
     fn load(
         &self,
         name: &LibraryName,
@@ -203,12 +203,20 @@ fn isolate_with(
 ) -> (Isolate<PreciseHeadered>, vali_runtime::ModuleId) {
     struct Nothing;
     impl Loader for Nothing {
-        fn load(&self, _: &LibraryName, _: Option<&Identity>) -> Result<Option<Source>, LoadError> {
+        async fn load(
+            &self,
+            _: &LibraryName,
+            _: Option<&Identity>,
+        ) -> Result<Option<Source>, LoadError> {
             Ok(None)
         }
     }
-    let program = vali_compiler::compile_program(PROGRAM, &Identity::new("host"), &Nothing)
-        .unwrap_or_else(|e| panic!("{}", e.message));
+    let program = pollster::block_on(vali_compiler::compile_program(
+        PROGRAM,
+        &Identity::new("host"),
+        &Nothing,
+    ))
+    .unwrap_or_else(|e| panic!("{}", e.message));
     let isolate = Isolate::<PreciseHeadered>::new(&HeapConfig {
         metered,
         ..Default::default()
@@ -216,33 +224,12 @@ fn isolate_with(
     let id = isolate
         .with(|cx| {
             cx.install_primitives()?;
-            let id = vali_compiler::load_with_async(cx, program, Shared(loader))?;
+            let id = vali_compiler::load_with(cx, program, loader)?;
             cx.run(id)?;
             Ok(id)
         })
         .unwrap();
     (isolate, id)
-}
-
-/// The loader, shared with the test that counts its loads.
-struct Shared(Arc<Slow>);
-
-impl AsyncLoader for Shared {
-    fn load(
-        &self,
-        name: &LibraryName,
-        importer: Option<&Identity>,
-    ) -> impl Future<Output = Result<Option<Source>, LoadError>> + Send {
-        self.0.load(name, importer)
-    }
-
-    fn include(
-        &self,
-        path: &str,
-        from: &Identity,
-    ) -> impl Future<Output = Result<Option<String>, LoadError>> + Send {
-        self.0.include(path, from)
-    }
 }
 
 fn call(isolate: &Isolate<PreciseHeadered>, id: vali_runtime::ModuleId, name: &str) -> String {

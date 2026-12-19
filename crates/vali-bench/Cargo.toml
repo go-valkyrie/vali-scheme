@@ -13,6 +13,7 @@ publish = false
 counters = ["vali-runtime/counters"]
 
 [dependencies]
+pollster = "1.0.3"
 vali-compiler.workspace = true
 vali-runtime.workspace = true
 vali-stdlib.workspace = true

@@ -199,7 +199,9 @@ fn build(file: &str, mut options: Options) -> ExitCode {
         Ok(prepared) => prepared,
         Err(code) => return code,
     };
-    let program = match vali::compile::compile_program_cached(&source, &identity, &*host, &cache) {
+    let program = match pollster::block_on(vali::compile::compile_program_cached(
+        &source, &identity, &host, &cache,
+    )) {
         Ok(program) => program,
         Err(e) => {
             eprintln!("vali: {e}");
@@ -236,12 +238,12 @@ fn run(file: &str, args: Vec<String>, options: Options) -> ExitCode {
     let mut engine = Engine::builder()
         .strategy::<DeferredHeadered>()
         .prebuilt(std::env::var_os("VALI_NO_PREBUILT").is_none())
-        .shared_loader(host);
+        .loader(host);
     if let Some(cache) = cache {
         engine = engine.cache(cache);
     }
     let engine = engine.build();
-    let program = match engine.compile_as(&source, &identity) {
+    let program = match pollster::block_on(engine.compile_as(&source, &identity)) {
         Ok(program) => program,
         Err(e) => {
             eprintln!("vali: {e}");

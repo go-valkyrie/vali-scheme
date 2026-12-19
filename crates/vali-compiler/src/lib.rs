@@ -30,7 +30,7 @@ pub use cache::{Cache, CacheReport, CacheStats};
 #[doc(hidden)]
 pub use expand::MACRO_PRIMITIVES;
 pub use library::{LibraryName, NamePart};
-pub use loader::{AsyncLoader, Identity, LoadError, Loader, Source};
+pub use loader::{Identity, LoadError, Loader, Source};
 pub use loaders::{Chain, Directory, Libraries};
 pub use repl::Repl;
 pub use run::prepare_run;
@@ -128,7 +128,8 @@ pub struct Artifacts {
 
 /// As [`compile_internal_program`], loading each library that `artifacts`
 /// has an artifact for from it rather than compiling it, and writing each
-/// library's artifact if asked. For Vali's own tests and build.
+/// library's artifact if asked. For Vali's own tests and build, whose
+/// loaders answer at once.
 #[doc(hidden)]
 pub fn compile_program_with(
     source: &str,
@@ -136,7 +137,9 @@ pub fn compile_program_with(
     loader: &impl Loader,
     artifacts: &Artifacts,
 ) -> Result<Program, Diagnostic> {
-    compile_sync(source, identity, loader, artifacts, None, true)
+    loader::at_once(compile_with(
+        source, identity, loader, artifacts, None, true,
+    ))
 }
 
 /// Lets a program import `(vali primitive)`'s internal names, and imports
@@ -186,10 +189,10 @@ fn asked_twice(name: &LibraryName) -> Diagnostic {
     ))
 }
 
-/// Reads, fetches and builds the program `source` with a synchronous
-/// loader, once more for each library a `cond-expand` asks about that the
+/// Reads, fetches and builds the program `source`: the import graph is
+/// fetched first, awaiting the loader, then compiled, once more for each library a `cond-expand` asks about that the
 /// walk did not (`Attempt::Need`).
-fn compile_sync(
+async fn compile_with(
     source: &str,
     identity: &Identity,
     loader: &impl Loader,
@@ -206,6 +209,7 @@ fn compile_sync(
             make_internal(&mut program);
         }
         let graph = loader::fetch_seeded(&program, identity, loader, &mut sources, &seed)
+            .await
             .map_err(|e| e.located(&sources))?;
         match build(&program, graph, identity, sources, artifacts, cache) {
             Ok(built) => return Ok(built),
@@ -214,7 +218,7 @@ fn compile_sync(
                 if seed.contains_key(&name) {
                     return Err(asked_twice(&name));
                 }
-                let found = loader::ask(&program, &importer, &name, loader);
+                let found = loader::ask(&program, &importer, &name, loader).await;
                 seed.insert(name, found);
             }
         }
@@ -256,7 +260,7 @@ pub(crate) fn uses_syntax(module: &Module) -> bool {
 struct NoLibraries;
 
 impl Loader for NoLibraries {
-    fn load(
+    async fn load(
         &self,
         _name: &LibraryName,
         _importer: Option<&Identity>,
@@ -293,7 +297,7 @@ fn read(
 /// macros and the procedures implemented in Rust, as `(scheme base)` does,
 /// need nothing loaded. Otherwise, use [`compile_program`] and [`load`].
 pub fn compile(source: &str, name: &str) -> Result<Module, Diagnostic> {
-    let program = compile_program(source, &Identity::new(name), &NoLibraries)?;
+    let program = loader::at_once(compile_program(source, &Identity::new(name), &NoLibraries))?;
     let linked = program.body.variables.iter().find_map(|v| match &v.link {
         vali_bytecode::Link::Imported(library) => Some(library),
         _ => None,
@@ -312,13 +316,15 @@ pub fn compile(source: &str, name: &str) -> Result<Module, Diagnostic> {
 }
 
 /// Reads and compiles the program `source`, whose identity is `identity`,
-/// with the libraries it imports from `loader`.
-pub fn compile_program(
+/// with the libraries it imports from `loader`, which it awaits; compiling
+/// itself does not wait. A host with no executor drives it with any
+/// `block_on`.
+pub async fn compile_program(
     source: &str,
     identity: &Identity,
     loader: &impl Loader,
 ) -> Result<Program, Diagnostic> {
-    compile_sync(source, identity, loader, &Artifacts::default(), None, false)
+    compile_with(source, identity, loader, &Artifacts::default(), None, false).await
 }
 
 /// As [`compile_program`], for Vali's own tests: the program may import
@@ -330,42 +336,6 @@ pub fn compile_internal_program(
     loader: &impl Loader,
 ) -> Result<Program, Diagnostic> {
     compile_program_with(source, identity, loader, &Artifacts::default())
-}
-
-/// As [`compile_program`], with an asynchronous loader: the import graph
-/// is fetched first, awaiting the loader, then compiled.
-pub async fn compile_program_async(
-    source: &str,
-    identity: &Identity,
-    loader: &impl AsyncLoader,
-) -> Result<Program, Diagnostic> {
-    let mut seed = loader::Available::new();
-    loop {
-        let mut sources = vali_syntax::Sources::new();
-        let program = loader::program(&read(source, identity.as_str(), &mut sources)?)
-            .map_err(|e| e.located(&sources))?;
-        let graph = loader::fetch_async_seeded(&program, identity, loader, &mut sources, &seed)
-            .await
-            .map_err(|e| e.located(&sources))?;
-        match build(
-            &program,
-            graph,
-            identity,
-            sources,
-            &Artifacts::default(),
-            None,
-        ) {
-            Ok(built) => return Ok(built),
-            Err(Attempt::Failed(e)) => return Err(e),
-            Err(Attempt::Need(name, importer)) => {
-                if seed.contains_key(&name) {
-                    return Err(asked_twice(&name));
-                }
-                let found = loader::ask_async(&program, &importer, &name, loader).await;
-                seed.insert(name, found);
-            }
-        }
-    }
 }
 
 /// Expands and compiles each library of the graph, or loads it from its
@@ -507,13 +477,13 @@ fn build(
 /// from source, and its entry is replaced; [`Program::cache`] says which
 /// it was for each library. The cache is only ever an optimisation: what
 /// cannot be written is reported there, not raised.
-pub fn compile_program_cached(
+pub async fn compile_program_cached(
     source: &str,
     identity: &Identity,
     loader: &impl Loader,
     cache: &Cache,
 ) -> Result<Program, Diagnostic> {
-    compile_sync(
+    compile_with(
         source,
         identity,
         loader,
@@ -521,6 +491,7 @@ pub fn compile_program_cached(
         Some(cache),
         false,
     )
+    .await
 }
 
 /// What expanding a program and its libraries gives: the libraries'
@@ -617,27 +588,17 @@ pub fn load<S: vali_runtime::Strategy>(
     load_inner(cx, program, None)
 }
 
-/// As [`load_with`], with an asynchronous loader: `eval` awaits it to
-/// fetch what evaluated code imports, before expanding (ADR 0026 #28), so
-/// only a run a [`Call`](vali_runtime::Call) drives can evaluate code
-/// that imports a library the loader is slow to give.
-pub fn load_with_async<S: vali_runtime::Strategy>(
-    cx: &mut vali_runtime::Cx<S>,
-    program: Program,
-    loader: impl AsyncLoader + Send + Sync + 'static,
-) -> Result<vali_runtime::ModuleId, vali_runtime::Error> {
-    load_inner(cx, program, Some(Arc::new(eval::AsyncOf(loader))))
-}
-
 /// As [`load`], keeping `loader` for `eval`: evaluated code that imports a
 /// library not loaded yet fetches it there, and what it includes is read
-/// there too.
+/// there too. `eval` awaits the loader before it expands (ADR 0026 #28), so
+/// only a run a [`Call`](vali_runtime::Call) drives can evaluate code that
+/// imports a library the loader does not give at once.
 pub fn load_with<S: vali_runtime::Strategy>(
     cx: &mut vali_runtime::Cx<S>,
     program: Program,
-    loader: std::sync::Arc<dyn Loader + Send + Sync>,
+    loader: impl Loader + Send + Sync + 'static,
 ) -> Result<vali_runtime::ModuleId, vali_runtime::Error> {
-    load_inner(cx, program, Some(Arc::new(eval::SyncLoader(loader))))
+    load_inner(cx, program, Some(Arc::new(loader)))
 }
 
 /// Merges a program's syntax data for run time into the isolate's, so the
@@ -670,7 +631,7 @@ pub(crate) fn merge_syntax_data<S: vali_runtime::Strategy>(
 fn load_inner<S: vali_runtime::Strategy>(
     cx: &mut vali_runtime::Cx<S>,
     program: Program,
-    loader: Option<Arc<dyn eval::EvalLoader>>,
+    loader: Option<Arc<dyn loader::AnyLoader>>,
 ) -> Result<vali_runtime::ModuleId, vali_runtime::Error> {
     let Linked {
         libraries,
@@ -745,7 +706,7 @@ impl Names {
 pub(crate) fn link<S: vali_runtime::Strategy>(
     cx: &mut vali_runtime::Cx<S>,
     mut program: Program,
-    loader: Option<Arc<dyn eval::EvalLoader>>,
+    loader: Option<Arc<dyn loader::AnyLoader>>,
 ) -> Result<Linked, vali_runtime::Error> {
     phase::install(cx)?;
     if let Some(Evaluator(mut evaluator)) = program.evaluator.take() {

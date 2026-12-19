@@ -10,7 +10,7 @@ use vali_runtime::{
 struct NoLibraries;
 
 impl Loader for NoLibraries {
-    fn load(
+    async fn load(
         &self,
         _name: &LibraryName,
         _importer: Option<&Identity>,
@@ -1584,8 +1584,12 @@ fn keywords() {
 /// the compiling.
 fn check_each(prelude: &str, cases: &[(&str, &str)]) {
     fn under<S: Strategy>(source: &str, count: usize) -> Vec<Result<String, String>> {
-        let program = vali_compiler::compile_program(source, &Identity::new("test"), &NoLibraries)
-            .unwrap_or_else(|e| panic!("{source}\n{e}"));
+        let program = pollster::block_on(vali_compiler::compile_program(
+            source,
+            &Identity::new("test"),
+            &NoLibraries,
+        ))
+        .unwrap_or_else(|e| panic!("{source}\n{e}"));
         let mut cx = Cx::<S>::new(&HeapConfig::default());
         cx.install_primitives().unwrap();
         let id = vali_compiler::load(&mut cx, program).unwrap();
@@ -2057,8 +2061,12 @@ fn host_calls_start_afresh() {
             (define (handled)
               (with-exception-handler (lambda (e) 'handled) (lambda () (car 5))))
             (define (state) (list (p) log))";
-        let program =
-            vali_compiler::compile_program(source, &Identity::new("test"), &NoLibraries).unwrap();
+        let program = pollster::block_on(vali_compiler::compile_program(
+            source,
+            &Identity::new("test"),
+            &NoLibraries,
+        ))
+        .unwrap();
         let mut cx = Cx::<S>::new(&HeapConfig::default());
         cx.install_primitives().unwrap();
         let id = vali_compiler::load(&mut cx, program).unwrap();
@@ -2229,7 +2237,7 @@ impl Files {
 }
 
 impl Loader for Files {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         _importer: Option<&Identity>,
@@ -2249,7 +2257,7 @@ impl Loader for Files {
         }))
     }
 
-    fn include(&self, path: &str, _from: &Identity) -> Result<Option<String>, LoadError> {
+    async fn include(&self, path: &str, _from: &Identity) -> Result<Option<String>, LoadError> {
         Ok(Self::FILES
             .iter()
             .find(|(p, _)| *p == path && path != "secret.scm")
@@ -2258,8 +2266,12 @@ impl Loader for Files {
 }
 
 fn run_with_files(source: &str) -> Result<String, String> {
-    let program = vali_compiler::compile_program(source, &Identity::new("test"), &Files)
-        .map_err(|e| e.message)?;
+    let program = pollster::block_on(vali_compiler::compile_program(
+        source,
+        &Identity::new("test"),
+        &Files,
+    ))
+    .map_err(|e| e.message)?;
     let mut cx = Cx::<PreciseHeadered>::new(&HeapConfig::default());
     cx.install_primitives().map_err(|e| e.to_string())?;
     let id = vali_compiler::load(&mut cx, program).map_err(|e| e.to_string())?;
@@ -2320,11 +2332,11 @@ fn including_files() {
     // The host decides what may be read; by default, nothing.
     let error = run_with_files("(include \"secret.scm\") secret").unwrap_err();
     assert!(error.contains("test may not read secret.scm"), "{error}");
-    let error = vali_compiler::compile_program(
+    let error = pollster::block_on(vali_compiler::compile_program(
         "(include \"defs.scm\") included",
         &Identity::new("test"),
         &NoLibraries,
-    )
+    ))
     .unwrap_err()
     .message;
     assert!(error.contains("may not read defs.scm"), "{error}");
@@ -2335,7 +2347,7 @@ fn including_files() {
 struct Clock;
 
 impl Loader for Clock {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         _importer: Option<&Identity>,
@@ -2365,8 +2377,12 @@ impl Loader for Clock {
 /// Runs `source` with `loader` under every strategy, which must agree.
 fn run_loaded(source: &str, loader: &impl Loader) -> Result<String, Error> {
     fn under<S: Strategy>(source: &str, loader: &impl Loader) -> Result<String, Error> {
-        let program = vali_compiler::compile_program(source, &Identity::new("test"), loader)
-            .unwrap_or_else(|e| panic!("{source}\n{e}"));
+        let program = pollster::block_on(vali_compiler::compile_program(
+            source,
+            &Identity::new("test"),
+            loader,
+        ))
+        .unwrap_or_else(|e| panic!("{source}\n{e}"));
         let mut cx = Cx::<S>::new(&HeapConfig::default());
         cx.install_primitives()?;
         let id = vali_compiler::load(&mut cx, program)?;
@@ -2426,8 +2442,12 @@ fn exiting() {
                                              (lambda () (note 'inner))))
                              (lambda () (note 'outer))))"
         );
-        let program =
-            vali_compiler::compile_program(&source, &Identity::new("test"), &NoLibraries).unwrap();
+        let program = pollster::block_on(vali_compiler::compile_program(
+            &source,
+            &Identity::new("test"),
+            &NoLibraries,
+        ))
+        .unwrap();
         let mut cx = Cx::<PreciseHeadered>::new(&HeapConfig::default());
         cx.install_primitives().unwrap();
         let id = vali_compiler::load(&mut cx, program).unwrap();
@@ -2474,8 +2494,12 @@ fn a_panicking_primitive_poisons_the_isolate() {
              (lambda (e) (note 'handler) 'handled)
              (lambda () (f))))
          (define (fine) 'fine)";
-    let program =
-        vali_compiler::compile_program(source, &Identity::new("test"), &NoLibraries).unwrap();
+    let program = pollster::block_on(vali_compiler::compile_program(
+        source,
+        &Identity::new("test"),
+        &NoLibraries,
+    ))
+    .unwrap();
     let mut cx = Cx::<PreciseHeadered>::new(&HeapConfig::default());
     cx.install_primitives().unwrap();
     // SAFETY: neither procedure touches the heap.
@@ -2522,8 +2546,12 @@ fn a_panicking_primitive_poisons_the_isolate() {
     // Without a guard in the way the handler is not called either.
     let mut cx2 = Cx::<PreciseHeadered>::new(&HeapConfig::default());
     cx2.install_primitives().unwrap();
-    let program =
-        vali_compiler::compile_program(source, &Identity::new("test"), &NoLibraries).unwrap();
+    let program = pollster::block_on(vali_compiler::compile_program(
+        source,
+        &Identity::new("test"),
+        &NoLibraries,
+    ))
+    .unwrap();
     // SAFETY: as above.
     let panics = unsafe {
         cx2.define_native("panics", vali_bytecode::Arity::exactly(0), test_panic)
@@ -2638,8 +2666,12 @@ fn evaluating_with_a_loader() {
     let source = "(import (scheme base) (scheme eval))
                   (eval '(list value both extra) (environment '(scheme base) '(lib a)))";
     let with = |loader: Option<std::sync::Arc<Files>>| {
-        let program =
-            vali_compiler::compile_program(source, &Identity::new("test"), &NoLibraries).unwrap();
+        let program = pollster::block_on(vali_compiler::compile_program(
+            source,
+            &Identity::new("test"),
+            &NoLibraries,
+        ))
+        .unwrap();
         let mut cx = Cx::<PreciseHeadered>::new(&HeapConfig::default());
         cx.install_primitives().unwrap();
         let id = match loader {
@@ -2664,8 +2696,12 @@ fn evaluating_with_a_loader() {
                   (list (eval '(begin (include \"defs.scm\") included) env)
                         (guard (e ((error-object? e) (error-object-message e)))
                           (eval '(include \"secret.scm\") env)))";
-    let program =
-        vali_compiler::compile_program(source, &Identity::new("test"), &NoLibraries).unwrap();
+    let program = pollster::block_on(vali_compiler::compile_program(
+        source,
+        &Identity::new("test"),
+        &NoLibraries,
+    ))
+    .unwrap();
     let mut cx = Cx::<PreciseHeadered>::new(&HeapConfig::default());
     cx.install_primitives().unwrap();
     let id = vali_compiler::load_with(&mut cx, program, std::sync::Arc::new(Files)).unwrap();
@@ -2681,7 +2717,7 @@ fn evaluating_with_a_loader() {
 struct Changing(std::sync::atomic::AtomicBool);
 
 impl Loader for Changing {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         _importer: Option<&Identity>,
@@ -2698,7 +2734,7 @@ impl Loader for Changing {
         )
     }
 
-    fn include(&self, path: &str, _from: &Identity) -> Result<Option<String>, LoadError> {
+    async fn include(&self, path: &str, _from: &Identity) -> Result<Option<String>, LoadError> {
         match path {
             "flip" | "unflip" => self
                 .0
@@ -2730,8 +2766,12 @@ fn evaluated_cond_expand_follows_the_loader() {
                (_ (host \"unflip\"))
                (kept (probe)))
           (list before after imported kept))";
-    let program =
-        vali_compiler::compile_program(source, &Identity::new("test"), &NoLibraries).unwrap();
+    let program = pollster::block_on(vali_compiler::compile_program(
+        source,
+        &Identity::new("test"),
+        &NoLibraries,
+    ))
+    .unwrap();
     let mut cx = Cx::<PreciseHeadered>::new(&HeapConfig::default());
     cx.install_primitives().unwrap();
     let loader = std::sync::Arc::new(Changing(std::sync::atomic::AtomicBool::new(false)));
@@ -2742,14 +2782,14 @@ fn evaluated_cond_expand_follows_the_loader() {
 
 #[test]
 fn console_ports() {
-    let program = vali_compiler::compile_program(
+    let program = pollster::block_on(vali_compiler::compile_program(
         "(import (scheme base) (scheme write))
          (display \"out \") (write \"q\")
          (write-string \"err\" (current-error-port))
          (list (read-char) (read-line))",
         &Identity::new("test"),
         &NoLibraries,
-    )
+    ))
     .unwrap();
     let mut cx = Cx::<DeferredHeadered>::new(&HeapConfig::default());
     cx.install_primitives().unwrap();
@@ -2957,8 +2997,12 @@ fn epochs_run_mid_program() {
 
 /// The heap a program leaves behind under strategy `S`.
 fn bytes_after<S: Strategy>(source: &str) -> usize {
-    let program =
-        vali_compiler::compile_program(source, &Identity::new("test"), &NoLibraries).unwrap();
+    let program = pollster::block_on(vali_compiler::compile_program(
+        source,
+        &Identity::new("test"),
+        &NoLibraries,
+    ))
+    .unwrap();
     let mut cx = Cx::<S>::new(&HeapConfig::default());
     cx.install_primitives().unwrap();
     let id = vali_compiler::load(&mut cx, program).unwrap();
@@ -3023,8 +3067,12 @@ fn freed_continuations_stay_freed() {
 fn cycles_are_collected() {
     check(&[(CYCLES, "((150000 #t) 1 1)")]);
     fn live_after<S: Strategy<Heap = CountingHeap>>(source: &str) -> (usize, usize) {
-        let program =
-            vali_compiler::compile_program(source, &Identity::new("test"), &NoLibraries).unwrap();
+        let program = pollster::block_on(vali_compiler::compile_program(
+            source,
+            &Identity::new("test"),
+            &NoLibraries,
+        ))
+        .unwrap();
         let mut cx = Cx::<S>::new(&HeapConfig::default());
         cx.install_primitives().unwrap();
         let id = vali_compiler::load(&mut cx, program).unwrap();
@@ -3216,16 +3264,19 @@ fn frames_leave_nothing_counted() {
 /// from 1, spans in characters.
 #[test]
 fn source_locations() {
-    let error = vali_compiler::compile_program(
+    let error = pollster::block_on(vali_compiler::compile_program(
         "(define x 1)\n  (if)",
         &Identity::new("located"),
         &NoLibraries,
-    )
+    ))
     .unwrap_err();
     assert!(error.to_string().starts_with("located:2:3: "), "{error}");
-    let read_error =
-        vali_compiler::compile_program("(a\n (b", &Identity::new("unclosed"), &NoLibraries)
-            .unwrap_err();
+    let read_error = pollster::block_on(vali_compiler::compile_program(
+        "(a\n (b",
+        &Identity::new("unclosed"),
+        &NoLibraries,
+    ))
+    .unwrap_err();
     assert!(
         read_error
             .to_string()
@@ -3258,8 +3309,12 @@ fn backtraces_have_positions() {
 (define (g x)
   (+ 1 (f x)))
 (list (g 5))";
-    let program =
-        vali_compiler::compile_program(source, &Identity::new("located"), &NoLibraries).unwrap();
+    let program = pollster::block_on(vali_compiler::compile_program(
+        source,
+        &Identity::new("located"),
+        &NoLibraries,
+    ))
+    .unwrap();
     let mut cx = Cx::<NoCollection>::new(&HeapConfig::default());
     cx.install_primitives().unwrap();
     let id = vali_compiler::load(&mut cx, program).unwrap();

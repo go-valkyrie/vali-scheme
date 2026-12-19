@@ -109,7 +109,7 @@ pub(super) fn error(message: impl Into<String>, span: Option<Span>) -> Diagnosti
     }
 }
 
-/// Fetches the import graph of `program` with a synchronous loader.
+/// Fetches the import graph of `program` from a loader that answers at once.
 #[cfg(test)]
 pub(crate) fn fetch(
     program: &Program,
@@ -117,72 +117,35 @@ pub(crate) fn fetch(
     loader: &impl Loader,
     sources: &mut vali_syntax::Sources,
 ) -> Result<Graph> {
-    fetch_seeded(program, identity, loader, sources, &Available::new())
+    at_once(fetch_seeded(
+        program,
+        identity,
+        loader,
+        sources,
+        &Available::new(),
+    ))
 }
 
-/// As `fetch`, with the answers `seed` holds for libraries bodies'
-/// `cond-expand`s test, which expansion asked for after an earlier
-/// fetch (`ask`).
-pub(crate) fn fetch_seeded(
+/// Fetches the import graph of `program`, with the answers `seed` holds
+/// for libraries bodies' `cond-expand`s test, which expansion asked for
+/// after an earlier fetch (`ask`).
+pub(crate) async fn fetch_seeded(
     program: &Program,
     identity: &Identity,
     loader: &impl Loader,
     sources: &mut vali_syntax::Sources,
     seed: &Available,
 ) -> Result<Graph> {
-    fetch_beyond(program, identity, loader, sources, &|_| false, seed)
+    walk(program, identity, loader, sources, &|_| false, seed).await
 }
 
-/// As `fetch`, leaving out the libraries `known` says are compiled
+/// As `fetch_seeded`, leaving out the libraries `known` says are compiled
 /// already, and what only they import: evaluated code imports what the
-/// program has loaded without reading it again.
-pub(crate) fn fetch_beyond(
+/// program has loaded without reading it again (ADR 0026 #28).
+pub(crate) async fn fetch_beyond(
     program: &Program,
     identity: &Identity,
     loader: &impl Loader,
-    sources: &mut vali_syntax::Sources,
-    known: &impl Fn(&LibraryName) -> bool,
-    seed: &Available,
-) -> Result<Graph> {
-    let loader = Sync_(loader);
-    let future = pin!(walk(program, identity, &loader, sources, known, seed));
-    // A synchronous loader's futures are ready at once, so the walk never
-    // waits.
-    match future.poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(result) => result,
-        Poll::Pending => unreachable!("a synchronous loader never waits"),
-    }
-}
-
-/// Fetches the import graph of `program` with an asynchronous loader.
-#[cfg(test)]
-pub(crate) async fn fetch_async(
-    program: &Program,
-    identity: &Identity,
-    loader: &impl AsyncLoader,
-    sources: &mut vali_syntax::Sources,
-) -> Result<Graph> {
-    fetch_async_seeded(program, identity, loader, sources, &Available::new()).await
-}
-
-/// As `fetch_async`, with the answers `seed` holds (`fetch_seeded`).
-pub(crate) async fn fetch_async_seeded(
-    program: &Program,
-    identity: &Identity,
-    loader: &impl AsyncLoader,
-    sources: &mut vali_syntax::Sources,
-    seed: &Available,
-) -> Result<Graph> {
-    let loader = Async(loader);
-    walk(program, identity, &loader, sources, &|_| false, seed).await
-}
-
-/// As `fetch_beyond`, with any loader that fetches, awaiting it: what
-/// `eval` fetches with before it expands (ADR 0026 #28).
-pub(crate) async fn fetch_with(
-    program: &Program,
-    identity: &Identity,
-    loader: &impl Fetch,
     sources: &mut vali_syntax::Sources,
     known: &impl Fn(&LibraryName) -> bool,
 ) -> Result<Graph> {
@@ -194,35 +157,11 @@ pub(crate) async fn fetch_with(
 /// does if the library is Vali's, the program's own, or one the loader
 /// has. Expansion asks this for a name it made, which that walk could not
 /// see, and the answer is the same as the walk's would have been.
-pub(crate) fn ask(
+pub(crate) async fn ask(
     program: &Program,
     importer: &str,
     name: &LibraryName,
     loader: &impl Loader,
-) -> bool {
-    let loader = Sync_(loader);
-    let future = pin!(ask_with(program, importer, name, &loader));
-    match future.poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(found) => found,
-        Poll::Pending => unreachable!("a synchronous loader never waits"),
-    }
-}
-
-/// As `ask`, with an asynchronous loader.
-pub(crate) async fn ask_async(
-    program: &Program,
-    importer: &str,
-    name: &LibraryName,
-    loader: &impl AsyncLoader,
-) -> bool {
-    ask_with(program, importer, name, &Async(loader)).await
-}
-
-async fn ask_with(
-    program: &Program,
-    importer: &str,
-    name: &LibraryName,
-    loader: &impl Fetch,
 ) -> bool {
     is_standard(name)
         || program
@@ -230,7 +169,7 @@ async fn ask_with(
             .iter()
             .any(|d| library::form_name(d).is_ok_and(|n| n == *name))
         || matches!(
-            loader.fetch(name, Some(&Identity::new(importer))).await,
+            loader.load(name, Some(&Identity::new(importer))).await,
             Ok(Some(_))
         )
 }
@@ -309,7 +248,7 @@ pub(super) async fn read_includes(
     args: &[Datum],
     span: Span,
     from: &Identity,
-    loader: &impl Fetch,
+    loader: &impl Loader,
     sources: &mut vali_syntax::Sources,
     fingerprint: &mut Hasher,
 ) -> Result<Vec<Datum>> {
@@ -339,7 +278,7 @@ pub(super) async fn read_includes(
 pub(super) async fn resolve_library(
     datum: &Datum,
     identity: &Identity,
-    loader: &impl Fetch,
+    loader: &impl Loader,
     local: &HashSet<LibraryName>,
     sources: &mut vali_syntax::Sources,
     fingerprint: &mut Hasher,
@@ -411,7 +350,7 @@ pub(super) async fn cond_expand(
     clauses: &[Datum],
     span: Span,
     identity: &Identity,
-    loader: &impl Fetch,
+    loader: &impl Loader,
     local: &HashSet<LibraryName>,
     fingerprint: &mut Hasher,
 ) -> Result<Vec<Datum>> {
@@ -432,7 +371,7 @@ pub(super) async fn cond_expand(
         let found = is_standard(&name)
             || local.contains(&name)
             || loader
-                .fetch(&name, Some(identity))
+                .load(&name, Some(identity))
                 .await
                 .map_err(|e| error(format!("{name}: {e}"), Some(span)))?
                 .is_some();
@@ -459,7 +398,7 @@ pub(super) async fn cond_expand(
 pub(super) async fn fetch_includes(
     forms: &[Datum],
     from: &Identity,
-    loader: &impl Fetch,
+    loader: &impl Loader,
     local: &HashSet<LibraryName>,
     known: &impl Fn(&LibraryName) -> bool,
     includes: &mut Includes,
@@ -504,7 +443,7 @@ pub(super) async fn fetch_includes(
                                 let found = is_standard(&name)
                                     || local.contains(&name)
                                     || known(&name)
-                                    || matches!(loader.fetch(&name, Some(from)).await, Ok(Some(_)));
+                                    || matches!(loader.load(&name, Some(from)).await, Ok(Some(_)));
                                 available.insert(name, found);
                             }
                         }
@@ -554,7 +493,7 @@ pub(super) async fn fetch_includes(
 pub(super) async fn read_library(
     name: &LibraryName,
     source: &Source,
-    loader: &impl Fetch,
+    loader: &impl Loader,
     local: &HashSet<LibraryName>,
     sources: &mut vali_syntax::Sources,
 ) -> Result<(LibraryForm, Hasher)> {
@@ -609,7 +548,7 @@ pub(super) async fn read_library(
 pub(super) async fn walk(
     program: &Program,
     identity: &Identity,
-    loader: &impl Fetch,
+    loader: &impl Loader,
     sources: &mut vali_syntax::Sources,
     known: &impl Fn(&LibraryName) -> bool,
     seed: &Available,
@@ -676,7 +615,7 @@ pub(super) async fn walk(
             None => {
                 let fetched = if is_host_served(&name) || standard(&name).is_none() {
                     loader
-                        .fetch(&name, importer.as_ref())
+                        .load(&name, importer.as_ref())
                         .await
                         .map_err(|e| error(format!("{name}: {e}"), None))?
                 } else {

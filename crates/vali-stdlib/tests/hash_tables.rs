@@ -11,7 +11,7 @@ use vali_runtime::{
 struct NoHost;
 
 impl Loader for NoHost {
-    fn load(
+    async fn load(
         &self,
         _name: &LibraryName,
         _importer: Option<&Identity>,
@@ -22,8 +22,8 @@ impl Loader for NoHost {
 
 fn run<S: Strategy>(source: &str, max_bytes: Option<usize>) -> Result<String, Error> {
     vali_stdlib::install();
-    let program =
-        compile_program(source, &Identity::new("main"), &NoHost).unwrap_or_else(|e| panic!("{e}"));
+    let program = pollster::block_on(compile_program(source, &Identity::new("main"), &NoHost))
+        .unwrap_or_else(|e| panic!("{e}"));
     let mut cx = Cx::<S>::new(&HeapConfig {
         max_bytes,
         ..Default::default()

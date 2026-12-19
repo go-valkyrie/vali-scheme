@@ -9,7 +9,11 @@ use vali_compiler::{Identity, LibraryName, LoadError, Loader, Source};
 struct NoLibraries;
 
 impl Loader for NoLibraries {
-    fn load(&self, _: &LibraryName, _: Option<&Identity>) -> Result<Option<Source>, LoadError> {
+    async fn load(
+        &self,
+        _: &LibraryName,
+        _: Option<&Identity>,
+    ) -> Result<Option<Source>, LoadError> {
         Ok(None)
     }
 }
@@ -29,8 +33,12 @@ fn main() {
     // With a size, compile that once, for a profiler.
     if let Some(n) = std::env::args().nth(1) {
         let source = program(n.parse().expect("a size"));
-        vali_compiler::compile_program(&source, &Identity::new("scaling"), &NoLibraries)
-            .expect("compiles");
+        pollster::block_on(vali_compiler::compile_program(
+            &source,
+            &Identity::new("scaling"),
+            &NoLibraries,
+        ))
+        .expect("compiles");
         return;
     }
     let time = |n| {
@@ -38,8 +46,12 @@ fn main() {
         (0..3)
             .map(|_| {
                 let start = Instant::now();
-                vali_compiler::compile_program(&source, &Identity::new("scaling"), &NoLibraries)
-                    .expect("compiles");
+                pollster::block_on(vali_compiler::compile_program(
+                    &source,
+                    &Identity::new("scaling"),
+                    &NoLibraries,
+                ))
+                .expect("compiles");
                 start.elapsed()
             })
             .min()

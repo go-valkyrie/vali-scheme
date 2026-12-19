@@ -4,17 +4,14 @@ use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
-use vali_compiler::{
-    AsyncLoader, Identity, LibraryName, LoadError, Loader, Source, compile_program,
-    compile_program_async,
-};
+use vali_compiler::{Identity, LibraryName, LoadError, Loader, Source, compile_program};
 use vali_runtime::{Cx, Error, HeapConfig, NoCollection};
 
 /// Serves libraries from a list of names and texts.
 struct Map(Vec<(&'static str, &'static str)>);
 
 impl Loader for Map {
-    fn load(
+    async fn load(
         &self,
         name: &LibraryName,
         _importer: Option<&Identity>,
@@ -30,7 +27,8 @@ impl Loader for Map {
 
 /// Compiles and runs `source` with `loader`, returning what it writes.
 fn run_with(source: &str, loader: &impl Loader) -> Result<String, String> {
-    let program = compile_program(source, &Identity::new("main"), loader).map_err(|e| e.message)?;
+    let program = pollster::block_on(compile_program(source, &Identity::new("main"), loader))
+        .map_err(|e| e.message)?;
     let mut cx = Cx::<NoCollection>::new(&HeapConfig::default());
     cx.install_primitives().map_err(|e| e.to_string())?;
     let id = vali_compiler::load(&mut cx, program).map_err(|e| e.to_string())?;
@@ -363,16 +361,16 @@ fn only_valis_own_libraries_reach_the_primitives() {
     assert!(error.contains("%raise is not bound"), "{error}");
 }
 
-/// Serves libraries asynchronously, waiting once per load.
+/// Serves libraries, waiting once per load.
 struct Slow(Map);
 
-impl AsyncLoader for Slow {
+impl Loader for Slow {
     fn load(
         &self,
         name: &LibraryName,
         importer: Option<&Identity>,
     ) -> impl Future<Output = Result<Option<Source>, LoadError>> + Send {
-        let result = Loader::load(&self.0, name, importer);
+        let result = pollster::block_on(self.0.load(name, importer));
         let mut waited = false;
         std::future::poll_fn(move |cx| {
             if waited {
@@ -387,17 +385,13 @@ impl AsyncLoader for Slow {
 }
 
 #[test]
-fn an_async_loader_serves_libraries() {
+fn a_loader_that_waits_serves_libraries() {
     let loader = Slow(Map(vec![(
         "(answer)",
         "(define-library (answer) (import (vali core)) (export answer) (begin (define answer 42)))",
     )]));
     let main = Identity::new("main");
-    let mut future = pin!(compile_program_async(
-        "(import (answer)) answer",
-        &main,
-        &loader
-    ));
+    let mut future = pin!(compile_program("(import (answer)) answer", &main, &loader));
     let program = loop {
         if let Poll::Ready(result) = future
             .as_mut()
@@ -474,7 +468,7 @@ fn a_library_compiles_the_same_whatever_came_first() {
         ("(y)", Box::leak(y.into_boxed_str())),
     ]);
     let module_of_y = |program: &str| {
-        compile_program(program, &Identity::new("main"), &loader)
+        pollster::block_on(compile_program(program, &Identity::new("main"), &loader))
             .unwrap()
             .libraries
             .into_iter()
@@ -615,7 +609,8 @@ fn load_main(
     source: &str,
     loader: &impl Loader,
 ) -> Result<vali_runtime::ModuleId, String> {
-    let program = compile_program(source, &Identity::new("main"), loader).map_err(|e| e.message)?;
+    let program = pollster::block_on(compile_program(source, &Identity::new("main"), loader))
+        .map_err(|e| e.message)?;
     let id = vali_compiler::load(cx, program).map_err(|e| e.to_string())?;
     cx.run(id).map_err(|e| e.to_string())?;
     Ok(id)
@@ -680,7 +675,7 @@ fn a_changed_library_is_not_linked_silently() {
 #[test]
 fn the_internal_library_error_points_at_the_import() {
     let locate = |source: &str, loader: &Map| {
-        compile_program(source, &Identity::new("main"), loader)
+        pollster::block_on(compile_program(source, &Identity::new("main"), loader))
             .unwrap_err()
             .to_string()
     };
@@ -954,7 +949,12 @@ fn run_evaluating(
     Result<String, String>,
 ) {
     let loader = eval_libraries();
-    let program = compile_program(source, &Identity::new("main"), &Map(Vec::new())).unwrap();
+    let program = pollster::block_on(compile_program(
+        source,
+        &Identity::new("main"),
+        &Map(Vec::new()),
+    ))
+    .unwrap();
     let mut cx = Cx::<NoCollection>::new(&HeapConfig::default());
     cx.install_primitives().unwrap();
     let id = vali_compiler::load_with(&mut cx, program, loader).unwrap();

@@ -1,15 +1,15 @@
 //! Finding libraries (ADR 0009 #1 to #3).
 //!
-//! A host supplies a [`Loader`] or an [`AsyncLoader`]: given a library's
-//! name and the library importing it, it returns the library's source with
-//! a canonical [`Identity`], or nothing. Compiling a program first fetches
+//! A host supplies a [`Loader`]: given a library's name and the library
+//! importing it, it answers, as a future, with the library's source and a
+//! canonical [`Identity`], or nothing. Compiling a program first fetches
 //! its whole import graph, awaiting the loader as it goes, then expands and
 //! compiles with everything in memory, so the expander never awaits.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
@@ -122,7 +122,34 @@ impl fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
-/// Finds libraries, synchronously.
+/// Finds libraries. Its answers are futures, which can run on a
+/// multi-threaded executor, so a loader can fetch over the network without
+/// holding up a thread. One that blocks, as reading files does, hands its
+/// work to a thread pool, as [`Directory`](crate::Directory) does.
+///
+/// An implementation writes its methods as `async fn`s:
+///
+/// ```
+/// use vali_compiler::{Identity, LibraryName, LoadError, Loader, Source};
+///
+/// struct Greeting;
+///
+/// impl Loader for Greeting {
+///     async fn load(
+///         &self,
+///         name: &LibraryName,
+///         _importer: Option<&Identity>,
+///     ) -> Result<Option<Source>, LoadError> {
+///         Ok((name.to_string() == "(greeting)").then(|| {
+///             Source::scheme(
+///                 Identity::new("greeting"),
+///                 "(define-library (greeting) (import (scheme base)) (export hi)
+///                    (begin (define hi \"hello\")))",
+///             )
+///         }))
+///     }
+/// }
+/// ```
 pub trait Loader {
     /// The source of the library `name`, which `importer` imports (`None`
     /// for a program), or `None` if this loader has no such library.
@@ -130,7 +157,7 @@ pub trait Loader {
         &self,
         name: &LibraryName,
         importer: Option<&Identity>,
-    ) -> std::result::Result<Option<Source>, LoadError>;
+    ) -> impl Future<Output = std::result::Result<Option<Source>, LoadError>> + Send;
 
     /// The text of the file at `path`, which the library or program
     /// `from` includes (R7RS 4.1.7 and 5.6.1), or `None` if `from` may not
@@ -141,41 +168,20 @@ pub trait Loader {
         &self,
         path: &str,
         from: &Identity,
-    ) -> std::result::Result<Option<String>, LoadError> {
-        let _ = (path, from);
-        Ok(None)
-    }
-}
-
-/// Finds libraries, asynchronously: the same shape as [`Loader`], with the
-/// result as a future that can run on a multi-threaded executor. Every
-/// `Loader` that is `Sync` is one.
-pub trait AsyncLoader {
-    /// As [`Loader::load`].
-    fn load(
-        &self,
-        name: &LibraryName,
-        importer: Option<&Identity>,
-    ) -> impl Future<Output = std::result::Result<Option<Source>, LoadError>> + Send;
-
-    /// As [`Loader::include`].
-    fn include(
-        &self,
-        path: &str,
-        from: &Identity,
     ) -> impl Future<Output = std::result::Result<Option<String>, LoadError>> + Send {
         let _ = (path, from);
         std::future::ready(Ok(None))
     }
 }
 
-impl<L: Loader + Sync> AsyncLoader for L {
+/// A loader the host keeps a share of.
+impl<L: Loader + Send + Sync> Loader for Arc<L> {
     fn load(
         &self,
         name: &LibraryName,
         importer: Option<&Identity>,
     ) -> impl Future<Output = std::result::Result<Option<Source>, LoadError>> + Send {
-        std::future::ready(Loader::load(self, name, importer))
+        (**self).load(name, importer)
     }
 
     fn include(
@@ -183,63 +189,56 @@ impl<L: Loader + Sync> AsyncLoader for L {
         path: &str,
         from: &Identity,
     ) -> impl Future<Output = std::result::Result<Option<String>, LoadError>> + Send {
-        std::future::ready(Loader::include(self, path, from))
+        (**self).include(path, from)
     }
 }
 
-/// What fetching needs from a loader of either kind.
-pub(crate) trait Fetch {
-    fn fetch(
-        &self,
-        name: &LibraryName,
-        importer: Option<&Identity>,
-    ) -> impl Future<Output = std::result::Result<Option<Source>, LoadError>>;
+/// A future that owns what it needs, of a type left out.
+pub(crate) type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
-    fn include(
-        &self,
-        path: &str,
-        from: &Identity,
-    ) -> impl Future<Output = std::result::Result<Option<String>, LoadError>>;
+/// A loader of a type left out, which `Loader` cannot be, as its futures
+/// are of types of their own: what a `Chain` asks, and `eval` keeps in the
+/// isolate. Its futures own what they need, so a call can hold one across
+/// polls.
+pub(crate) trait AnyLoader: Send + Sync {
+    fn load_owned(
+        self: Arc<Self>,
+        name: LibraryName,
+        importer: Option<Identity>,
+    ) -> BoxFuture<std::result::Result<Option<Source>, LoadError>>;
+
+    fn include_owned(
+        self: Arc<Self>,
+        path: String,
+        from: Identity,
+    ) -> BoxFuture<std::result::Result<Option<String>, LoadError>>;
 }
 
-/// A synchronous loader, which needn't be `Sync`.
-struct Sync_<'a, L>(&'a L);
-
-impl<L: Loader> Fetch for Sync_<'_, L> {
-    fn fetch(
-        &self,
-        name: &LibraryName,
-        importer: Option<&Identity>,
-    ) -> impl Future<Output = std::result::Result<Option<Source>, LoadError>> {
-        std::future::ready(self.0.load(name, importer))
+impl<L: Loader + Send + Sync + 'static> AnyLoader for L {
+    fn load_owned(
+        self: Arc<Self>,
+        name: LibraryName,
+        importer: Option<Identity>,
+    ) -> BoxFuture<std::result::Result<Option<Source>, LoadError>> {
+        Box::pin(async move { Loader::load(&*self, &name, importer.as_ref()).await })
     }
 
-    fn include(
-        &self,
-        path: &str,
-        from: &Identity,
-    ) -> impl Future<Output = std::result::Result<Option<String>, LoadError>> {
-        std::future::ready(self.0.include(path, from))
+    fn include_owned(
+        self: Arc<Self>,
+        path: String,
+        from: Identity,
+    ) -> BoxFuture<std::result::Result<Option<String>, LoadError>> {
+        Box::pin(async move { Loader::include(&*self, &path, &from).await })
     }
 }
 
-struct Async<'a, L>(&'a L);
-
-impl<L: AsyncLoader> Fetch for Async<'_, L> {
-    fn fetch(
-        &self,
-        name: &LibraryName,
-        importer: Option<&Identity>,
-    ) -> impl Future<Output = std::result::Result<Option<Source>, LoadError>> {
-        AsyncLoader::load(self.0, name, importer)
-    }
-
-    fn include(
-        &self,
-        path: &str,
-        from: &Identity,
-    ) -> impl Future<Output = std::result::Result<Option<String>, LoadError>> {
-        AsyncLoader::include(self.0, path, from)
+/// What `future` answers, where nothing can await it: one that asks only
+/// loaders that answer at once, such as those of Vali's own tests and
+/// build.
+pub(crate) fn at_once<T>(future: impl Future<Output = T>) -> T {
+    match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(value) => value,
+        Poll::Pending => panic!("a loader waited where nothing can await it"),
     }
 }
 
@@ -459,17 +458,14 @@ pub(crate) fn standard_form(
 ) -> Result<LibraryForm> {
     let source = standard(name).ok_or_else(|| error(format!("{name} is not standard"), None))?;
     let local = HashSet::new();
-    let future = pin!(read_library(
+    at_once(read_library(
         name,
         &source,
-        &Sync_(&crate::NoLibraries),
+        &crate::NoLibraries,
         &local,
         sources,
-    ));
-    match future.poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(result) => result.map(|(form, _)| form),
-        Poll::Pending => unreachable!("a synchronous loader never waits"),
-    }
+    ))
+    .map(|(form, _)| form)
 }
 
 #[cfg(test)]
@@ -482,7 +478,7 @@ mod tests {
     struct Map(Vec<(&'static str, &'static str)>);
 
     impl Loader for Map {
-        fn load(
+        async fn load(
             &self,
             name: &LibraryName,
             _importer: Option<&Identity>,
@@ -588,17 +584,17 @@ mod tests {
         );
     }
 
-    /// An asynchronous loader whose every load waits once before it is
+    /// A loader whose every load waits once before it is
     /// ready, as a network fetch would.
     struct Slow(Map);
 
-    impl AsyncLoader for Slow {
+    impl Loader for Slow {
         fn load(
             &self,
             name: &LibraryName,
             importer: Option<&Identity>,
         ) -> impl Future<Output = std::result::Result<Option<Source>, LoadError>> + Send {
-            let result = Loader::load(&self.0, name, importer);
+            let result = at_once(self.0.load(name, importer));
             let mut waited = false;
             std::future::poll_fn(move |cx| {
                 if waited {
@@ -628,31 +624,19 @@ mod tests {
     }
 
     #[test]
-    fn an_async_loader_is_awaited() {
+    fn a_loader_is_awaited() {
         let program = read("(import (a))");
         let loader = Slow(libraries());
-        let (graph, polls) = block_on(fetch_async(
+        let (graph, polls) = block_on(fetch_seeded(
             &program,
             &Identity::new("main"),
             &loader,
             &mut vali_syntax::Sources::new(),
+            &Available::new(),
         ));
         assert_eq!(names(&graph.unwrap()), ["(c)", "(b)", "(a)"]);
         // One wait per library fetched.
         assert_eq!(polls, 4);
-    }
-
-    #[test]
-    fn a_sync_loader_also_works_asynchronously() {
-        let program = read("(import (a))");
-        let (graph, polls) = block_on(fetch_async(
-            &program,
-            &Identity::new("main"),
-            &libraries(),
-            &mut vali_syntax::Sources::new(),
-        ));
-        assert_eq!(names(&graph.unwrap()), ["(c)", "(b)", "(a)"]);
-        assert_eq!(polls, 1);
     }
 
     /// The prebuilt artifacts are compiled where they are built, and

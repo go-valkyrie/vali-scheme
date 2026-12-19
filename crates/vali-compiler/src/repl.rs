@@ -8,8 +8,6 @@
 //! ...)` adds to what the environment imports. The `vali` command's REPL is
 //! this, over standard input.
 
-use std::sync::Arc;
-
 use vali_runtime::{Callable, Error, HeapConfig, Isolate, Runtime, Smol, Strategy};
 use vali_syntax::{LexErrorKind, ParseErrorKind, ReadErrorKind, SourceId};
 
@@ -52,12 +50,12 @@ impl<S: Strategy, R: Runtime> std::fmt::Debug for Repl<S, R> {
 }
 
 impl<S: Strategy, R: Runtime> Repl<S, R> {
-    /// A REPL in a fresh isolate set up by `config`. `loader`, if any,
-    /// serves the libraries `(import ...)` asks for beyond Vali's own, and
-    /// what evaluated code includes.
+    /// A REPL in a fresh isolate set up by `config`. `loader` serves the
+    /// libraries `(import ...)` asks for beyond Vali's own, and what
+    /// evaluated code includes; an empty [`Chain`](crate::Chain) has none.
     pub async fn new(
         config: &HeapConfig,
-        loader: Option<Arc<dyn Loader + Send + Sync>>,
+        loader: impl Loader + Send + Sync + 'static,
     ) -> Result<Repl<S, R>, Error> {
         let isolate = Isolate::<S, R>::new(config);
         isolate.with(|cx| cx.install_primitives())?;
@@ -69,17 +67,14 @@ impl<S: Strategy, R: Runtime> Repl<S, R> {
     /// is as for [`Repl::new`].
     pub async fn in_isolate(
         isolate: Isolate<S, R>,
-        loader: Option<Arc<dyn Loader + Send + Sync>>,
+        loader: impl Loader + Send + Sync + 'static,
     ) -> Result<Repl<S, R>, Error> {
         let identity = Identity::new("vali:repl");
-        let fetcher = crate::eval::Fetcher(loader.as_deref());
-        let program = crate::compile_program(BOOT, &identity, &fetcher)
+        let program = crate::compile_program(BOOT, &identity, &loader)
+            .await
             .map_err(|e| Error::scheme(format!("starting the REPL: {e}")))?;
         let (id, body) = isolate.with(|cx| {
-            let id = match loader {
-                Some(loader) => crate::load_with(cx, program, loader)?,
-                None => crate::load(cx, program)?,
-            };
+            let id = crate::load_with(cx, program, loader)?;
             Ok((id, cx.module_body(id)?))
         })?;
         isolate.callable(&body).call([]).await?;

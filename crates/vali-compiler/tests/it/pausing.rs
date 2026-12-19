@@ -11,7 +11,7 @@ use vali_runtime::{
 struct NoLibraries;
 
 impl Loader for NoLibraries {
-    fn load(
+    async fn load(
         &self,
         _name: &LibraryName,
         _importer: Option<&Identity>,
@@ -38,8 +38,12 @@ const PROGRAM: &str = r#"(import (scheme base))
 
 /// An isolate with `PROGRAM` loaded and run, and a procedure of it.
 fn program<S: Strategy>() -> (Cx<S>, vali_runtime::ModuleId) {
-    let program = compile_program(PROGRAM, &Identity::new("pausing"), &NoLibraries)
-        .unwrap_or_else(|e| panic!("{}", e.message));
+    let program = pollster::block_on(compile_program(
+        PROGRAM,
+        &Identity::new("pausing"),
+        &NoLibraries,
+    ))
+    .unwrap_or_else(|e| panic!("{}", e.message));
     let mut cx = Cx::<S>::new(&HeapConfig {
         metered: true,
         ..Default::default()
