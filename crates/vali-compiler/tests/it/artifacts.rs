@@ -843,3 +843,27 @@ fn more_datum_labels_than_the_limit_cannot_be_written() {
     let e = e.message;
     assert!(e.contains("datum labels"), "{e}");
 }
+
+/// A loader that waits, given where nothing can await it, is an error, not
+/// a panic.
+#[test]
+fn a_loader_that_waits_is_refused_where_nothing_awaits() {
+    struct Waits;
+    impl Loader for Waits {
+        async fn load(
+            &self,
+            _name: &LibraryName,
+            _importer: Option<&Identity>,
+        ) -> Result<Option<Source>, LoadError> {
+            std::future::pending().await
+        }
+    }
+    let error = compile_program_with(
+        "(import (app slow))",
+        &Identity::new("main"),
+        &Waits,
+        &Artifacts::default(),
+    )
+    .unwrap_err();
+    assert!(error.message.contains("a loader waited"), "{error}");
+}

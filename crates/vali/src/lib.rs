@@ -10,8 +10,9 @@
 //!
 //! Every call into Scheme is a [`Call`], a future: running a program, and
 //! calling a procedure a library exports. Compiling is async too, as it
-//! awaits the loaders. Async hosts await both, and a synchronous host drives
-//! them with any executor's `block_on`, such as `pollster`'s. On [`Smol`], the default runtime, nothing else is needed.
+//! awaits the loaders. Async hosts await both, and a synchronous host
+//! drives them with any executor's `block_on`, such as `pollster`'s. On
+//! [`Smol`], the default runtime, nothing else is needed.
 //! [`Isolate::function`] gives a [`SchemeFn`], which takes and returns
 //! Rust types.
 //!

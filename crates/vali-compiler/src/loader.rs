@@ -236,9 +236,14 @@ impl<L: Loader + Send + Sync + 'static> AnyLoader for L {
 /// loaders that answer at once, such as those of Vali's own tests and
 /// build.
 pub(crate) fn at_once<T>(future: impl Future<Output = T>) -> T {
+    if_at_once(future).expect("a loader waited where nothing can await it")
+}
+
+/// As [`at_once`], or `None` if a loader waits.
+pub(crate) fn if_at_once<T>(future: impl Future<Output = T>) -> Option<T> {
     match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(value) => value,
-        Poll::Pending => panic!("a loader waited where nothing can await it"),
+        Poll::Ready(value) => Some(value),
+        Poll::Pending => None,
     }
 }
 

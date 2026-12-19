@@ -654,7 +654,7 @@ fn a_context_linked_before_it_is_an_isolate_is_checked() {
 }
 
 /// A library built for one runtime links only into isolates on it, where
-/// its futures can run (ADR 0026 #2).
+/// its futures can run (ADR 0026 #3).
 #[test]
 fn a_library_links_only_into_isolates_on_its_runtime() {
     let error = napping::<Smol>(timers::<Tokio>()).unwrap_err();

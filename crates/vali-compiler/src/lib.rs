@@ -129,7 +129,7 @@ pub struct Artifacts {
 /// As [`compile_internal_program`], loading each library that `artifacts`
 /// has an artifact for from it rather than compiling it, and writing each
 /// library's artifact if asked. For Vali's own tests and build, whose
-/// loaders answer at once.
+/// loaders answer at once: one that waits is an error.
 #[doc(hidden)]
 pub fn compile_program_with(
     source: &str,
@@ -137,9 +137,12 @@ pub fn compile_program_with(
     loader: &impl Loader,
     artifacts: &Artifacts,
 ) -> Result<Program, Diagnostic> {
-    loader::at_once(compile_with(
-        source, identity, loader, artifacts, None, true,
-    ))
+    let compiled = compile_with(source, identity, loader, artifacts, None, true);
+    loader::if_at_once(compiled).unwrap_or_else(|| {
+        Err(Diagnostic::new(
+            "a loader waited, and nothing here awaits it: use compile_program",
+        ))
+    })
 }
 
 /// Lets a program import `(vali primitive)`'s internal names, and imports
@@ -190,8 +193,9 @@ fn asked_twice(name: &LibraryName) -> Diagnostic {
 }
 
 /// Reads, fetches and builds the program `source`: the import graph is
-/// fetched first, awaiting the loader, then compiled, once more for each library a `cond-expand` asks about that the
-/// walk did not (`Attempt::Need`).
+/// fetched first, awaiting the loader, then compiled, once more for each
+/// library a `cond-expand` asks about that the walk did not
+/// (`Attempt::Need`).
 async fn compile_with(
     source: &str,
     identity: &Identity,

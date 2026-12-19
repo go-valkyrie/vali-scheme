@@ -289,9 +289,11 @@ impl<S: Strategy, R: Runtime> Builder<S, R> {
         self
     }
 
-    /// Sets up each isolate's heap by `heap`.
+    /// Sets up each isolate's heap by `heap`. Isolates count fuel if it
+    /// says so or [`metered`](Self::metered) does, in either order.
     pub fn heap(mut self, heap: HeapConfig) -> Builder<S, R> {
-        self.heap = heap;
+        let metered = self.heap.metered || heap.metered;
+        self.heap = HeapConfig { metered, ..heap };
         self
     }
 
@@ -436,6 +438,18 @@ impl LibraryRef for &str {
         LibraryName::parse(self)
             .map(|name| name.parts())
             .ok_or_else(|| Error::scheme(format!("{self:?} is not a library name")))
+    }
+}
+
+impl LibraryRef for &String {
+    fn parts(&self) -> Result<Vec<String>, Error> {
+        self.as_str().parts()
+    }
+}
+
+impl LibraryRef for String {
+    fn parts(&self) -> Result<Vec<String>, Error> {
+        self.as_str().parts()
     }
 }
 

@@ -105,7 +105,8 @@ fn a_host_calls_a_library_by_name() {
 /// engine's libraries too.
 #[test]
 fn loaders_chain() {
-    let dir = std::env::temp_dir().join(format!("vali-loaders-{}", std::process::id()));
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("host-loaders");
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("app")).unwrap();
     std::fs::write(
         dir.join("app/util.sld"),
@@ -141,8 +142,27 @@ fn loaders_chain() {
     .unwrap();
     let result = pollster::block_on(isolate.run(program).unwrap()).unwrap();
     let result = isolate.with(|cx| cx.write_string(&result)).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(result, "(42 memory 10)");
+}
+
+/// The builder's `metered` holds whether the heap is set up before or
+/// after it, and a library may be named by a `String`.
+#[test]
+fn metering_outlasts_the_heaps_configuration() {
+    let heap = vali::HeapConfig::default;
+    for (builder, metered) in [
+        (Engine::builder().metered().heap(heap()), true),
+        (Engine::builder().heap(heap()).metered(), true),
+        (Engine::builder().heap(heap()), false),
+    ] {
+        let isolate = builder.build().isolate().unwrap();
+        assert_eq!(isolate.fuel_used().is_some(), metered);
+        let name = format!("({} base)", "scheme");
+        let error = isolate.callable_named(&name, "car").unwrap_err();
+        let owned = isolate.callable_named(name, "car").unwrap_err();
+        assert!(error.to_string().contains("(scheme base)"), "{error}");
+        assert_eq!(error.to_string(), owned.to_string());
+    }
 }
 
 /// Compiling and running fail with one error type, so `?` covers both; a

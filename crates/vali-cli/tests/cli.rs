@@ -1,6 +1,6 @@
 //! The `vali` command, run on piped input.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -56,6 +56,34 @@ fn a_session() {
     assert_eq!(code, Some(4));
     assert_eq!(out, "2432902008176640000\nhi\n1\n2\n(0 1 2)\n");
     assert_eq!(err, "error: car: expected a pair, got 1\n");
+}
+
+/// What is written to standard output comes before what is written to
+/// standard error after it, even with no newline between, when both go to
+/// one place.
+#[test]
+fn output_and_errors_come_in_order() {
+    let (mut reader, writer) = std::io::pipe().expect("a pipe");
+    let mut child = command()
+        .stdin(Stdio::piped())
+        .stdout(writer.try_clone().expect("the pipe again"))
+        .stderr(writer)
+        .spawn()
+        .expect("vali runs");
+    child
+        .stdin
+        .take()
+        .expect("a pipe")
+        .write_all(
+            b"(begin (display \"a\") (write-string \"b\" (current-error-port))
+                     (display \"c\") (newline))",
+        )
+        .expect("vali reads its input");
+    // Ends once the child has: the command, which held the writers, is gone.
+    let mut both = String::new();
+    reader.read_to_string(&mut both).expect("text");
+    assert!(child.wait().expect("vali ends").success());
+    assert_eq!(both, "abc\n");
 }
 
 #[test]

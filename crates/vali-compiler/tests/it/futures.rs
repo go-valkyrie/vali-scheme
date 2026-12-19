@@ -750,6 +750,25 @@ fn busy_tasks_take_turns() {
     assert_eq!(log(Some(u64::MAX)), "(a a a a b b b b)");
 }
 
+/// A call gives back the slice it was set, the default one included.
+#[test]
+fn a_call_keeps_the_slice_it_was_given() {
+    let (isolate, go, _) = load::<PreciseHeadered>("(define (go) 1)");
+    for slice in [
+        None,
+        Some(vali_runtime::DEFAULT_SLICE),
+        Some(10),
+        Some(u64::MAX),
+    ] {
+        let options = CallOptions {
+            slice,
+            ..CallOptions::default()
+        };
+        let call = isolate.callable(&go).call_with([], options);
+        assert_eq!(call.options().slice, slice);
+    }
+}
+
 /// The call's own task is preempted too, so a task it spawned progresses
 /// while it is busy.
 #[test]

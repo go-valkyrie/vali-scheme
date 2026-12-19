@@ -111,6 +111,8 @@ pub(crate) struct Account {
     poll_budget: AtomicU64,
     /// The slice, `u64::MAX` for none.
     slice: AtomicU64,
+    /// Whether the slice was left to be the default.
+    default_slice: AtomicBool,
     /// How many tasks `spawn` started in the chain have not ended.
     live: AtomicUsize,
     /// Set once the root call has completed or been dropped: the calls in
@@ -152,6 +154,7 @@ impl Account {
             fuel: AtomicU64::new(u64::MAX),
             poll_budget: AtomicU64::new(u64::MAX),
             slice: AtomicU64::new(DEFAULT_SLICE),
+            default_slice: AtomicBool::new(true),
             live: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             starving: AtomicBool::new(false),
@@ -172,7 +175,7 @@ impl Account {
         CallOptions {
             fuel: some(self.fuel.load(Ordering::Relaxed)),
             poll_budget: some(self.poll_budget.load(Ordering::Relaxed)),
-            slice: Some(self.slice.load(Ordering::Relaxed)).filter(|&n| n != DEFAULT_SLICE),
+            slice: (!self.default_slice.load(Ordering::Relaxed)).then(|| self.slice_fuel()),
         }
     }
 
@@ -183,6 +186,8 @@ impl Account {
         store(&self.poll_budget, options.poll_budget);
         self.slice
             .store(options.slice.unwrap_or(DEFAULT_SLICE), Ordering::Relaxed);
+        self.default_slice
+            .store(options.slice.is_none(), Ordering::Relaxed);
     }
 
     /// The fuel a task may spend before another runs: the slice, while the
