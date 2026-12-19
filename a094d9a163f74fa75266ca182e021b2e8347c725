@@ -55,6 +55,24 @@
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     },
     {
+      "unresolved": false,
+      "key": {
+        "uuid": "2714c645_88d1e8b7",
+        "filename": "crates/vali-runtime/src/costs.rs",
+        "patchSetId": 1
+      },
+      "lineNbr": 361,
+      "author": {
+        "id": 1004381
+      },
+      "writtenOn": "2026-12-19T05:56:14Z",
+      "side": 1,
+      "message": "Done. `make-string` is now costed by its fill\u0027s width, as the refusal is. A fill of the wrong type costs the base unit too, for `make-string` and `make-bytevector`, since those were charged in full and then refused as well. Both are in `a_size_no_object_could_have_is_refused_cheaply`.",
+      "parentUuid": "9c6211fc_5e4d2d2c",
+      "revId": "a094d9a163f74fa75266ca182e021b2e8347c725",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
       "unresolved": true,
       "key": {
         "uuid": "62907edd_a05727cd",
