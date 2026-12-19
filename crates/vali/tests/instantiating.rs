@@ -2,7 +2,7 @@
 //! run that re-enters an older one does (ADR 0026 #29).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use vali::bridge::{Answer, NativeLibrary};
 use vali::load::Libraries;
@@ -108,5 +108,88 @@ fn an_evals_stale_continuation_settles_nothing() {
          (eval '(get-x) (environment '(app late)))",
         "(import (scheme base) (scheme eval))
          (eval '(k #f) (environment '(app keeps)))",
+    );
+}
+
+/// As `LATE`, but importing `(app keeps)`, and in phase 3 its body calls
+/// the continuation the first run left, the first time it runs.
+const REENTERS: &str = "
+(define-library (app reenters)
+  (import (scheme base) (host phase) (app keeps))
+  (export get-x)
+  (begin
+    (define x 0)
+    (define (get-x) x)
+    (case (phase)
+      ((1) (error \"not yet\"))
+      ((3) (if (once) (k #f))))
+    (set! x 1)))";
+
+/// Runs `first`, which fails as it loads `(app reenters)`, then `second`,
+/// which loads it afresh, and whose library's body leaves for the first
+/// run's loading of it and never returns. What the first run loaded is
+/// another module, so the second's is not loaded: `third` loads it again.
+fn a_run_does_not_settle_what_it_is_loading(first: &str, second: &str, third: &str) {
+    let phase = Arc::new(AtomicI64::new(1));
+    let now = Arc::clone(&phase);
+    let called = AtomicBool::new(false);
+    let host = NativeLibrary::new(&["host", "phase"])
+        .function("phase", move || now.load(Ordering::SeqCst))
+        .function("once", move || !called.swap(true, Ordering::SeqCst));
+    let engine = Engine::builder()
+        .loader(
+            Libraries::new()
+                .native(host)
+                .scheme("(app keeps)", KEEPS)
+                .scheme("(app reenters)", REENTERS),
+        )
+        .build();
+    let isolate = engine.isolate().unwrap();
+    let run = |source: &str| {
+        let program = pollster::block_on(engine.compile(source)).unwrap();
+        pollster::block_on(isolate.run(program).unwrap())
+    };
+    let error = run(first).unwrap_err();
+    assert!(error.to_string().contains("not yet"), "{error}");
+
+    phase.store(3, Ordering::SeqCst);
+    let left = run(second).unwrap();
+    assert_eq!(
+        isolate.with(|cx| cx.write_string(&left)).unwrap(),
+        "first",
+        "the body left for the first run"
+    );
+    let error = isolate
+        .callable_named("(app reenters)", "get-x")
+        .map(|_| ())
+        .expect_err("(app reenters) never finished loading");
+    assert!(
+        error
+            .to_string()
+            .contains("no library (app reenters) is loaded"),
+        "{error}"
+    );
+    let x = run(third).unwrap();
+    assert_eq!(isolate.with(|cx| cx.write_string(&x)).unwrap(), "1");
+}
+
+#[test]
+fn a_program_does_not_settle_what_it_is_loading() {
+    a_run_does_not_settle_what_it_is_loading(
+        "(import (scheme base) (app keeps) (app reenters)) 'first",
+        "(import (scheme base) (app reenters)) 'second",
+        "(import (scheme base) (app reenters)) (get-x)",
+    );
+}
+
+#[test]
+fn an_eval_does_not_settle_what_it_is_loading() {
+    a_run_does_not_settle_what_it_is_loading(
+        "(import (scheme base) (scheme eval))
+         (eval ''first (environment '(scheme base) '(app keeps) '(app reenters)))",
+        "(import (scheme base) (scheme eval))
+         (eval ''second (environment '(scheme base) '(app reenters)))",
+        "(import (scheme base) (scheme eval))
+         (eval '(get-x) (environment '(app reenters)))",
     );
 }

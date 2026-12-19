@@ -25,7 +25,7 @@
   (begin
     (define (environment . sets) (apply %environment sets))
 
-    ;; Runs the bodies of `libraries`, each `(identity . body)`, in order.
+    ;; Runs the bodies of `libraries`, each `(module . body)`, in order.
     ;; The loop walks its own list, not `left`, so a continuation captured
     ;; in a body still finds the bodies after it when it is re-entered;
     ;; `left` is only what the after-thunk abandons.

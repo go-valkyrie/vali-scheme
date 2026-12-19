@@ -155,7 +155,7 @@ impl<S: Strategy> Cx<S> {
             .parked
             .iter()
             .flatten()
-            .find(|p| p.task.instantiating.iter().any(|i| &**i == identity))
+            .find(|p| p.task.instantiating.iter().any(|(i, _)| &**i == identity))
             .map(|p| Arc::clone(&p.closed));
         let settled = Arc::new(Settled {
             owner,
