@@ -1,0 +1,112 @@
+//! A library is loaded once the run that loads it says so, not once any
+//! run that re-enters an older one does (ADR 0026 #29).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use vali::bridge::{Answer, NativeLibrary};
+use vali::load::Libraries;
+use vali::{Engine, Isolate};
+
+/// Keeps the continuation of its body, whose rest is to load the libraries
+/// after it.
+const KEEPS: &str = "
+(define-library (app keeps)
+  (import (scheme base))
+  (export k)
+  (begin
+    (define k #f)
+    (call-with-current-continuation (lambda (c) (set! k c)))))";
+
+/// Its body fails in phase 1, waits for ever in phase 2, and returns in
+/// phase 3.
+const LATE: &str = "
+(define-library (app late)
+  (import (scheme base) (host phase))
+  (export get-x)
+  (begin
+    (define x 0)
+    (define (get-x) x)
+    (case (phase)
+      ((1) (error \"not yet\"))
+      ((2) (wait)))
+    (set! x 1)))";
+
+fn poll_once<F: Future + Unpin>(future: &mut F) -> std::task::Poll<F::Output> {
+    std::pin::Pin::new(future).poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+}
+
+/// Runs `first`, which fails as it loads `(app late)`; `second`, which
+/// pauses as it loads it afresh; then `third`, which calls the
+/// continuation the first run left. The second run's library must stay out
+/// of reach.
+fn a_stale_continuation_settles_nothing(first: &str, second: &str, third: &str) {
+    let phase = Arc::new(AtomicI64::new(1));
+    let now = Arc::clone(&phase);
+    let host = NativeLibrary::new(&["host", "phase"])
+        .function("phase", move || now.load(Ordering::SeqCst))
+        .function("wait", || Answer::later(std::future::pending::<()>()));
+    let engine = Engine::builder()
+        .loader(
+            Libraries::new()
+                .native(host)
+                .scheme("(app keeps)", KEEPS)
+                .scheme("(app late)", LATE),
+        )
+        .build();
+    let isolate = engine.isolate().unwrap();
+    let start = |source: &str| {
+        isolate
+            .run(pollster::block_on(engine.compile(source)).unwrap())
+            .unwrap()
+    };
+    let refused = |isolate: &Isolate| {
+        let error = isolate
+            .callable_named("(app late)", "get-x")
+            .map(|_| ())
+            .expect_err("(app late) is out of reach");
+        assert!(
+            error.to_string().contains("still being instantiated"),
+            "{error}"
+        );
+    };
+
+    let error = pollster::block_on(start(first)).unwrap_err();
+    assert!(error.to_string().contains("not yet"), "{error}");
+
+    phase.store(2, Ordering::SeqCst);
+    let mut paused = start(second);
+    assert!(poll_once(&mut paused).is_pending());
+    refused(&isolate);
+
+    phase.store(3, Ordering::SeqCst);
+    pollster::block_on(start(third)).unwrap();
+    refused(&isolate);
+    // A run that needs it waits for the paused one, then loads it afresh.
+    let mut waiting = start(second);
+    assert!(poll_once(&mut waiting).is_pending());
+    drop(paused);
+    let x = pollster::block_on(waiting).unwrap();
+    assert_eq!(isolate.with(|cx| cx.write_string(&x)).unwrap(), "1");
+}
+
+#[test]
+fn a_programs_stale_continuation_settles_nothing() {
+    a_stale_continuation_settles_nothing(
+        "(import (scheme base) (app keeps) (app late)) 'done",
+        "(import (scheme base) (app late)) (get-x)",
+        "(import (scheme base) (app keeps)) (k #f)",
+    );
+}
+
+#[test]
+fn an_evals_stale_continuation_settles_nothing() {
+    a_stale_continuation_settles_nothing(
+        "(import (scheme base) (scheme eval))
+         (eval ''done (environment '(scheme base) '(app keeps) '(app late)))",
+        "(import (scheme base) (scheme eval))
+         (eval '(get-x) (environment '(app late)))",
+        "(import (scheme base) (scheme eval))
+         (eval '(k #f) (environment '(app keeps)))",
+    );
+}
