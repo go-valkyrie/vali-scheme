@@ -711,6 +711,47 @@ fn a_callable_parameter_names_its_runtime() {
     }
 }
 
+/// A procedure cannot be called back outside an isolate, and the error
+/// says so rather than blaming the argument (#75).
+#[test]
+fn a_callback_needs_an_isolate() {
+    let host = NativeLibrary::new(&["test", "runtime"])
+        .function("callable", |_f: Callable| 1i64)
+        .function("typed", |_f: SchemeFn<(i64,), i64>| 1i64)
+        .function("listed", |_fs: Vec<Callable>| 1i64)
+        .function("maybe", |f: Option<Callable>| i64::from(f.is_some()));
+    let source = "(import (scheme base) (test runtime))
+        (define (message thunk)
+          (guard (e (#t (error-object-message e))) (thunk)))
+        (list (message (lambda () (callable car)))
+              (message (lambda () (typed car)))
+              (message (lambda () (listed (list car))))
+              (message (lambda () (maybe car)))
+              (maybe))";
+    let program = pollster::block_on(compile_program(
+        source,
+        &Identity::new("callback"),
+        &One(Arc::new(host)),
+    ))
+    .unwrap_or_else(|e| panic!("{}", e.message));
+    let mut cx = Cx::<PreciseHeadered>::new(&HeapConfig::default());
+    cx.install_primitives().unwrap();
+    let id = vali_compiler::load(&mut cx, program).unwrap();
+    let result = cx.run(id).unwrap();
+    let why = "a Callable or SchemeFn parameter needs an isolate: this Cx is not in one";
+    let said = |name| format!("\"{name}: {why}\"");
+    assert_eq!(
+        cx.write_string(&result).unwrap(),
+        format!(
+            "({} {} {} {} 0)",
+            said("callable"),
+            said("typed"),
+            said("listed"),
+            said("maybe")
+        )
+    );
+}
+
 /// A library cannot belong to two runtimes.
 #[test]
 #[should_panic(expected = "belongs to both the Smol and the Tokio runtime")]

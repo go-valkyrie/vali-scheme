@@ -427,12 +427,12 @@ pub struct BadArg {
     position: usize,
     expected: &'static str,
     got: Value,
-    /// For a parameter that takes no argument, why it could not be made.
+    /// For a parameter that could not be made whatever the argument, why.
     pub(crate) unavailable: Option<&'static str>,
 }
 
 impl BadArg {
-    /// A parameter that takes no argument could not be made: `why`.
+    /// A parameter could not be made, whatever its argument: `why`.
     pub(crate) fn unavailable(why: &'static str) -> BadArg {
         BadArg {
             position: 0,
@@ -454,7 +454,17 @@ impl<T: FromScheme> Param for T {
         let v = args[*next];
         *next += 1;
         // SAFETY: passed on to the caller.
-        unsafe { T::from_scheme(cx, v) }.ok_or(BadArg {
+        if let Some(taken) = unsafe { T::from_scheme(cx, v) } {
+            return Ok(taken);
+        }
+        // Only a type that calls back into an isolate belongs to a runtime,
+        // and none converts outside one, whatever the argument.
+        if T::runtime().is_some() && cx.drive().is_none() {
+            return Err(BadArg::unavailable(
+                "a Callable or SchemeFn parameter needs an isolate: this Cx is not in one",
+            ));
+        }
+        Err(BadArg {
             position: *next,
             expected: T::EXPECTED,
             got: v,
