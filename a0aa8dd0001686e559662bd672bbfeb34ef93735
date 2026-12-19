@@ -21,6 +21,24 @@
     {
       "unresolved": false,
       "key": {
+        "uuid": "9636bfc6_5d2042f3",
+        "filename": "crates/vali-runtime/src/bridge.rs",
+        "patchSetId": 4
+      },
+      "lineNbr": 691,
+      "author": {
+        "id": 1004381
+      },
+      "writtenOn": "2026-12-19T05:23:03Z",
+      "side": 1,
+      "message": "Done. `Vec\u003cT\u003e` and `Vector\u003cT\u003e` forward `T::runtime()`, so the mismatch is a link-time error. A library marked for two different runtimes is refused too. Test: `a_library_marked_for_two_runtimes_is_refused`.",
+      "parentUuid": "8a6b3de9_4b76fa81",
+      "revId": "a0aa8dd0001686e559662bd672bbfeb34ef93735",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
+      "unresolved": false,
+      "key": {
         "uuid": "d7d72126_e55a8711",
         "filename": "crates/vali-runtime/src/bridge.rs",
         "patchSetId": 4
