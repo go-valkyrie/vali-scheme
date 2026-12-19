@@ -193,12 +193,92 @@ pub(crate) struct Parked {
     pub(crate) closed: Arc<Closed>,
 }
 
+/// An isolate's parked tasks, each in a slot its [`Paused`] names. Parking
+/// one, taking it back and finding that none was dropped take the same time
+/// however many there are, since each pause of a busy task does all three.
+#[derive(Default)]
+pub(crate) struct ParkedTasks {
+    slots: Vec<Option<Parked>>,
+    /// The empty slots.
+    free: Vec<usize>,
+    /// Set when the [`Paused`] of any of them is dropped.
+    any_closed: Arc<AtomicBool>,
+}
+
+impl ParkedTasks {
+    /// The flag for a run that pauses for the first time.
+    pub(crate) fn new_closed(&self) -> Arc<Closed> {
+        Arc::new(Closed {
+            flag: AtomicBool::new(false),
+            any: Arc::clone(&self.any_closed),
+            wakers: std::sync::Mutex::default(),
+        })
+    }
+
+    /// Parks `parked`, and returns its slot.
+    pub(crate) fn insert(&mut self, parked: Parked) -> usize {
+        match self.free.pop() {
+            Some(slot) => {
+                self.slots[slot] = Some(parked);
+                slot
+            }
+            None => {
+                self.slots.push(Some(parked));
+                self.slots.len() - 1
+            }
+        }
+    }
+
+    /// Takes the task in `slot` out, if it is the one `closed` is of.
+    pub(crate) fn take(&mut self, slot: usize, closed: &Arc<Closed>) -> Option<Parked> {
+        let entry = self.slots.get_mut(slot)?;
+        let parked = entry.take_if(|p| Arc::ptr_eq(&p.closed, closed))?;
+        self.free.push(slot);
+        Some(parked)
+    }
+
+    /// Whether the [`Paused`] of any was dropped since this was last asked,
+    /// so that `take_closed` is to be called.
+    pub(crate) fn any_closed(&self) -> bool {
+        // Set after the task's own flag, so seeing it is seeing that.
+        self.any_closed.swap(false, Ordering::AcqRel)
+    }
+
+    /// Takes out the next task, from the slot `from` on, whose [`Paused`]
+    /// was dropped, and moves `from` past it. One at a time, so those not
+    /// torn down yet still count as parked.
+    pub(crate) fn take_closed(&mut self, from: &mut usize) -> Option<Parked> {
+        while let Some(entry) = self.slots.get_mut(*from) {
+            let slot = *from;
+            *from += 1;
+            if let Some(parked) = entry.take_if(|p| p.closed.load(Ordering::Acquire)) {
+                self.free.push(slot);
+                return Some(parked);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Parked> {
+        self.slots.iter().flatten()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.slots.len() - self.free.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// Whether a paused run's [`Paused`] was dropped, and the wakers of the
 /// calls waiting for the libraries it is instantiating, which wake to have
 /// the run torn down (ADR 0026 #29).
-#[derive(Default)]
 pub(crate) struct Closed {
     flag: AtomicBool,
+    /// Its isolate's `ParkedTasks::any_closed`.
+    any: Arc<AtomicBool>,
     wakers: std::sync::Mutex<Vec<std::task::Waker>>,
 }
 
@@ -208,14 +288,12 @@ impl Closed {
     }
 
     /// Sets it, waking the calls waiting for it.
-    pub(crate) fn store(&self, closed: bool, order: Ordering) {
-        self.flag.store(closed, order);
-        if closed {
-            let wakers =
-                std::mem::take(&mut *self.wakers.lock().unwrap_or_else(|e| e.into_inner()));
-            for waker in wakers {
-                waker.wake();
-            }
+    pub(crate) fn close(&self) {
+        self.flag.store(true, Ordering::Release);
+        self.any.store(true, Ordering::Release);
+        let wakers = std::mem::take(&mut *self.wakers.lock().unwrap_or_else(|e| e.into_inner()));
+        for waker in wakers {
+            waker.wake();
         }
     }
 
@@ -259,7 +337,7 @@ impl Paused {
 impl Drop for Paused {
     fn drop(&mut self) {
         if let Some(closed) = &self.closed {
-            closed.store(true, Ordering::Release);
+            closed.close();
         }
     }
 }

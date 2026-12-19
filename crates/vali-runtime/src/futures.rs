@@ -501,23 +501,33 @@ fn spawn(context: MaybeContext, cell: CellRef, runner: Handle) -> Result<Spawnin
     if !owned(&cell.0, &context) {
         return Ok(Spawning::Refused(FOREIGN));
     }
-    {
-        let mut state = cell.0.lock();
-        if !matches!(state.status, Status::Unstarted) {
-            return Err(Error::scheme("spawn: the future has started already"));
-        }
-        state.status = Status::Running;
+    if !matches!(cell.0.lock().status, Status::Unstarted) {
+        return Err(Error::scheme("spawn: the future has started already"));
     }
     let call = Callable::<Inline>::new(Arc::clone(&context.drive), runner).call_in(&context, []);
-    context.account.count_tasks(1);
-    context.account.spawned().push(Spawned {
+    let account = &context.account;
+    let id = account.next_task();
+    let wake = Arc::new(TaskWake {
+        id,
+        queued: AtomicBool::new(true),
+        account: Arc::downgrade(account),
+    });
+    let waker = Waker::from(Arc::clone(&wake));
+    {
+        let mut state = cell.0.lock();
+        state.status = Status::Running;
+        // What `future-cancel` wakes, for as long as the task runs.
+        state.driver = Some(waker.clone());
+    }
+    account.count_tasks(1);
+    let task = Spawned {
         cell: cell.0,
         call: Some(call),
-        wake: Arc::new(TaskWake {
-            ready: AtomicBool::new(true),
-            root: Mutex::new(None),
-        }),
-    });
+        wake,
+        waker,
+    };
+    account.spawned().insert(id, task);
+    account.ready().push_back(id);
     Ok(Spawning::Started)
 }
 
@@ -549,12 +559,13 @@ unsafe impl IntoScheme for Spawning {
     }
 }
 
-/// A task `spawn` started: its future's cell, its call, and the waker that
-/// marks it ready to run.
+/// A task `spawn` started: its future's cell, its call, and what wakes it,
+/// also as the waker it is polled with.
 pub(crate) struct Spawned {
     cell: Arc<Cell>,
     call: Option<Call<Inline>>,
     wake: Arc<TaskWake>,
+    waker: Waker,
 }
 
 impl Spawned {
@@ -565,11 +576,15 @@ impl Spawned {
     }
 }
 
-/// A spawned task's waker: it marks the task ready and wakes the root
-/// call, which runs the tasks marked.
+/// A spawned task's waker: it queues the task to run, unless it is queued
+/// already, and wakes the root call, which runs the tasks queued.
 struct TaskWake {
-    ready: AtomicBool,
-    root: Mutex<Option<Waker>>,
+    /// The task's key in `Account::spawned`.
+    id: u64,
+    /// Whether the task is in `Account::ready`.
+    queued: AtomicBool,
+    /// The account, which holds the task, and so its wakers.
+    account: Weak<Account>,
 }
 
 impl std::task::Wake for TaskWake {
@@ -578,53 +593,53 @@ impl std::task::Wake for TaskWake {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        self.ready.store(true, Ordering::Release);
-        let root = self.root.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some(root) = root {
-            root.wake();
+        if !self.queued.swap(true, Ordering::AcqRel)
+            && let Some(account) = self.account.upgrade()
+        {
+            account.ready().push_back(self.id);
+            // Queued first: a root poll under way that misses this wake
+            // finds the task in the queue as it ends.
+            account.wake_root();
         }
     }
 }
 
-/// Runs each task spawned in `account` that is ready, until it pauses,
-/// settling those that end: what the root call does while its own run
-/// waits. Once the poll's budget is spent it starts no more, and those it
-/// ran go behind those it did not, so each gets its turn first. `Err` if
-/// one failed with an error no handler sees, an exit or a poisoned isolate,
-/// which ends the call; an ordinary error raised where no handler was yet,
-/// the stack's limit reached as the task started say, stays on its future,
-/// for `await` to raise. Tasks spawned meanwhile, and any still ready, are
-/// run at the root's next poll, which this asks for.
+/// Runs the tasks spawned in `account` that are ready, each until it
+/// pauses, settling those that end: what the root call does while its own
+/// run waits. They run in the order they became ready, and a task waiting
+/// costs nothing (ADR 0027 #1). One that becomes ready meanwhile, as one
+/// that yields or is spawned does, runs at the root's next poll, which this
+/// asks for, so each pass ends. So do those left once the poll's budget is
+/// spent, first. `Err` if one failed with an error no handler sees, an exit
+/// or a poisoned isolate, which ends the call; an ordinary error raised
+/// where no handler was yet, the stack's limit reached as the task started
+/// say, stays on its future, for `await` to raise.
 pub(crate) fn poll_spawned(account: &Account, task: &mut TaskContext<'_>) -> Result<(), Error> {
-    // Taken out, so a task that spawns adds to the account, not to this.
-    let tasks = std::mem::take(&mut *account.spawned());
-    let mut kept = Vec::with_capacity(tasks.len());
-    let mut ran = Vec::new();
-    let mut failed = None;
-    for mut spawned in tasks {
-        if failed.is_some() || account.poll_spent() {
-            kept.push(spawned);
+    let round = account.ready().len();
+    for _ in 0..round {
+        if account.poll_spent() {
+            break;
+        }
+        let Some(id) = account.ready().pop_front() else {
+            break;
+        };
+        // Taken out while it runs, as it may spawn others.
+        let Some(mut spawned) = account.spawned().remove(&id) else {
             continue;
-        }
-        *spawned.wake.root.lock().unwrap_or_else(|e| e.into_inner()) = Some(task.waker().clone());
-        let waker = Waker::from(Arc::clone(&spawned.wake));
-        {
-            let mut state = spawned.cell.lock();
-            if state.cancel {
-                drop(state);
-                account.count_tasks(-1);
-                spawned.cancel();
-                continue;
-            }
-            state.driver = Some(waker.clone());
-        }
-        if !spawned.wake.ready.swap(false, Ordering::AcqRel) {
-            kept.push(spawned);
+        };
+        // Before it runs, so a wake meanwhile queues it again.
+        spawned.wake.queued.store(false, Ordering::Release);
+        if spawned.cell.lock().cancel {
+            account.count_tasks(-1);
+            spawned.cancel();
             continue;
         }
         let call = spawned.call.as_mut().expect("run until it settles");
-        match Pin::new(call).poll(&mut TaskContext::from_waker(&waker)) {
-            Poll::Pending => ran.push(spawned),
+        let polled = Pin::new(call).poll(&mut TaskContext::from_waker(&spawned.waker));
+        match polled {
+            Poll::Pending => {
+                account.spawned().insert(id, spawned);
+            }
             Poll::Ready(Ok(_)) => {
                 spawned.call = None;
                 account.count_tasks(-1);
@@ -641,22 +656,15 @@ pub(crate) fn poll_spawned(account: &Account, task: &mut TaskContext<'_>) -> Res
                 // An ordinary error, raised where no handler was yet, stays
                 // on the future, for `await` to raise.
                 if !matches!(error, Error::Scheme(_)) {
-                    failed = Some(error);
+                    return Err(error);
                 }
             }
         }
     }
-    kept.append(&mut ran);
-    let mut spawned = account.spawned();
-    let added = std::mem::replace(&mut *spawned, kept);
-    spawned.extend(added);
-    if spawned.iter().any(|t| t.wake.ready.load(Ordering::Acquire)) {
+    if !account.ready().is_empty() {
         task.waker().wake_by_ref();
     }
-    match failed {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    Ok(())
 }
 
 /// `(yield)`'s future: pending once, its waker woken, as

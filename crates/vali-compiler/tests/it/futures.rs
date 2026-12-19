@@ -11,7 +11,8 @@ use vali_runtime::{
     NativeLibrary, NoCollection, PreciseHeadered, PreciseSideCounts, Stopped, Strategy,
 };
 
-/// Serves `(test later)`, whose `later` answers after one pending poll.
+/// Serves `(test later)`, whose `later` answers after one pending poll, and
+/// whose `never` never does.
 struct Later;
 
 impl Loader for Later {
@@ -35,6 +36,7 @@ impl Loader for Later {
                 .await
             })
         });
+        let library = library.function("never", || Answer::later(std::future::pending::<i64>()));
         Ok((name.to_string() == "(test later)")
             .then(|| Source::native(Identity::new("native:test/later"), Arc::new(library))))
     }
@@ -552,6 +554,77 @@ fn spawned_tasks_interleave() {
     assert_eq!(
         answer.as_deref(),
         Ok("((a b) ((a 0) (b 0) (a 1) (b 1) (a 2) (b 2)))")
+    );
+}
+
+/// Tasks that were waiting run in the order they became ready, not the one
+/// they were spawned in (ADR 0027 #1).
+#[test]
+fn spawned_tasks_run_in_the_order_they_wake() {
+    let answer = run("(define log '())
+         (define (go)
+           (let* ((gate-a #f) (gate-b #f)
+                  (waiter (lambda (name gate)
+                            (spawn (lambda () (await (gate)) (set! log (cons name log))))))
+                  (a (waiter 'a (lambda () gate-a)))
+                  (b (waiter 'b (lambda () gate-b))))
+             (set! gate-b (spawn (lambda () (yield) 'open)))
+             (set! gate-a (spawn (lambda () (yield) 'open)))
+             (await-all a b)
+             (reverse log)))");
+    assert_eq!(answer.as_deref(), Ok("(b a)"));
+}
+
+/// A task that is waiting costs a busy call nothing: each pause takes as
+/// long with thousands of them as with one (#79).
+#[test]
+fn waiting_tasks_cost_nothing() {
+    let pauses = |waiting: usize| {
+        let (isolate, go, id) = load::<PreciseHeadered>(&format!(
+            "(define started 0)
+             (define steady #f)
+             (define (go)
+               (let loop ((i 0))
+                 (when (< i {waiting})
+                   (spawn (lambda () (set! started (+ started 1)) (never)))
+                   (loop (+ i 1))))
+               (let loop ()
+                 (when (= started {waiting}) (set! steady #t))
+                 (yield)
+                 (loop)))"
+        ));
+        let mut call = Box::pin(isolate.callable(&go).call([]));
+        let mut poll = || {
+            let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(call.as_mut().poll(&mut task).is_pending());
+        };
+        let steady = || {
+            isolate
+                .with(|cx| {
+                    let steady = cx.variable(id, "steady").expect("defined");
+                    cx.write_string(&steady)
+                })
+                .unwrap()
+                == "#t"
+        };
+        while !steady() {
+            poll();
+        }
+        // The tasks that started last pause.
+        poll();
+        (0..5)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                (0..200).for_each(|_| poll());
+                start.elapsed()
+            })
+            .min()
+            .expect("five runs")
+    };
+    let (one, many) = (pauses(1), pauses(4000));
+    assert!(
+        many < one * 10,
+        "200 pauses took {many:?} with 4,000 tasks waiting, {one:?} with one"
     );
 }
 

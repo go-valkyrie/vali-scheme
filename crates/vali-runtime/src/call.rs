@@ -9,12 +9,13 @@
 //! to refuel and drive again, or to drop. Dropping a `Call` in any state
 //! discards its run (ADR 0026 #23).
 
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
 use crate::bridge::{Context as Scheme, FromScheme, IntoScheme};
@@ -132,7 +133,8 @@ pub(crate) struct Account {
     polling: AtomicU64,
     /// The root call's waker, from its last poll: a call in the chain
     /// that waits for fuel wakes it, so the host learns of it however the
-    /// waiting call is driven.
+    /// waiting call is driven, and a spawned task that becomes ready, so
+    /// the root runs it.
     root: Mutex<Option<Waker>>,
     /// Whether the root call stopped for fuel because a call in the chain
     /// waited for it: its next poll lets the waiting calls try again.
@@ -141,10 +143,15 @@ pub(crate) struct Account {
     /// spawned tasks go first in the next, so a budget smaller than a
     /// slice cannot keep them from running.
     spawned_first: AtomicBool,
-    /// The tasks `spawn` started in the chain, which the root call runs
-    /// while its own run waits, and which closing the account cancels
-    /// (ADR 0027 #1 and #3).
-    spawned: Mutex<Vec<crate::futures::Spawned>>,
+    /// The tasks `spawn` started in the chain, by number, which the root
+    /// call runs while its own run waits, and which closing the account
+    /// cancels (ADR 0027 #1 and #3). One running is out of it.
+    spawned: Mutex<BTreeMap<u64, crate::futures::Spawned>>,
+    /// The numbers of those ready to run, each once, in the order they
+    /// became ready.
+    ready: Mutex<VecDeque<u64>>,
+    /// The number the next task spawned gets.
+    next_task: AtomicU64,
 }
 
 impl Account {
@@ -164,7 +171,9 @@ impl Account {
             root: Mutex::new(None),
             handed: AtomicBool::new(false),
             spawned_first: AtomicBool::new(false),
-            spawned: Mutex::new(Vec::new()),
+            spawned: Mutex::new(BTreeMap::new()),
+            ready: Mutex::new(VecDeque::new()),
+            next_task: AtomicU64::new(0),
         });
         account.set_options(options);
         account
@@ -239,14 +248,32 @@ impl Account {
         }
         let spawned = std::mem::take(&mut *self.spawned());
         self.count_tasks(-(spawned.len() as isize));
-        for task in spawned {
+        for task in spawned.into_values() {
             task.cancel();
         }
     }
 
-    /// The tasks spawned in the chain.
-    pub(crate) fn spawned(&self) -> std::sync::MutexGuard<'_, Vec<crate::futures::Spawned>> {
+    /// The tasks spawned in the chain, but one running.
+    pub(crate) fn spawned(&self) -> MutexGuard<'_, BTreeMap<u64, crate::futures::Spawned>> {
         self.spawned.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The numbers of the tasks ready to run.
+    pub(crate) fn ready(&self) -> MutexGuard<'_, VecDeque<u64>> {
+        self.ready.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A number for a task being spawned.
+    pub(crate) fn next_task(&self) -> u64 {
+        self.next_task.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Wakes the root call, for it to be polled again.
+    pub(crate) fn wake_root(&self) {
+        let root = self.root.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(root) = root {
+            root.wake();
+        }
     }
 
     /// Notes that a call in the chain waits for fuel, to be woken by `feed`.
@@ -256,10 +283,7 @@ impl Account {
             .unwrap_or_else(|e| e.into_inner())
             .push(waker.clone());
         self.starving.store(true, Ordering::Release);
-        let root = self.root.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some(root) = root {
-            root.wake();
-        }
+        self.wake_root();
     }
 
     /// Notes that the root call's poll begins on the thread `thread`,

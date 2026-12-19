@@ -53,7 +53,7 @@ impl<S: Strategy> Cx<S> {
         if S::PRECISE {
             return roots;
         }
-        for parked in self.parked.iter().flatten() {
+        for parked in self.parked.iter() {
             if let Some(pending) = parked.task.pending {
                 use crate::task::Delivery;
                 // SAFETY: a paused run stops at a safepoint, between two

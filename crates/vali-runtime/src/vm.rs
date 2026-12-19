@@ -1622,7 +1622,7 @@ impl<S: Strategy> Cx<S> {
         }
         // No frame of any task is live now, so no register points into a
         // module freed while one was.
-        if self.parked.iter().all(Option::is_none) {
+        if self.parked.is_empty() {
             self.instances.empty_graveyard();
         }
     }
@@ -1697,18 +1697,9 @@ impl<S: Strategy> Cx<S> {
         self.tear_down_closed();
         let awaiting = paused.awaiting.take();
         let (slot, closed) = paused.claim();
-        let parked = match self.parked.get_mut(slot) {
-            Some(entry)
-                if entry
-                    .as_ref()
-                    .is_some_and(|p| Arc::ptr_eq(&p.closed, &closed)) =>
-            {
-                entry.take().expect("checked")
-            }
-            _ => {
-                closed.store(true, Ordering::Release);
-                return Err(Error::scheme("the paused run belongs to another isolate"));
-            }
+        let Some(parked) = self.parked.take(slot, &closed) else {
+            closed.close();
+            return Err(Error::scheme("the paused run belongs to another isolate"));
         };
         self.parked_stack_words -= parked.task.stack_words;
         let idle = std::mem::replace(&mut self.task, parked.task);
@@ -1783,21 +1774,14 @@ impl<S: Strategy> Cx<S> {
         let mut task = std::mem::replace(&mut self.task, idle);
         self.parked_stack_words += task.stack_words;
         // A run that paused before keeps its flag.
-        let closed = task.closed.take().unwrap_or_default();
-        let parked = Some(Parked {
+        let closed = match task.closed.take() {
+            Some(closed) => closed,
+            None => self.parked.new_closed(),
+        };
+        let slot = self.parked.insert(Parked {
             task,
             closed: Arc::clone(&closed),
         });
-        let slot = match self.parked.iter().position(Option::is_none) {
-            Some(slot) => {
-                self.parked[slot] = parked;
-                slot
-            }
-            None => {
-                self.parked.push(parked);
-                self.parked.len() - 1
-            }
-        };
         Paused {
             slot,
             closed: Some(closed),
@@ -1809,18 +1793,12 @@ impl<S: Strategy> Cx<S> {
     /// failed run ends (ADR 0026 #23). Not while Scheme code runs, which
     /// holds the current task.
     pub(crate) fn tear_down_closed(&mut self) {
-        if self.running {
+        if self.running || !self.parked.any_closed() {
             return;
         }
         let mut torn = false;
-        for slot in 0..self.parked.len() {
-            let closed = self.parked[slot]
-                .as_ref()
-                .is_some_and(|p| p.closed.load(Ordering::Acquire));
-            if !closed {
-                continue;
-            }
-            let parked = self.parked[slot].take().expect("checked");
+        let mut from = 0;
+        while let Some(parked) = self.parked.take_closed(&mut from) {
             self.parked_stack_words -= parked.task.stack_words;
             // A poisoned heap may be half updated: its counts are left as
             // they are, and the stack only freed. Calls waiting for its
@@ -1845,7 +1823,7 @@ impl<S: Strategy> Cx<S> {
     /// [`Paused`] was dropped until the isolate tears them down.
     #[doc(hidden)]
     pub fn paused_runs(&self) -> usize {
-        self.parked.iter().flatten().count()
+        self.parked.len()
     }
 
     /// Resets what a run leaves behind, however it ended: waiting catches,

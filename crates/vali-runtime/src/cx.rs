@@ -83,7 +83,7 @@ pub struct Cx<S: Strategy> {
     pub(crate) task: Task,
     /// The tasks whose runs paused, each in the slot its
     /// [`Paused`](crate::Paused) names (ADR 0026 #21).
-    pub(crate) parked: Vec<Option<crate::task::Parked>>,
+    pub(crate) parked: crate::task::ParkedTasks,
     /// The stack words the parked tasks hold, which count against the
     /// stack limit with the current task's.
     pub(crate) parked_stack_words: usize,
@@ -276,7 +276,7 @@ impl<S: Strategy> Cx<S> {
             keywords: HashMap::new(),
             natives: Vec::new(),
             task: Task::new(),
-            parked: Vec::new(),
+            parked: crate::task::ParkedTasks::default(),
             parked_stack_words: 0,
             debug: crate::debug::Registered::new(),
             max_stack_words: crate::stack::MAX_STACK_WORDS,
