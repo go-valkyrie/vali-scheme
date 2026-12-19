@@ -3153,6 +3153,78 @@ fn counting_reclaims_memory() {
     }
 }
 
+/// Precise counting reverses a list in place when only the argument refers
+/// to it, so it allocates nothing; a list in use is copied. Either way the
+/// counts come out right: nothing is left behind once the results are gone.
+#[test]
+fn reverse_reuses_a_list_nothing_else_refers_to() {
+    const BUILD: &str = "
+        (import (scheme base))
+        (define (build n)
+          (let loop ((i n) (acc '())) (if (= i 0) acc (loop (- i 1) (cons i acc)))))";
+    fn grows<S: Strategy>(use_it: &str) -> usize {
+        let base = bytes_after::<S>(&format!("{BUILD} (define l (build 200000)) 0"));
+        bytes_after::<S>(&format!("{BUILD} {use_it} 0")).saturating_sub(base)
+    }
+    const OWNED: &str = "(define l (reverse (build 200000)))";
+    const SHARED: &str = "(define k (build 200000)) (define l (reverse k))";
+    // 200,000 pairs of at least two words.
+    const COPY: usize = 3_200_000;
+    for (name, owned, shared) in [
+        (
+            "precise",
+            grows::<PreciseHeadered>(OWNED),
+            grows::<PreciseHeadered>(SHARED),
+        ),
+        (
+            "precise-side",
+            grows::<PreciseSideCounts>(OWNED),
+            grows::<PreciseSideCounts>(SHARED),
+        ),
+    ] {
+        assert!(owned < COPY / 4, "{name}: {owned} bytes more");
+        assert!(shared >= COPY, "{name}: only {shared} bytes more");
+    }
+
+    fn live<S: Strategy<Heap = CountingHeap>>(times: usize) -> usize {
+        let source = format!(
+            "{BUILD}
+             (define (reversals)
+               (let ((kept (build 3)))
+                 (reverse (build 1))
+                 (reverse (build 50))
+                 (reverse (cons 1 (cons 2 kept)))
+                 (reverse (reverse (list (build 2) (build 2))))
+                 (guard (e (#t 0)) (reverse (cons 1 (cons 2 3))))
+                 (guard (e (#t 0)) (reverse (cons 1 (cons 2 (cons 3 (vector kept))))))
+                 (length (reverse kept))))
+             (let loop ((i 0)) (if (< i {times}) (begin (reversals) (loop (+ i 1)))))"
+        );
+        let program = pollster::block_on(vali_compiler::compile_program(
+            &source,
+            &Identity::new("test"),
+            &NoLibraries,
+        ))
+        .unwrap();
+        let mut cx = Cx::<S>::new(&HeapConfig::default());
+        cx.install_primitives().unwrap();
+        let id = vali_compiler::load(&mut cx, program).unwrap();
+        cx.run(id).unwrap();
+        cx.collect_garbage();
+        cx.heap().bytes_live()
+    }
+    assert_eq!(
+        live::<PreciseHeadered>(1),
+        live::<PreciseHeadered>(500),
+        "precise"
+    );
+    assert_eq!(
+        live::<PreciseSideCounts>(1),
+        live::<PreciseSideCounts>(500),
+        "precise-side"
+    );
+}
+
 /// Under a counting strategy, every frame path leaves the stack counted
 /// out: after a collection, repeating a program's work leaves no more
 /// behind, however it called, returned, unwound or chained stack segments.
