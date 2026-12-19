@@ -567,6 +567,88 @@ fn cond_expand_in_a_macro_asks_the_loader_for_a_name_it_was_given() {
     assert_eq!(run_with(&walked, &Map(vec![])).unwrap(), "(no no)");
 }
 
+/// The loader is not asked, nor the program built again, for an answer
+/// that cannot change which clause holds (#67).
+#[test]
+fn cond_expand_asks_only_for_answers_that_matter() {
+    /// Serves `(opt feature)`, and notes the names it was asked for.
+    struct Asked(std::sync::Mutex<Vec<String>>);
+    impl Loader for Asked {
+        async fn load(
+            &self,
+            name: &LibraryName,
+            _importer: Option<&Identity>,
+        ) -> Result<Option<Source>, LoadError> {
+            let name = name.to_string();
+            let found = (name == "(opt feature)").then(|| {
+                Source::scheme(
+                    Identity::new("lib:(opt feature)"),
+                    "(define-library (opt feature) (import (scheme base)) (export) (begin))",
+                )
+            });
+            self.0.lock().unwrap().push(name);
+            Ok(found)
+        }
+    }
+    // Each requirement, where `lib` is a name only the macro makes, whether
+    // it holds, and whether that depends on the loader.
+    for (requirement, lib, holds, asks) in [
+        (
+            "(or (library lib) (library (scheme base)))",
+            "(opt feature)",
+            true,
+            false,
+        ),
+        ("(or (library lib) r7rs)", "(opt missing)", true, false),
+        (
+            "(and (library lib) no-such-feature)",
+            "(opt feature)",
+            false,
+            false,
+        ),
+        (
+            "(not (and (library lib) no-such-feature))",
+            "(opt feature)",
+            true,
+            false,
+        ),
+        (
+            "(or (library lib) no-such-feature)",
+            "(opt feature)",
+            true,
+            true,
+        ),
+        (
+            "(or (library lib) no-such-feature)",
+            "(opt missing)",
+            false,
+            true,
+        ),
+        ("(and (library lib) r7rs)", "(opt feature)", true, true),
+        ("(not (library lib))", "(opt missing)", true, true),
+        ("(not (library lib))", "(opt feature)", false, true),
+        // What follows is not read if the library is there.
+        ("(or (library lib) (bad))", "(opt feature)", true, true),
+    ] {
+        let program = format!(
+            "(import {BASE})
+             (define-syntax test
+               (syntax-rules () ((_ lib) (cond-expand ({requirement} #t) (else #f)))))
+             (test {lib})"
+        );
+        let loader = Asked(Default::default());
+        let expected = if holds { "#t" } else { "#f" };
+        assert_eq!(
+            run_with(&program, &loader).unwrap(),
+            expected,
+            "{requirement}"
+        );
+        let mut asked = loader.0.into_inner().unwrap();
+        asked.retain(|name| name.starts_with("(opt "));
+        assert_eq!(asked.len(), usize::from(asks), "{requirement}: {asked:?}");
+    }
+}
+
 /// A library defined in the program is found as well, and a library's own
 /// body can use the macro.
 #[test]

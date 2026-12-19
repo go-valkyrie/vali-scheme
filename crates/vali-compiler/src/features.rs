@@ -51,11 +51,12 @@ pub(crate) fn is_else(requirement: &Datum) -> bool {
 }
 
 /// Whether `requirement` holds, `library` saying which libraries are
-/// available.
+/// available, or `None` where it cannot tell. `None` if whether it holds
+/// depends on one of those.
 pub(crate) fn satisfied(
     requirement: &Datum,
-    library: &mut dyn FnMut(&LibraryName) -> bool,
-) -> Result<bool> {
+    library: &mut dyn FnMut(&LibraryName) -> Option<bool>,
+) -> Result<Option<bool>> {
     // Requirements nest as `and`, `or` and `not` do, as deep as the source.
     stacker::maybe_grow(RED_ZONE, STACK_GROWTH, || {
         satisfied_here(requirement, library)
@@ -64,29 +65,35 @@ pub(crate) fn satisfied(
 
 fn satisfied_here(
     requirement: &Datum,
-    library: &mut dyn FnMut(&LibraryName) -> bool,
-) -> Result<bool> {
+    library: &mut dyn FnMut(&LibraryName) -> Option<bool>,
+) -> Result<Option<bool>> {
     if let DatumKind::Symbol(name) = &requirement.kind {
-        return Ok(all().iter().any(|f| f == name));
+        return Ok(Some(all().iter().any(|f| f == name)));
     }
     match parts(requirement).ok_or_else(|| error(requirement))? {
         ("and", rest) => {
+            let mut holds = Some(true);
             for r in rest {
-                if !satisfied(r, library)? {
-                    return Ok(false);
+                match satisfied(r, library)? {
+                    Some(true) => {}
+                    Some(false) => return Ok(Some(false)),
+                    None => holds = None,
                 }
             }
-            Ok(true)
+            Ok(holds)
         }
         ("or", rest) => {
+            let mut holds = Some(false);
             for r in rest {
-                if satisfied(r, library)? {
-                    return Ok(true);
+                match satisfied(r, library)? {
+                    Some(true) => return Ok(Some(true)),
+                    Some(false) => {}
+                    None => holds = None,
                 }
             }
-            Ok(false)
+            Ok(holds)
         }
-        ("not", [r]) => Ok(!satisfied(r, library)?),
+        ("not", [r]) => Ok(satisfied(r, library)?.map(|holds| !holds)),
         ("library", [name]) => Ok(library(&library::library_name(name)?)),
         _ => Err(error(requirement)),
     }
