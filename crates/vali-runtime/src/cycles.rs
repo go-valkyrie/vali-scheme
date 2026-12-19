@@ -102,6 +102,10 @@ pub(crate) fn may_cycle(v: Value) -> bool {
     }
 }
 
+/// How many entries of `Cycles::garbage` keep their memory between
+/// collections: 64 KiB of it.
+const GARBAGE_KEPT: usize = 4096;
+
 /// The candidate buffer and the collector's work lists.
 #[derive(Debug, Default)]
 pub(crate) struct Cycles {
@@ -220,6 +224,9 @@ impl Cycles {
             // again, and the buffer no longer does. It is here once.
             unsafe { C::reclaim(heap, v, words) };
         }
+        // Ordinary collections reuse its memory, but one that freed much
+        // more does not hold on to it (#86).
+        self.garbage.shrink_to(GARBAGE_KEPT);
         roots.clear();
         // Keep the buffer's memory for the next round.
         if self.candidates.is_empty() {
@@ -401,6 +408,16 @@ mod tests {
     /// Collects a heap of objects with these `children`, the `candidates`
     /// buffered and `held` referred to from outside: which are freed.
     fn collect(children: &[&[usize]], candidates: &[usize], held: &[usize]) -> Vec<bool> {
+        collect_with(&mut Cycles::default(), children, candidates, held)
+    }
+
+    /// As `collect`, with the collector `cycles`.
+    fn collect_with(
+        cycles: &mut Cycles,
+        children: &[&[usize]],
+        candidates: &[usize],
+        held: &[usize],
+    ) -> Vec<bool> {
         let count = |n| {
             let inner = children.iter().copied().flatten().filter(|&&c| c == n);
             inner.count() + held.iter().filter(|&&h| h == n).count()
@@ -416,10 +433,7 @@ mod tests {
             children: children.to_vec(),
         });
         NODES.set(nodes.collect());
-        let mut cycles = Cycles {
-            candidates: candidates.iter().map(|&n| value(n)).collect(),
-            ..Cycles::default()
-        };
+        cycles.candidates = candidates.iter().map(|&n| value(n)).collect();
         // SAFETY: the counts are exact, and `Checked` checks the rest.
         unsafe { cycles.collect::<Checked>(&mut (), describe, &mut |_| {}) };
         NODES.with_borrow(|nodes| nodes.iter().map(|n| n.freed).collect())
@@ -443,5 +457,25 @@ mod tests {
             collect(&[&[1], &[0], &[2, 0]], &[0, 2], &[0]),
             [false, false, true]
         );
+    }
+
+    /// A collection that frees much does not keep the memory its list of
+    /// garbage took (#86), though ordinary ones do.
+    #[test]
+    fn a_large_collection_gives_its_memory_back() {
+        let mut cycles = Cycles::default();
+        assert_eq!(
+            collect_with(&mut cycles, &[&[1], &[0]], &[0], &[]),
+            [true, true]
+        );
+        assert!(cycles.garbage.capacity() > 0);
+        // One object that refers to itself and to many others.
+        let count = 4 * GARBAGE_KEPT;
+        let all: Vec<usize> = (0..count).collect();
+        let mut children: Vec<&[usize]> = vec![&[]; count];
+        children[0] = &all;
+        let freed = collect_with(&mut cycles, &children, &[0], &[]);
+        assert!(freed.iter().all(|&f| f));
+        assert!(cycles.garbage.capacity() < 2 * GARBAGE_KEPT);
     }
 }
