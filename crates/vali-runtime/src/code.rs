@@ -662,3 +662,12 @@ impl<S: Strategy> std::ops::IndexMut<usize> for Instances<S> {
 /// A module loaded into an isolate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ModuleId(pub(crate) usize);
+
+impl ModuleId {
+    /// Its number in the isolate, which no module loaded later has, unless
+    /// this one is freed, as evaluated code is and a library never is.
+    #[doc(hidden)]
+    pub fn number(self) -> usize {
+        self.0
+    }
+}

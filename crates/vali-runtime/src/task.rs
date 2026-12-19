@@ -10,6 +10,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::code::ModuleId;
 use crate::stack::{Segment, View};
 use crate::value::Value;
 use crate::vm::Catch;
@@ -38,9 +39,10 @@ pub(crate) struct Task {
     pub(crate) dynamic: [Value; 3],
     /// Where the run stopped, while it is paused.
     pub(crate) pending: Option<Pending>,
-    /// The libraries `eval` registered in this run whose bodies have not
-    /// returned yet (`Cx::register_instantiating`).
-    pub(crate) instantiating: Vec<Box<str>>,
+    /// The libraries this run registered whose bodies have not returned
+    /// yet, each with the module loaded for it
+    /// (`Cx::register_instantiating`).
+    pub(crate) instantiating: Vec<(Box<str>, ModuleId)>,
     /// Which future's task this is, from 1, or 0 for a call's own: a
     /// continuation captured in a future's task runs only in it (ADR 0026
     /// #25).

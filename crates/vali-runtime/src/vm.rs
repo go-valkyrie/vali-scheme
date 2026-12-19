@@ -702,35 +702,39 @@ impl<S: Strategy> Cx<S> {
     /// it (ADR 0026 #29).
     pub fn register_instantiating(&mut self, identity: &str, module: ModuleId) {
         self.register_library(identity, module);
-        self.task.instantiating.push(identity.into());
+        self.task.instantiating.push((identity.into(), module));
         self.mark_instantiating(identity);
     }
 
-    /// Notes that the body of the library `identity`, registered with
-    /// [`register_instantiating`](Cx::register_instantiating), returned.
-    /// Does nothing if the running task did not register it: a continuation
-    /// kept from an earlier run re-enters that run's loading, and another
-    /// task may be loading the library afresh.
-    pub fn instantiated(&mut self, identity: &str) {
-        let registered = self.task.instantiating.len();
-        self.task.instantiating.retain(|i| &**i != identity);
-        if self.task.instantiating.len() < registered {
-            self.settle(identity);
+    /// Takes the library the running task registered as the module numbered
+    /// `module` (`ModuleId::number`) off its list, if its body has not
+    /// returned. A continuation kept from an earlier run re-enters that
+    /// run's loading, and names the modules it loaded: this or another task
+    /// may be loading the same libraries afresh, as other modules, which it
+    /// must not touch.
+    fn take_instantiating(&mut self, module: usize) -> Option<Box<str>> {
+        let list = &mut self.task.instantiating;
+        let at = list.iter().position(|(_, id)| id.0 == module)?;
+        Some(list.remove(at).0)
+    }
+
+    /// Notes that the body of the library registered as the module numbered
+    /// `module` (`ModuleId::number`) with
+    /// [`register_instantiating`](Cx::register_instantiating) returned. Does
+    /// nothing if the running task did not register that module.
+    pub fn instantiated(&mut self, module: usize) {
+        if let Some(identity) = self.take_instantiating(module) {
+            self.settle(&identity);
         }
     }
 
-    /// Unregisters the library `identity` if its body has not returned,
-    /// since its variables may never have been set: nothing loaded later
-    /// links to it, and [`is_abandoned`](Cx::is_abandoned) tells `eval` to
-    /// load it afresh.
-    pub fn abandon_instantiating(&mut self, identity: &str) {
-        if let Some(at) = self
-            .task
-            .instantiating
-            .iter()
-            .position(|i| &**i == identity)
-        {
-            let identity = self.task.instantiating.remove(at);
+    /// Unregisters the library registered as the module numbered `module`
+    /// if its body has not returned, since its variables may never have
+    /// been set: nothing loaded later links to it, and
+    /// [`is_abandoned`](Cx::is_abandoned) tells `eval` to load it afresh.
+    /// Does nothing if the running task did not register that module.
+    pub fn abandon_instantiating(&mut self, module: usize) {
+        if let Some(identity) = self.take_instantiating(module) {
             self.libraries.remove(&identity);
             self.settle(&identity);
             self.abandoned.insert(identity);
@@ -1611,7 +1615,7 @@ impl<S: Strategy> Cx<S> {
     /// instantiating (#70, ADR 0026 #29).
     fn finish_task(&mut self) {
         self.finish_run();
-        for identity in std::mem::take(&mut self.task.instantiating) {
+        for (identity, _) in std::mem::take(&mut self.task.instantiating) {
             self.libraries.remove(&identity);
             self.settle(&identity);
             self.abandoned.insert(identity);
@@ -1822,7 +1826,7 @@ impl<S: Strategy> Cx<S> {
             // they are, and the stack only freed. Calls waiting for its
             // libraries wake, to find the isolate poisoned.
             if self.poisoned.is_some() {
-                for identity in &parked.task.instantiating {
+                for (identity, _) in &parked.task.instantiating {
                     self.settle(identity);
                 }
                 continue;

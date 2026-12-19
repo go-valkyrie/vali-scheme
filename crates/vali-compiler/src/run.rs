@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use vali_bytecode::Arity;
 use vali_runtime::bridge::{Answer, Context, FromScheme};
-use vali_runtime::{Cx, Error, Handle, LibrarySettled, RustObject, Strategy, Value};
+use vali_runtime::{Cx, Error, Handle, LibrarySettled, ModuleId, RustObject, Strategy, Value};
 
 use crate::library::LibraryName;
 use crate::loader::{Identity, LoadError, Loader, Source};
@@ -163,8 +163,8 @@ pub(crate) fn install<S: Strategy>(cx: &mut Cx<S>) -> Result<(), Error> {
 
 /// `(%program-prepare pending)`: loads the program's libraries the isolate
 /// does not have, each registered instantiating by the running call, and
-/// its body. Returns `((identity . body) ...)`, the libraries' bodies to
-/// run in order, paired with the program's body.
+/// its body. Returns `((module . body) ...)`, the libraries' bodies to run
+/// in order, each with its module's number, paired with the program's body.
 fn program_prepare<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Error> {
     // SAFETY: arguments are valid values.
     let pending = unsafe { cx.root(args[0]) };
@@ -196,9 +196,8 @@ fn program_prepare<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value,
     let loaded = load(cx, linked, &mut bodies);
     let prepared = loaded.and_then(|body| {
         let mut list = Handle::empty_list();
-        for (identity, body) in bodies.iter().rev() {
-            let identity = cx.string(identity.as_str())?;
-            let library = cx.cons(&identity, body)?;
+        for (module, body) in bodies.iter().rev() {
+            let library = cx.cons(&crate::eval::module_number(*module), body)?;
             list = cx.cons(&library, &list)?;
         }
         let prepared = cx.cons(&list, &body)?;
@@ -206,8 +205,8 @@ fn program_prepare<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value,
     });
     if prepared.is_err() {
         // No body will run: nothing may link to these libraries.
-        for (identity, _) in &bodies {
-            cx.abandon_instantiating(identity.as_str());
+        for (module, _) in &bodies {
+            cx.abandon_instantiating(module.number());
         }
     }
     prepared
@@ -219,7 +218,7 @@ fn program_prepare<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value,
 fn load<S: Strategy>(
     cx: &mut Cx<S>,
     linked: Linked,
-    bodies: &mut Vec<(Identity, Handle)>,
+    bodies: &mut Vec<(ModuleId, Handle)>,
 ) -> Result<Handle, Error> {
     let Linked {
         libraries,
@@ -234,7 +233,7 @@ fn load<S: Strategy>(
         }
         let id = cx.load_converted(module)?;
         cx.register_instantiating(identity.as_str(), id);
-        bodies.push((identity, cx.module_body(id)?));
+        bodies.push((id, cx.module_body(id)?));
     }
     let id = cx.load(body)?;
     cx.module_body(id)

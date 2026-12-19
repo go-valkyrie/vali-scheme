@@ -54,7 +54,9 @@ use std::task::{Context as TaskContext, Poll, Waker};
 
 use vali_bytecode::Arity;
 use vali_runtime::bridge::{Answer, Context, FromScheme};
-use vali_runtime::{Cx, Error, Handle, LibrarySettled, NativeLibrary, RustObject, Strategy, Value};
+use vali_runtime::{
+    Cx, Error, Handle, LibrarySettled, ModuleId, NativeLibrary, RustObject, Strategy, Value,
+};
 use vali_syntax::{SourceId, Span};
 
 use crate::expand::Expander;
@@ -179,26 +181,31 @@ fn environment<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Err
 }
 
 /// The library identity `eval` passed back, a string.
-fn identity_arg<S: Strategy>(cx: &mut Cx<S>, arg: Value) -> Result<String, Error> {
-    // SAFETY: arguments are valid values.
-    let identity = unsafe { cx.root(arg) };
-    identity.string_value(cx)
+/// The number of a library's module, as Scheme holds it: what names one
+/// loading of the library, where its identity would name any.
+pub(crate) fn module_number(module: ModuleId) -> Handle {
+    Handle::fixnum(module.number() as i64).expect("fewer modules than fixnums")
 }
 
-/// `(%eval-instantiated identity)`: the body of the library `identity`,
-/// which `%eval-prepare` loaded, returned.
+fn module_arg(arg: Value) -> Result<usize, Error> {
+    arg.as_fixnum()
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| Error::scheme("expected a module's number"))
+}
+
+/// `(%eval-instantiated module)`: the body of the library loaded as the
+/// module numbered `module`, by `%eval-prepare` or `%program-prepare`,
+/// returned.
 fn eval_instantiated<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Error> {
-    let identity = identity_arg(cx, args[0])?;
-    cx.instantiated(&identity);
+    cx.instantiated(module_arg(args[0])?);
     Ok(Value::UNSPECIFIED)
 }
 
-/// `(%eval-abandon identity)`: the body of the library `identity`, which
-/// `%eval-prepare` loaded, will not return, so it is unregistered unless it
-/// did.
+/// `(%eval-abandon module)`: the body of the library `%eval-prepare` loaded
+/// as the module numbered `module` will not return, so it is unregistered
+/// unless it did.
 fn eval_abandon<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Error> {
-    let identity = identity_arg(cx, args[0])?;
-    cx.abandon_instantiating(&identity);
+    cx.abandon_instantiating(module_arg(args[0])?);
     Ok(Value::UNSPECIFIED)
 }
 
@@ -491,8 +498,9 @@ impl Loader for Fetched {
 /// `(%eval-prepare plan)`: compiles and loads the code, with any library
 /// it needs that is not loaded yet, and returns what to call in order, as
 /// `(libraries . thunk)`: `libraries` lists each new library as
-/// `(identity . body)`, and `thunk` runs the code. Or `again`, if it needs
-/// an answer the fetch did not get: it is noted for the next fetch.
+/// `(module . body)`, its module's number and its body, and `thunk` runs the
+/// code. Or `again`, if it needs an answer the fetch did not get: it is
+/// noted for the next fetch.
 fn eval_prepare<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Error> {
     // SAFETY: arguments are valid values.
     let plan = unsafe { cx.root(args[0]) };
@@ -519,9 +527,8 @@ fn eval_prepare<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Er
         Err(e) => Err(e),
         Ok(thunk) => {
             let mut list = Handle::empty_list();
-            for (identity, body) in libraries.iter().rev() {
-                let identity = cx.string(identity)?;
-                let library = cx.cons(&identity, body)?;
+            for (module, body) in libraries.iter().rev() {
+                let library = cx.cons(&module_number(*module), body)?;
                 list = cx.cons(&library, &list)?;
             }
             let prepared = cx.cons(&list, &thunk)?;
@@ -530,8 +537,8 @@ fn eval_prepare<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Er
     };
     if again || prepared.is_err() {
         // No body will run: nothing may link to these libraries.
-        for (identity, _) in &libraries {
-            cx.abandon_instantiating(identity);
+        for (module, _) in &libraries {
+            cx.abandon_instantiating(module.number());
         }
     }
     prepared
@@ -565,7 +572,7 @@ fn prepare<S: Strategy>(
     cx: &mut Cx<S>,
     evaluator: &mut Evaluator,
     fetched: &Fetched,
-    libraries: &mut Vec<(String, Handle)>,
+    libraries: &mut Vec<(ModuleId, Handle)>,
 ) -> Result<Handle, Error> {
     // The libraries compiled now, which the fetch's walk left out if they
     // were compiled when the code was read.
@@ -672,7 +679,7 @@ fn prepare<S: Strategy>(
             {
                 let id = cx.load_converted(module)?;
                 cx.register_instantiating(library_identity, id);
-                libraries.push((library_identity.to_owned(), cx.module_body(id)?));
+                libraries.push((id, cx.module_body(id)?));
             }
             continue;
         }
@@ -703,7 +710,7 @@ fn prepare<S: Strategy>(
             );
             let id = cx.load_converted(module)?;
             cx.register_instantiating(library_identity, id);
-            libraries.push((library_identity.to_owned(), cx.module_body(id)?));
+            libraries.push((id, cx.module_body(id)?));
         }
     }
     // What compiling the code adds to the expander is dropped once it is
