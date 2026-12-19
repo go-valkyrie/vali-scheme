@@ -134,6 +134,15 @@ pub trait References: Allocate {
     #[inline(always)]
     fn write(_heap: &mut Self::Heap, _old: crate::Value, _new: crate::Value) {}
 
+    /// Whether exactly one reference to `v`, a heap object, exists, frame
+    /// slots included. A procedure whose caller passed that one can reuse
+    /// `v`'s memory, since nothing can tell. Only precise counting can ever
+    /// say so; the others count no frames, or nothing.
+    #[inline(always)]
+    fn is_unique(_v: crate::Value) -> bool {
+        false
+    }
+
     // Epochs, for counting strategies: the runtime runs them, scanning the
     // stack and walking what it frees.
 

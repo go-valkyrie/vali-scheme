@@ -492,6 +492,11 @@ impl<const SIDE_COUNTS: bool, const PRECISE: bool> References for Counting<SIDE_
         Self::release(heap, old);
     }
 
+    #[inline(always)]
+    fn is_unique(v: Value) -> bool {
+        PRECISE && Self::count_of(v) == 1
+    }
+
     fn epoch_due(heap: &CountingHeap) -> bool {
         heap.since >= EPOCH_BYTES
     }
