@@ -493,8 +493,8 @@ impl<const SIDE_COUNTS: bool, const PRECISE: bool> References for Counting<SIDE_
     }
 
     #[inline(always)]
-    fn is_unique(v: Value) -> bool {
-        PRECISE && Self::count_of(v) == 1
+    fn has_count(v: Value, n: usize) -> bool {
+        Self::count_of(v) == n
     }
 
     fn epoch_due(heap: &CountingHeap) -> bool {

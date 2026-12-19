@@ -134,16 +134,20 @@ pub trait References: Allocate {
     #[inline(always)]
     fn write(_heap: &mut Self::Heap, _old: crate::Value, _new: crate::Value) {}
 
-    /// Whether exactly one reference to `v`, a heap object, exists, frame
-    /// slots included. A procedure whose caller passed that one can reuse
-    /// `v`'s memory, since nothing can tell. Only precise counting can ever
-    /// say so; the others count no frames, or nothing.
+    /// Whether the strategy counts exactly `n` references to `v`, a heap
+    /// object. A strategy that counts nothing never says so.
     ///
-    /// Every reference that can still reach `v` must be counted, or make this
-    /// false. A weak reference, once there are any (ADR 0025), is neither by
-    /// itself: a weak table's key would change under it.
+    /// Under precise counting a count of one means that only one reference
+    /// exists, so a procedure whose caller passed that one can reuse `v`'s
+    /// memory, since nothing can tell. Deferred counting leaves out live
+    /// frames, so there the caller must know that no frame but its own
+    /// holds `v`; it does count what the frames of a continuation hold.
+    ///
+    /// Every other reference that can still reach `v` must be counted, or
+    /// make this false. A weak reference, once there are any (ADR 0025), is
+    /// neither by itself: a weak table's key would change under it.
     #[inline(always)]
-    fn is_unique(_v: crate::Value) -> bool {
+    fn has_count(_v: crate::Value, _n: usize) -> bool {
         false
     }
 

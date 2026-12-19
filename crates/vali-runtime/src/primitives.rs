@@ -175,23 +175,33 @@ fn length<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Error> {
     Ok(Value::fixnum(n as i64).expect("lengths fit"))
 }
 
-/// Whether `v` is a pair `reverse` may relink: nothing else refers to it,
-/// and it is not a constant, so its result can be changed as any new list.
+/// Whether `v` is a pair with `n` counted references that `reverse` may
+/// relink: not a constant, so its result can be changed as any new list.
 #[inline(always)]
-fn is_owned_pair<S: Strategy>(v: Value) -> bool {
+fn is_owned_pair<S: Strategy>(v: Value, n: usize) -> bool {
     // SAFETY: a live pair.
-    v.is_pair() && S::is_unique(v) && !unsafe { Cx::<S>::pair_is_frozen(v) }
+    v.is_pair() && S::has_count(v, n) && !unsafe { Cx::<S>::pair_is_frozen(v) }
+}
+
+/// How many references the strategy counts to a list only its caller's
+/// frame holds: precise counting counts that one, and deferred does not.
+const fn frame_counts<S: Strategy>() -> usize {
+    if S::PRECISE { 1 } else { 0 }
 }
 
 /// Reverses as much of `list` as only the caller's argument refers to by
 /// relinking its pairs, and the rest, from the first pair something else
-/// refers to, by copying it. `list` must be an owned pair.
+/// refers to, by copying it. `list` must be an owned pair, with
+/// `frame_counts` references.
 fn reverse_owned<S: Strategy>(cx: &mut Cx<S>, list: Value) -> Result<Value, Error> {
     let mut result = Value::EMPTY_LIST;
     let mut rest = list;
     // An owned pair is reached once, so this ends: a cycle would give the
     // pair it returns to a second reference.
-    while is_owned_pair::<S>(rest) {
+    let mut counted = frame_counts::<S>();
+    while is_owned_pair::<S>(rest, counted) {
+        // The others have their predecessor's reference, from the heap.
+        counted = 1;
         // SAFETY: a live pair that is not a constant; the counts are
         // settled below.
         let next = unsafe { cx.exchange_cdr(rest, result) };
@@ -216,7 +226,7 @@ fn reverse_owned<S: Strategy>(cx: &mut Cx<S>, list: Value) -> Result<Value, Erro
         }
     };
     // Each pair's count stands for the reference its predecessor held, and
-    // now its successor does. The first is also the argument still, and the
+    // now its successor does. The first had none but the argument's, and the
     // last has no successor. Nor has `rest` a predecessor any more.
     if result != list {
         S::retain(cx.heap_mut(), list);
@@ -232,11 +242,32 @@ fn reverse_owned<S: Strategy>(cx: &mut Cx<S>, list: Value) -> Result<Value, Erro
 }
 
 fn reverse<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Error> {
-    if is_owned_pair::<S>(args[0]) {
+    // Only precise counting knows what frames hold.
+    if S::PRECISE && is_owned_pair::<S>(args[0], 1) {
         return reverse_owned(cx, args[0]);
     }
+    reverse_copied(cx, args[0])
+}
+
+/// `(%reverse-own list)`: `reverse` for a list the calling code built and
+/// alone still holds, as a loop's accumulator. No frame but the caller's
+/// may hold any of its pairs, and the caller must not use it again. A
+/// continuation may hold some: those are copied.
+///
+/// So deferred counting can reverse in place too. It counts no live frame,
+/// but capturing a continuation counts what the frames it seals hold.
+/// Breaking the rule changes a list the program can still see, and no more:
+/// the counts stay right.
+fn reverse_own<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Error> {
+    if is_owned_pair::<S>(args[0], frame_counts::<S>()) {
+        return reverse_owned(cx, args[0]);
+    }
+    reverse_copied(cx, args[0])
+}
+
+fn reverse_copied<S: Strategy>(cx: &mut Cx<S>, list: Value) -> Result<Value, Error> {
     let mut result = Value::EMPTY_LIST;
-    for x in elements(cx, "reverse", args[0])? {
+    for x in elements(cx, "reverse", list)? {
         // SAFETY: valid values.
         result = unsafe { cx.cons_raw(x, result)? };
     }
@@ -649,6 +680,7 @@ fn table<S: Strategy>() -> Vec<(&'static str, Arity, NativeFn<S>)> {
         ("list", at_least(0), list),
         ("length", Arity::exactly(1), length),
         ("reverse", Arity::exactly(1), reverse),
+        ("%reverse-own", Arity::exactly(1), reverse_own),
         ("append", at_least(0), append),
         ("null?", Arity::exactly(1), is_null),
         ("pair?", Arity::exactly(1), is_pair),

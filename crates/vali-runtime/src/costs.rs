@@ -342,7 +342,9 @@ pub(crate) fn primitive<S: Strategy>(name: &str) -> Option<CostFn<S>> {
             |cx, args, cap| per(cx.pairs_to(args[0], count(args[1]), cap), WALKED)
         }
         // Making a list.
-        "reverse" | "%values->list" => |cx, args, cap| per(cx.list_length(args[0], cap), MADE),
+        "reverse" | "%reverse-own" | "%values->list" => {
+            |cx, args, cap| per(cx.list_length(args[0], cap), MADE)
+        }
         "vector->list" | "string->list" => |cx, args, _| per(cx.sequence_length(args[0]), MADE),
         // Copying every list but the last.
         "append" => |cx, args, cap| {

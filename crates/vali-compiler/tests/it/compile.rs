@@ -3225,6 +3225,30 @@ fn reverse_reuses_a_list_nothing_else_refers_to() {
     );
 }
 
+/// `map` reverses the list it builds in place under every counting
+/// strategy, so mapping a list allocates about one more list, not two.
+#[test]
+fn map_allocates_only_its_result() {
+    fn check<S: Strategy>(name: &str) {
+        const BUILD: &str = "
+            (import (scheme base))
+            (define xs
+              (let loop ((i 200000) (acc '())) (if (= i 0) acc (loop (- i 1) (cons i acc)))))";
+        let nothing = bytes_after::<S>("(import (scheme base)) 0");
+        let list = bytes_after::<S>(&format!("{BUILD} 0")) - nothing;
+        let mapped = bytes_after::<S>(&format!("{BUILD} (define ys (map (lambda (x) x) xs)) 0"));
+        let grew = mapped - nothing - list;
+        assert!(
+            grew < list + list / 2,
+            "{name}: mapping a list of {list} bytes took {grew}"
+        );
+    }
+    check::<DeferredHeadered>("deferred");
+    check::<DeferredSideCounts>("deferred-side");
+    check::<PreciseHeadered>("precise");
+    check::<PreciseSideCounts>("precise-side");
+}
+
 /// Under a counting strategy, every frame path leaves the stack counted
 /// out: after a collection, repeating a program's work leaves no more
 /// behind, however it called, returned, unwound or chained stack segments.
