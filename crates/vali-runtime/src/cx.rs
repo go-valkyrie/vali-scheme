@@ -717,6 +717,24 @@ impl<S: Strategy> Cx<S> {
         unsafe { self.write_field(v, Self::LAYOUT.cdr(), x) }
     }
 
+    /// Replaces a pair's `cdr` without counting either value, returning the
+    /// old one: the caller hands over the reference it stores, and takes
+    /// the one it gets.
+    ///
+    /// # Safety
+    ///
+    /// `v` must be a live pair that is not a constant, and `x` a valid
+    /// value. The caller must settle the counts before anything reads them.
+    #[inline(always)]
+    pub(crate) unsafe fn exchange_cdr(&mut self, v: Value, x: Value) -> Value {
+        // SAFETY: passed on to the caller.
+        unsafe {
+            let old = self.cdr(v);
+            put(v, Self::LAYOUT.cdr(), x.raw());
+            old
+        }
+    }
+
     /// A flonum's value.
     ///
     /// # Safety
