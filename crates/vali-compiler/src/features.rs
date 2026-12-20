@@ -51,7 +51,7 @@ pub(crate) fn is_else(requirement: &Datum) -> bool {
 }
 
 /// Whether `requirement` holds, `library` saying which libraries are
-/// available, or `None` where it cannot tell. `None` if whether it holds
+/// available, or `None` where it cannot tell; `None` if whether it holds
 /// depends on one of those.
 pub(crate) fn satisfied(
     requirement: &Datum,
