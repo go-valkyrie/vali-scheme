@@ -752,6 +752,43 @@ fn a_callback_needs_an_isolate() {
     );
 }
 
+/// In an isolate, a wrong argument to a `Callable` or `SchemeFn` parameter
+/// is blamed, as any other is.
+#[test]
+fn a_callback_argument_is_checked_in_an_isolate() {
+    let host = NativeLibrary::new(&["test", "runtime"])
+        .function("callable", |_f: Callable| 1i64)
+        .function("typed", |_f: SchemeFn<(i64,), i64>| 1i64);
+    let source = "(import (scheme base) (test runtime))
+        (define (message thunk)
+          (guard (e (#t (error-object-message e))) (thunk)))
+        (define (go)
+          (list (message (lambda () (callable 5)))
+                (message (lambda () (typed cons)))
+                (typed car)))";
+    let program = pollster::block_on(compile_program(
+        source,
+        &Identity::new("callback"),
+        &One(Arc::new(host)),
+    ))
+    .unwrap_or_else(|e| panic!("{}", e.message));
+    let isolate = Isolate::<PreciseHeadered>::new(&HeapConfig::default());
+    let id = isolate
+        .with(|cx| {
+            cx.install_primitives()?;
+            let id = vali_compiler::load(cx, program)?;
+            cx.run(id)?;
+            Ok(id)
+        })
+        .unwrap();
+    assert_eq!(
+        written(&isolate, id, "go", vec![]),
+        "(\"callable: argument 1: expected a procedure, got 5\" \
+         \"typed: argument 1: expected a procedure that takes the arguments it is given, \
+         got #<procedure cons>\" 1)"
+    );
+}
+
 /// A library cannot belong to two runtimes.
 #[test]
 #[should_panic(expected = "belongs to both the Smol and the Tokio runtime")]
