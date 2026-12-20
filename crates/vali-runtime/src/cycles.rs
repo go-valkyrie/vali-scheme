@@ -103,7 +103,7 @@ pub(crate) fn may_cycle(v: Value) -> bool {
 }
 
 /// How many entries of `Cycles::garbage` keep their memory between
-/// collections: 64 KiB of it.
+/// collections: 64 KiB of it. The work lists keep as much.
 const GARBAGE_KEPT: usize = 4096;
 
 /// The candidate buffer and the collector's work lists.
@@ -224,9 +224,13 @@ impl Cycles {
             // again, and the buffer no longer does. It is here once.
             unsafe { C::reclaim(heap, v, words) };
         }
-        // Ordinary collections reuse its memory, but one that freed much
-        // more does not hold on to it (#86).
+        // Ordinary collections reuse their memory, but one that looked at
+        // much more does not hold on to it (#86, #88). A `Value` is half the
+        // size of a `garbage` entry.
         self.garbage.shrink_to(GARBAGE_KEPT);
+        for list in [&mut self.work, &mut self.black, &mut self.children] {
+            list.shrink_to(2 * GARBAGE_KEPT);
+        }
         roots.clear();
         // Keep the buffer's memory for the next round.
         if self.candidates.is_empty() {
@@ -459,8 +463,8 @@ mod tests {
         );
     }
 
-    /// A collection that frees much does not keep the memory its list of
-    /// garbage took (#86), though ordinary ones do.
+    /// A collection that frees much does not keep the memory its lists
+    /// took (#86, #88), though ordinary ones do.
     #[test]
     fn a_large_collection_gives_its_memory_back() {
         let mut cycles = Cycles::default();
@@ -477,5 +481,8 @@ mod tests {
         let freed = collect_with(&mut cycles, &children, &[0], &[]);
         assert!(freed.iter().all(|&f| f));
         assert!(cycles.garbage.capacity() < 2 * GARBAGE_KEPT);
+        for list in [&cycles.work, &cycles.black, &cycles.children] {
+            assert!(list.capacity() <= 2 * GARBAGE_KEPT, "{}", list.capacity());
+        }
     }
 }
