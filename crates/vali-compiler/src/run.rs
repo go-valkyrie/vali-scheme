@@ -206,7 +206,7 @@ fn program_prepare<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value,
     if prepared.is_err() {
         // No body will run: nothing may link to these libraries.
         for (module, _) in &bodies {
-            cx.abandon_instantiating(module.number());
+            cx.abandon_instantiating(*module);
         }
     }
     prepared

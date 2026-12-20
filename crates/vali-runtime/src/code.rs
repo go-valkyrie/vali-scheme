@@ -670,4 +670,11 @@ impl ModuleId {
     pub fn number(self) -> usize {
         self.0
     }
+
+    /// The module numbered `number`, as Scheme code that holds one names
+    /// it.
+    #[doc(hidden)]
+    pub fn from_number(number: usize) -> ModuleId {
+        ModuleId(number)
+    }
 }

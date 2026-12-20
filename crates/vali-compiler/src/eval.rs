@@ -187,9 +187,10 @@ pub(crate) fn module_number(module: ModuleId) -> Handle {
     Handle::fixnum(module.number() as i64).expect("fewer modules than fixnums")
 }
 
-fn module_arg(arg: Value) -> Result<usize, Error> {
+fn module_arg(arg: Value) -> Result<ModuleId, Error> {
     arg.as_fixnum()
         .and_then(|n| usize::try_from(n).ok())
+        .map(ModuleId::from_number)
         .ok_or_else(|| Error::scheme("expected a module's number"))
 }
 
@@ -538,7 +539,7 @@ fn eval_prepare<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Er
     if again || prepared.is_err() {
         // No body will run: nothing may link to these libraries.
         for (module, _) in &libraries {
-            cx.abandon_instantiating(module.number());
+            cx.abandon_instantiating(*module);
         }
     }
     prepared
