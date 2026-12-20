@@ -501,9 +501,6 @@ fn spawn(context: MaybeContext, cell: CellRef, runner: Handle) -> Result<Spawnin
     if !owned(&cell.0, &context) {
         return Ok(Spawning::Refused(FOREIGN));
     }
-    if !matches!(cell.0.lock().status, Status::Unstarted) {
-        return Err(Error::scheme("spawn: the future has started already"));
-    }
     let call = Callable::<Inline>::new(Arc::clone(&context.drive), runner).call_in(&context, []);
     let account = &context.account;
     let id = account.next_task();
@@ -514,7 +511,12 @@ fn spawn(context: MaybeContext, cell: CellRef, runner: Handle) -> Result<Spawnin
     });
     let waker = Waker::from(Arc::clone(&wake));
     {
+        // Checked and started under one lock. The call is dropped unpolled
+        // if the future has started.
         let mut state = cell.0.lock();
+        if !matches!(state.status, Status::Unstarted) {
+            return Err(Error::scheme("spawn: the future has started already"));
+        }
         state.status = Status::Running;
         // What `future-cancel` wakes, for as long as the task runs.
         state.driver = Some(waker.clone());
