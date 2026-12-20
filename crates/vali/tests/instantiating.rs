@@ -182,6 +182,21 @@ fn a_program_does_not_settle_what_it_is_loading() {
     );
 }
 
+/// A stale continuation of an `eval`'s loop, called while a program loads
+/// the library afresh, does not settle it (#89).
+#[test]
+fn an_evals_loop_does_not_settle_what_a_program_is_loading() {
+    a_run_does_not_settle_what_it_is_loading(
+        "(import (scheme base) (scheme eval))
+         (eval ''first (environment '(scheme base) '(app keeps) '(app reenters)))",
+        "(import (scheme base) (app reenters)) 'second",
+        "(import (scheme base) (app reenters)) (get-x)",
+    );
+}
+
+/// Here the second `eval`'s `dynamic-wind` after thunk abandons the
+/// library as the body escapes to `k`, so this guards that path, not the
+/// loop's.
 #[test]
 fn an_eval_does_not_settle_what_it_is_loading() {
     a_run_does_not_settle_what_it_is_loading(
