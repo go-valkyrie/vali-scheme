@@ -706,34 +706,31 @@ impl<S: Strategy> Cx<S> {
         self.mark_instantiating(identity);
     }
 
-    /// Takes the library the running task registered as the module numbered
-    /// `module` (`ModuleId::number`) off its list, if its body has not
-    /// returned. A continuation kept from an earlier run re-enters that
+    /// Takes the library the running task registered as `module` off its
+    /// list, if its body has not returned. A continuation kept from an earlier run re-enters that
     /// run's loading, and names the modules it loaded: this or another task
     /// may be loading the same libraries afresh, as other modules, which it
     /// must not touch.
-    fn take_instantiating(&mut self, module: usize) -> Option<Box<str>> {
+    fn take_instantiating(&mut self, module: ModuleId) -> Option<Box<str>> {
         let list = &mut self.task.instantiating;
-        let at = list.iter().position(|(_, id)| id.0 == module)?;
+        let at = list.iter().position(|&(_, id)| id == module)?;
         Some(list.remove(at).0)
     }
 
-    /// Notes that the body of the library registered as the module numbered
-    /// `module` (`ModuleId::number`) with
+    /// Notes that the body of the library registered as `module` with
     /// [`register_instantiating`](Cx::register_instantiating) returned. Does
     /// nothing if the running task did not register that module.
-    pub fn instantiated(&mut self, module: usize) {
+    pub fn instantiated(&mut self, module: ModuleId) {
         if let Some(identity) = self.take_instantiating(module) {
             self.settle(&identity);
         }
     }
 
-    /// Unregisters the library registered as the module numbered `module`
-    /// if its body has not returned, since its variables may never have
+    /// Unregisters the library registered as `module` if its body has not returned, since its variables may never have
     /// been set: nothing loaded later links to it, and
     /// [`is_abandoned`](Cx::is_abandoned) tells `eval` to load it afresh.
     /// Does nothing if the running task did not register that module.
-    pub fn abandon_instantiating(&mut self, module: usize) {
+    pub fn abandon_instantiating(&mut self, module: ModuleId) {
         if let Some(identity) = self.take_instantiating(module) {
             self.libraries.remove(&identity);
             self.settle(&identity);
