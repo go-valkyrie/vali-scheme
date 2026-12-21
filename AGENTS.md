@@ -6,6 +6,8 @@ Vali is a Scheme (R7RS-small plus SRFIs and some R6RS names) built to be embedde
 
 Tasks live in `mise.toml` and run through `bin/mise`, which downloads a pinned mise on first use (`bin/mise install` sets up the toolchain and cargo-deny). `mise.toml` holds only hk; the Rust toolchain and the other development tools are in the `development` environment, `mise.development.toml`, which `.miserc.toml` turns on by default. CI's commit-message check sets `MISE_ENV` empty to install hk alone.
 
+`bin/cargo`, `bin/rustc` and `bin/rustup` run those tools through mise, with the project's toolchain and environment. An IDE that can't use mise itself can take `bin/` as its toolchain: in RustRover, set Settings → Rust → Toolchain location to the repository's `bin/` folder. RustRover keeps that in `.idea/workspace.xml`, which isn't shared, so each clone sets it once.
+
 - `bin/mise run check`: everything CI runs (`lint`, `test`, `docs`, `deny`).
 - `bin/mise run test`: every test, as four tasks run in turn, which CI runs side by side. `test-base` is `cargo test --workspace` and the library tests with `VALI_ROUND_TRIP=1`; `test-debugger` is the native debugger tests, with `--features native-frames`; `test-no-opt` runs the whole `it` binaries, the regressions and the conformance suites with `VALI_NO_OPT=1`, where a test that asserts on optimiser output skips itself; and `test-eager` runs the same three with `VALI_EAGER=1`, which converts every function of a library as it loads, where the default converts each as it is first called.
 - `bin/mise run lint`: `cargo fmt --all --check` and Clippy with `-D warnings`.
