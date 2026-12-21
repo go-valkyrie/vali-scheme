@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Runs a Rust tool with the project's toolchain and environment, through
+# mise, for an IDE that can't use mise itself (see AGENTS.md). bin/cargo,
+# bin/rustc, bin/rustfmt and bin/rustup are symlinks to this script, and
+# the name of the link that points here names the tool.
+set -eu
+unset CDPATH
+
+# Follow symlinks to this script, so a link to a shim from elsewhere still
+# finds the repository.
+script=${BASH_SOURCE[0]}
+tool=
+while [ -L "$script" ]; do
+    tool=${script##*/}
+    dir=$(cd -P -- "$(dirname -- "$script")" && pwd)
+    script=$(readlink -- "$script")
+    case $script in /*) ;; *) script=$dir/$script ;; esac
+done
+if [ -z "$tool" ]; then
+    echo "${0##*/}: run this through a link named for the tool, such as bin/cargo" >&2
+    exit 2
+fi
+bin_dir=$(cd -P -- "$(dirname -- "$script")" && pwd)
+
+# Take every folder whose $tool is this script off PATH, bin/ and any
+# folder that links to a shim, so that mise finds the tool and not this
+# script again, which would start itself without end.
+path=
+IFS=: read -ra dirs <<< "$PATH"
+for dir in "${dirs[@]}"; do
+    [ "${dir:-.}/$tool" -ef "$script" ] && continue
+    path=${path:+$path:}$dir
+done
+export PATH=$path
+
+# mise loads the environment of the directory it starts in, so start it in
+# the repository, then run the tool back in the caller's directory.
+from=$PWD
+cd -- "$bin_dir/.."
+exec "$bin_dir/mise" exec -- bash -c 'cd -- "$1" && shift && exec "$@"' _ "$from" "$tool" "$@"
