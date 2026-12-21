@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Runs cargo with the project's toolchain and environment, through mise,
+# for an IDE that can't use mise itself (see AGENTS.md).
+set -eu
+unset CDPATH
+
+bin_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+
+# Take this folder off PATH, so that mise finds the tool and not this shim
+# again, which would start itself without end.
+path=
+IFS=: read -ra dirs <<< "$PATH"
+for dir in "${dirs[@]}"; do
+    [ "$(cd -- "$dir" 2> /dev/null && pwd -P)" = "$bin_dir" ] && continue
+    path=${path:+$path:}$dir
+done
+export PATH=$path
+
+# mise loads the environment of the directory it starts in, so start it in
+# the repository, then run the tool back in the caller's directory.
+from=$PWD
+cd -- "$bin_dir/.."
+exec "$bin_dir/mise" exec -- bash -c 'cd -- "$1" && shift && exec "$@"' _ "$from" cargo "$@"

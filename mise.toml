@@ -101,8 +101,17 @@ run = "cargo deny check"
 description = "Everything CI runs: lint, test, documentation and dependency checks"
 depends = ["lint", "test", "test-debugger-optimised", "docs", "deny"]
 
+# On macOS the benchmarks start every function on a 64-byte boundary, so
+# the interpreter's hot loop keeps its alignment whatever else in the
+# binary changes: an A/B of two builds then measures their code, not where
+# the linker placed it, which moved pair-scan by up to 28% on its own. Only
+# the benchmark tasks set it: other builds leave it out so the build cache
+# can reuse them, and RUSTFLAGS replaces it when set. Run vali-bench's
+# other commands (calibrate, time NAME) through the vali-bench task, not
+# with cargo run, so they get it too.
 [tasks.bench]
 description = "Run benchmarks/: exact counts, then the median of 9 timed runs, into target/vali-bench/latest"
+env = { CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS = "-C llvm-args=-align-all-functions=6", CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS = "-C llvm-args=-align-all-functions=6" }
 run = [
     "cargo run --release -q -p vali-bench --features counters -- count",
     "cargo run --release -q -p vali-bench -- time",
@@ -110,4 +119,11 @@ run = [
 
 [tasks.bench-compare]
 description = "Compare two benchmark result directories: bin/mise run bench-compare OLD NEW"
+# The same flags as bench, so comparing doesn't rebuild vali-bench.
+env = { CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS = "-C llvm-args=-align-all-functions=6", CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS = "-C llvm-args=-align-all-functions=6" }
 run = "cargo run --release -q -p vali-bench -- compare"
+
+[tasks.vali-bench]
+description = "Run vali-bench with the benchmarks' flags: bin/mise run vali-bench calibrate, or time NAME"
+env = { CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS = "-C llvm-args=-align-all-functions=6", CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS = "-C llvm-args=-align-all-functions=6" }
+run = "cargo run --release -q -p vali-bench --"
