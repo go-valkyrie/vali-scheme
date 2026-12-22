@@ -402,6 +402,10 @@ enum Next {
     /// The run resumes where it paused before a call into Rust it could
     /// not afford, with that call (ADR 0026 #8).
     Retry(Retry),
+    /// A callback nested in the run escaped to it from the bridge call it
+    /// paused at, which `Delivery` says where the result of goes: the run
+    /// goes on from the escape (ADR 0004 #10).
+    Escape(Delivery),
 }
 
 #[derive(Clone, Copy)]
@@ -1582,8 +1586,14 @@ impl<S: Strategy> Cx<S> {
             self.push_segment(5 + 255)?;
         }
         // Every host call starts in an empty dynamic environment, however
-        // the last one ended.
+        // the last one ended; a callback, in the one its bridge was
+        // called in.
         self.reset_dynamic();
+        if let Some(dynamic) = self.inherited.take() {
+            for (i, v) in dynamic.into_iter().enumerate() {
+                self.set_dynamic(i, v);
+            }
+        }
         let segment = &self.task.stack[0];
         // The entry frame and its arguments: slots 0 to 2, and 3 to 258.
         crate::asan::unpoison_words(
@@ -1650,14 +1660,19 @@ impl<S: Strategy> Cx<S> {
     /// drives, with its deadline set (ADR 0026 #19).
     #[doc(hidden)]
     pub fn start(&mut self, procedure: &Handle, args: &[Handle]) -> Result<Run, Error> {
-        self.start_for(0, procedure, args)
+        self.start_for(0, 0, None, procedure, args)
     }
 
     /// As [`Cx::start`], for a run that works for the task `task` of its
-    /// call: 0 for the call's own, or the one whose bridge made it.
+    /// call: 0 for the call's own, or the one whose bridge made it. A
+    /// callback's run is in its own task, `id`, nested in the runs its
+    /// `link` names, and starts with the dynamic state of the run whose
+    /// bridge made it (ADR 0004 #10).
     pub(crate) fn start_for(
         &mut self,
         task: u64,
+        id: u64,
+        link: Option<&crate::task::Link>,
         procedure: &Handle,
         args: &[Handle],
     ) -> Result<Run, Error> {
@@ -1669,11 +1684,19 @@ impl<S: Strategy> Cx<S> {
             .collect::<Result<Vec<_>, _>>()?;
         // Every host call starts as the call's own task; a future's run
         // marks itself as it starts (ADR 0026 #25).
-        self.task.id = 0;
+        self.task.id = id;
         self.task.works_for = task;
         self.task.closed = None;
+        if let Some(link) = link {
+            self.task.outer.clone_from(&link.outer);
+            self.task.outer_catches = link.outer_catches;
+            let [w, h, p] = &link.dynamic;
+            self.inherited = Some([self.get(w)?, self.get(h)?, self.get(p)?]);
+            self.task.base_winders = Some(w.clone());
+        }
         self.awaitable = true;
         let ran = self.run_vm(Some((procedure, &args)));
+        self.inherited = None;
         self.awaitable = false;
         Ok(self.ran(ran?, Task::new()))
     }
@@ -1833,6 +1856,10 @@ impl<S: Strategy> Cx<S> {
         self.task.id = 0;
         self.task.works_for = 0;
         self.task.closed = None;
+        self.task.outer = None;
+        self.task.outer_catches = 0;
+        self.task.base_winders = None;
+        self.task.linked_call = false;
         while let Some(catch) = self.task.catches.pop() {
             if S::PRECISE {
                 S::release(self.heap_mut(), catch.handler);
@@ -2365,10 +2392,28 @@ impl<S: Strategy> Cx<S> {
         if result.is_err() {
             self.task.tail_call = None;
         }
-        if self.deferred.is_some() {
-            return self.deferred_answer(code, result).map(Some);
+        let result = if self.deferred.is_some() {
+            self.deferred_answer(code, result)
+        } else {
+            result
+        };
+        if self.task.linked_call && self.awaiting.is_none() {
+            // A bridge that made a callback's context returned: its
+            // callbacks can no longer escape to this run (ADR 0004 #10).
+            std::hint::cold_path();
+            self.end_linked_call();
         }
         result.map(Some)
+    }
+
+    /// Ends the bridge call the run waits on, if it made a callback's
+    /// context.
+    pub(crate) fn end_linked_call(&mut self) {
+        if std::mem::take(&mut self.task.linked_call)
+            && let Some(run) = &self.task.closed
+        {
+            run.end_call();
+        }
     }
 
     /// What a call to a bridge that deferred its answer to a future gives:
@@ -2709,6 +2754,16 @@ impl<S: Strategy> Cx<S> {
                                 switch_to!(resumed);
                             }
                         }
+                        if self.escape_waits() {
+                            // A callback nested in this run escaped to it:
+                            // its bridge's future was dropped, and the run
+                            // takes the escape (ADR 0004 #10).
+                            std::hint::cold_path();
+                            drop(result);
+                            next = Next::Escape(delivery);
+                            continue;
+                        }
+                        self.end_linked_call();
                         match (delivery, result) {
                             (_, Err(e)) => {
                                 next = Next::Raise(e);
@@ -2861,6 +2916,89 @@ impl<S: Strategy> Cx<S> {
                         switch_to!(code);
                         pause_if_out_of_fuel!();
                     }
+                    Next::Raise(Error::Escaped) => {
+                        // This callback's run escaped to a run it is nested
+                        // in, which goes on from there (ADR 0004 #10).
+                        std::hint::cold_path();
+                        if fp == top {
+                            self.release_slots(top, 3, 3 + frame_slots);
+                        } else {
+                            self.release_frames(fp, frame_slots, std::ptr::null_mut());
+                        }
+                        return Err(Error::Escaped);
+                    }
+                    Next::Escape(delivery) => {
+                        // A callback nested in this run, made by the bridge
+                        // call it paused at, escaped to it: it goes on from
+                        // the escape. A continuation's escape calls a thunk
+                        // in place of the bridge call, which leaves this
+                        // run's extent as it goes there; a raise raises
+                        // from the callback's dynamic state (ADR 0004 #10).
+                        std::hint::cold_path();
+                        let escape = self.take_escape();
+                        self.end_linked_call();
+                        let Some(crate::task::Escape { kind, dynamic, .. }) = escape else {
+                            // Only closing the call takes it first.
+                            next = Next::Raise(Error::CallClosed);
+                            continue;
+                        };
+                        let get = |cx: &Self, h: &Handle| {
+                            cx.get(h).expect("an escape's handles are its isolate's")
+                        };
+                        if let crate::task::EscapeKind::Call { thunk } = kind {
+                            let thunk = get(self, &thunk);
+                            next = match delivery {
+                                Delivery::Slot { base, catch } => {
+                                    self.store(fp, base + 3, thunk);
+                                    Next::Call {
+                                        direct: false,
+                                        base,
+                                        argc: 0,
+                                        resume: pc as u64 | if catch { CATCH } else { 0 },
+                                    }
+                                }
+                                Delivery::Return => {
+                                    self.store(fp, 0, thunk);
+                                    Next::TailCall {
+                                        argc: 0,
+                                        direct: false,
+                                    }
+                                }
+                                Delivery::Entry => {
+                                    self.store(fp, 3, thunk);
+                                    frame_slots = frame_slots.max(1);
+                                    Next::Call {
+                                        direct: false,
+                                        base: 0,
+                                        argc: 0,
+                                        resume: ENTRY,
+                                    }
+                                }
+                            };
+                            continue;
+                        }
+                        for (i, h) in dynamic.iter().enumerate() {
+                            let v = get(self, h);
+                            self.set_dynamic(i, v);
+                        }
+                        match kind {
+                            crate::task::EscapeKind::Call { .. } => unreachable!("taken above"),
+                            crate::task::EscapeKind::Continue { k, value } => {
+                                let (k, value) = (get(self, &k), get(self, &value));
+                                if S::PRECISE {
+                                    S::retain(self.heap_mut(), k);
+                                    S::retain(self.heap_mut(), value);
+                                }
+                                self.discard(fp, frame_slots, top);
+                                next = self.resume_into(k, value);
+                                if let Next::Return(value) = next {
+                                    return Ok(Ran::Returned(value));
+                                }
+                            }
+                            crate::task::EscapeKind::Raise(error) => next = Next::Raise(error),
+                        }
+                        continue;
+                    }
                     Next::Raise(error) => {
                         self.debug_at(fp, pc);
                         // Unwind to the innermost `%catch` and call its
@@ -2872,6 +3010,23 @@ impl<S: Strategy> Cx<S> {
                             _ => self.task.catches.pop(),
                         };
                         let Some(catch) = catch else {
+                            if matches!(&error, Error::Scheme(e) if e.escaping)
+                                && let Some(target) = self.raise_target()
+                            {
+                                // A raise to a `%catch` of a run this
+                                // callback's run is nested in: escape to
+                                // the run whose bridge made it, which raises
+                                // on, while it waits on that bridge call; once
+                                // the call has returned, the raise is the
+                                // callback's error (ADR 0004 #10).
+                                self.escape_to(target, crate::task::EscapeKind::Raise(error));
+                                if fp == top {
+                                    self.release_slots(top, 3, 3 + frame_slots);
+                                } else {
+                                    self.release_frames(fp, frame_slots, std::ptr::null_mut());
+                                }
+                                return Err(Error::Escaped);
+                            }
                             if fp == top {
                                 self.release_slots(top, 3, 3 + frame_slots);
                                 return Err(error);
@@ -3009,6 +3164,18 @@ impl<S: Strategy> Cx<S> {
                                 let (k, value) = (slot(fp, base + 4), slot(fp, base + 5));
                                 if argc != 2 || Self::sealed(k).is_none() {
                                     fail!(wrong_type(self, "%continue", "a continuation", k));
+                                }
+                                if let Some(target) = self.escape_target(k)? {
+                                    // A callback's run escapes to a run it
+                                    // is nested in (ADR 0004 #10).
+                                    std::hint::cold_path();
+                                    let kind = crate::task::EscapeKind::Continue {
+                                        k: self.root(k),
+                                        value: self.root(value),
+                                    };
+                                    self.escape_to(target, kind);
+                                    self.discard(fp, frame_slots, top);
+                                    return Err(Error::Escaped);
                                 }
                                 if S::PRECISE {
                                     S::retain(self.heap_mut(), k);
@@ -3292,6 +3459,18 @@ impl<S: Strategy> Cx<S> {
                                 let (k, value) = (slot(fp, 1), slot(fp, 2));
                                 if argc != 2 || Self::sealed(k).is_none() {
                                     fail!(wrong_type(self, "%continue", "a continuation", k));
+                                }
+                                if let Some(target) = self.escape_target(k)? {
+                                    // A callback's run escapes to a run it
+                                    // is nested in (ADR 0004 #10).
+                                    std::hint::cold_path();
+                                    let kind = crate::task::EscapeKind::Continue {
+                                        k: self.root(k),
+                                        value: self.root(value),
+                                    };
+                                    self.escape_to(target, kind);
+                                    self.discard(fp, frame_slots, top);
+                                    return Err(Error::Escaped);
                                 }
                                 if S::PRECISE {
                                     S::retain(self.heap_mut(), k);

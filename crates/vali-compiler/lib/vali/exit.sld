@@ -6,15 +6,18 @@
 (define-library (vali exit)
   (import (scheme base)
           (only (vali primitive) %exit %winders %set-winders! %set-handlers!
-                %set-parameterization!))
+                %set-parameterization! %base-winders))
   (export exit emergency-exit)
   (begin
     ;; Runs every outstanding after thunk, innermost first, each in its
     ;; dynamic-wind's dynamic environment. A winder is
     ;; #(before after handlers parameterization), as (scheme base) makes it.
+    ;; A callback's run leaves the winders it started with to the run whose
+    ;; bridge made it, which the exit reaches through the bridge, if the
+    ;; bridge passes it on (ADR 0004 #10).
     (define (unwind-all!)
       (let ((ws (%winders)))
-        (if (pair? ws)
+        (if (and (pair? ws) (not (eq? ws (%base-winders))))
             (let ((w (car ws)))
               (%set-winders! (cdr ws))
               (%set-handlers! (vector-ref w 2))

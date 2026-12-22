@@ -30,6 +30,7 @@ use crate::handle::Error;
 use crate::rust_objects::RustObject;
 use crate::stack::Segment;
 use crate::strategy::Strategy;
+use crate::task::{Closed, Outer};
 use crate::value::Value;
 use crate::vm::{Catch, ENTRY, UNDERFLOW, position_base, slot};
 
@@ -291,6 +292,79 @@ impl<S: Strategy> Cx<S> {
         self.task.dynamic[i] = v;
     }
 
+    /// The run `k` escapes to, if `k` was captured in a run this callback's
+    /// run is nested in (ADR 0004 #10). A continuation of a callback's run
+    /// that has ended is refused: its frames are gone with the run. So is
+    /// one of a run that no longer waits on the bridge call this callback
+    /// came from, which has gone on without it.
+    pub(crate) fn escape_target(&self, k: Value) -> Result<Option<Arc<Closed>>, Error> {
+        let Some(sealed) = Self::sealed(k) else {
+            return Ok(None);
+        };
+        if sealed.task == self.task.id {
+            return Ok(None);
+        }
+        if let Some(outer) = Outer::find(&self.task.outer, sealed.task) {
+            if !outer.live() {
+                return Err(returned(sealed.task));
+            }
+            return Ok(Some(Arc::clone(&outer.run)));
+        }
+        if sealed.task & crate::task::CALLBACK_TASK != 0 {
+            return Err(Error::scheme(format!(
+                "a continuation captured in {} cannot be invoked once it has ended",
+                task_name(sealed.task)
+            )));
+        }
+        Ok(None)
+    }
+
+    /// The run a raise no `%catch` of this callback's task takes escapes
+    /// to: the one whose bridge made it, while it waits on that call, and
+    /// has catches of its own or further out.
+    pub(crate) fn raise_target(&self) -> Option<Arc<Closed>> {
+        let outer = self.task.outer.as_ref()?;
+        (self.task.outer_catches > 0 && outer.live()).then(|| Arc::clone(&outer.run))
+    }
+
+    /// Ends this callback's run with an escape to `target`, keeping the
+    /// dynamic state it leaves, for that run to go on with, and wakes the
+    /// poll that waits for that run's bridge. The callback's call fails
+    /// once the escape has gone, if something still drives it.
+    pub(crate) fn escape_to(&mut self, target: Arc<Closed>, kind: crate::task::EscapeKind) {
+        let [w, h, p] = self.task.dynamic;
+        // SAFETY: the registers hold valid values.
+        let dynamic = unsafe { [self.root(w), self.root(h), self.root(p)] };
+        let call = Outer::find_run(&self.task.outer, &target).map_or(0, |outer| outer.call);
+        let wait = Arc::new(crate::task::EscapeWait::default());
+        self.escaped = Some(Arc::clone(&wait));
+        let account = self.account.as_ref().expect("a callback runs in a call");
+        account.leave_escape(crate::task::Escape {
+            target,
+            call,
+            kind,
+            dynamic,
+            done: crate::task::EscapeDone(wait),
+        });
+    }
+
+    /// Whether a callback nested in the current run escaped to it.
+    pub(crate) fn escape_waits(&self) -> bool {
+        match (&self.account, &self.task.closed) {
+            (Some(account), Some(run)) => account.escapes_to(run),
+            _ => false,
+        }
+    }
+
+    /// Takes the escape to the current run, if a callback nested in it
+    /// left one, and drops any others to it.
+    pub(crate) fn take_escape(&self) -> Option<crate::task::Escape> {
+        match (&self.account, &self.task.closed) {
+            (Some(account), Some(run)) => account.take_escape(run),
+            _ => None,
+        }
+    }
+
     /// Empties the dynamic state, as every host call starts and ends.
     pub(crate) fn reset_dynamic(&mut self) {
         for i in 0..self.task.dynamic.len() {
@@ -332,6 +406,14 @@ pub(crate) fn dynamic_table<S: Strategy>() -> Vec<(&'static str, Arity, NativeFn
             become_future_task,
         ),
         ("%check-continuation-task", Arity::exactly(1), check_task),
+        ("%continuation-here?", Arity::exactly(1), continuation_here),
+        (
+            "%outer-continuation?",
+            Arity::exactly(1),
+            outer_continuation,
+        ),
+        ("%escape-with", Arity::exactly(2), escape_with),
+        ("%base-winders", Arity::exactly(0), base_winders),
     ]
 }
 
@@ -351,18 +433,86 @@ fn check_task<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Erro
     let Some(sealed) = Cx::<S>::sealed(args[0]) else {
         return Ok(Value::UNSPECIFIED);
     };
+    // A callback's run may escape to a run it is nested in (ADR 0004 #10),
+    // while that run waits on the bridge call it came from.
     if sealed.task == cx.task.id {
         return Ok(Value::UNSPECIFIED);
     }
-    let task = |id: u64| match id {
-        0 => "the call's own task".to_owned(),
-        id => format!("future task {id}"),
-    };
+    if let Some(outer) = Outer::find(&cx.task.outer, sealed.task) {
+        return if outer.live() {
+            Ok(Value::UNSPECIFIED)
+        } else {
+            Err(returned(sealed.task))
+        };
+    }
     Err(Error::scheme(format!(
         "a continuation captured in {} cannot be invoked in {}",
-        task(sealed.task),
-        task(cx.task.id)
+        task_name(sealed.task),
+        task_name(cx.task.id)
     )))
+}
+
+/// `(%continuation-here? k)`: whether `k` can be invoked in the running
+/// task, as `%check-continuation-task` would let it. `guard` asks before it
+/// re-raises in the continuation of its handler, which may be a callback's
+/// that has ended (ADR 0004 #10).
+fn continuation_here<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Error> {
+    let here = Cx::<S>::sealed(args[0]).is_none_or(|sealed| {
+        sealed.task == cx.task.id
+            || Outer::find(&cx.task.outer, sealed.task).is_some_and(Outer::live)
+    });
+    Ok(Value::boolean(here))
+}
+
+/// `(%outer-continuation? k)`: whether invoking `k` escapes this
+/// callback's run to a run it is nested in (ADR 0004 #10), which
+/// `call/cc`'s escape procedure asks before it leaves its extent.
+fn outer_continuation<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Error> {
+    Ok(Value::boolean(cx.escape_target(args[0])?.is_some()))
+}
+
+/// `(%escape-with k thunk)`: ends this callback's run with an escape to
+/// the run `k` was captured in, which calls `thunk` in place of the bridge
+/// call the callback came from, in its own dynamic state (ADR 0004 #10).
+fn escape_with<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Error> {
+    let Some(target) = cx.escape_target(args[0])? else {
+        return Err(Error::scheme(
+            "%escape-with: not a continuation of a run this one is nested in",
+        ));
+    };
+    // SAFETY: a valid value.
+    let thunk = unsafe { cx.root(args[1]) };
+    cx.escape_to(target, crate::task::EscapeKind::Call { thunk });
+    Err(Error::Escaped)
+}
+
+/// `(%base-winders)`: the winders the run started with: for a callback's,
+/// its bridge's run's, which it leaves to that run; for any other, none.
+fn base_winders<S: Strategy>(cx: &mut Cx<S>, _: &[Value]) -> Result<Value, Error> {
+    match &cx.task.base_winders {
+        Some(winders) => cx.get(winders),
+        None => Ok(Value::EMPTY_LIST),
+    }
+}
+
+/// The error for invoking a continuation of a run that has gone on from
+/// the bridge call the running callback came from.
+fn returned(task: u64) -> Error {
+    Error::scheme(format!(
+        "a continuation captured in {} cannot be invoked once the bridge call this callback came from has returned",
+        task_name(task)
+    ))
+}
+
+/// How an error names the task `id`.
+fn task_name(id: u64) -> String {
+    match id {
+        0 => "the call's own task".to_owned(),
+        id if id & crate::task::CALLBACK_TASK != 0 => {
+            format!("callback task {}", id & !crate::task::CALLBACK_TASK)
+        }
+        id => format!("future task {id}"),
+    }
 }
 
 /// `(%exit obj)`: ends the run, which no `%catch` stops, with the exit code

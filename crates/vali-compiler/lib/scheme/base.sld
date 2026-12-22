@@ -253,10 +253,22 @@
            (receiver
             (lambda results
               (%check-continuation-task k)
-              (%restore! state)
-              (%continue k (if (and (pair? results) (null? (cdr results)))
-                               (car results)
-                               (apply values results)))))))))
+              (let ((v (if (and (pair? results) (null? (cdr results)))
+                           (car results)
+                           (apply values results))))
+                (if (%outer-continuation? k)
+                    ;; A callback escaping to a run it is nested in (ADR
+                    ;; 0004 #10) leaves only its own extent. The run leaves
+                    ;; the rest as it takes the escape, by calling this
+                    ;; thunk in place of the bridge call.
+                    (begin
+                      (%travel-to (%base-winders))
+                      (%escape-with k (lambda ()
+                                        (%restore! state)
+                                        (%continue k v))))
+                    (begin
+                      (%restore! state)
+                      (%continue k v))))))))))
     (define call/cc call-with-current-continuation)
 
     ;; Exceptions (R7RS 6.11). A handler runs where the raise happened,
@@ -326,8 +338,15 @@
                                (there (vector-ref c 4)))
                            (clauses obj
                                     (lambda ()
-                                      (%restore! there)
-                                      (%continue k (lambda () (raise-continuable obj)))))))
+                                      ;; Raised in a callback that has
+                                      ;; ended (ADR 0004 #10): its handler's
+                                      ;; continuation went with it, so the
+                                      ;; raise goes on from here.
+                                      (if (%continuation-here? k)
+                                          (begin
+                                            (%restore! there)
+                                            (%continue k (lambda () (raise-continuable obj))))
+                                          (raise-continuable obj))))))
                         ;; Bound for an outer guard.
                         (else (%raise c)))))))
           (%set-handlers! (vector-ref state 1))

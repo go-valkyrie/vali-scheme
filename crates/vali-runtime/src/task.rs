@@ -8,7 +8,7 @@
 //! tasks whose runs paused (ADR 0026 #19 to #21), which resuming swaps in.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::code::ModuleId;
 use crate::stack::{Segment, View};
@@ -57,6 +57,149 @@ pub(crate) struct Task {
     /// call waiting for a library the run instantiates watches the one
     /// that is set, however often the run pauses (ADR 0026 #29).
     pub(crate) closed: Option<Arc<Closed>>,
+    /// For a callback's task, the tasks of the runs it is nested in, the
+    /// one whose bridge made it first: a continuation captured in one of
+    /// them escapes to it (ADR 0004 #10). `None` for a call's own task and
+    /// a future's.
+    pub(crate) outer: Option<Arc<Outer>>,
+    /// How many `%catch`es those runs had waiting when they made their
+    /// calls, which a raise no catch of this task takes escapes to.
+    pub(crate) outer_catches: usize,
+    /// For a callback's task, the winders it started with, which are its
+    /// bridge's run's: it leaves only its own extent, and `exit` unwinds
+    /// only that far (ADR 0004 #10).
+    pub(crate) base_winders: Option<crate::Handle>,
+    /// Whether the bridge call running now, or that the run waits on,
+    /// made a callback's context, which ends when the call does.
+    pub(crate) linked_call: bool,
+}
+
+/// The runs a callback's run is nested in, as a list its callbacks share:
+/// the run whose bridge made it, then the runs that one is nested in. Each
+/// is named by its task, which its continuations name, and by the flag of
+/// its pause, which an escape to it names, since a task's id is not
+/// unique to one run: every host call's own is 0. Each also names the
+/// bridge call the callback nested in it came from, by its count of them:
+/// a callback may escape to the run only while the run waits on that call.
+pub(crate) struct Outer {
+    pub(crate) task: u64,
+    pub(crate) run: Arc<Closed>,
+    pub(crate) call: u64,
+    pub(crate) next: Option<Arc<Outer>>,
+}
+
+impl Outer {
+    /// The innermost of them that is `run`, if one is.
+    pub(crate) fn find_run<'a>(
+        this: &'a Option<Arc<Outer>>,
+        run: &Arc<Closed>,
+    ) -> Option<&'a Outer> {
+        let mut at = this.as_deref();
+        while let Some(outer) = at {
+            if Arc::ptr_eq(&outer.run, run) {
+                return Some(outer);
+            }
+            at = outer.next.as_deref();
+        }
+        None
+    }
+
+    /// Whether the run still waits on the bridge call.
+    pub(crate) fn live(&self) -> bool {
+        self.run.calls() == self.call
+    }
+
+    /// The innermost of them whose task is `task`, if one is.
+    pub(crate) fn find(this: &Option<Arc<Outer>>, task: u64) -> Option<&Outer> {
+        let mut at = this.as_deref();
+        while let Some(outer) = at {
+            if outer.task == task {
+                return Some(outer);
+            }
+            at = outer.next.as_deref();
+        }
+        None
+    }
+}
+
+/// The bit that marks a callback's task id, apart from futures'.
+pub(crate) const CALLBACK_TASK: u64 = 1 << 62;
+
+/// What a callback's run takes from the run whose bridge made it, as that
+/// run was at the call (ADR 0004 #10): the tasks it is nested in, the
+/// catches they have waiting, and the dynamic state, which it starts with.
+pub(crate) struct Link {
+    pub(crate) outer: Option<Arc<Outer>>,
+    pub(crate) outer_catches: usize,
+    pub(crate) dynamic: [crate::Handle; 3],
+}
+
+/// A run that ends by escaping to a run it is nested in (ADR 0004 #10):
+/// the target task, what it does there, and the dynamic state the escape
+/// left, which that run takes on before it acts. Kept in the account of
+/// the chain of calls it is in, so it goes with the call.
+pub(crate) struct Escape {
+    /// The flag of the target run's pause, and the bridge call it waits on.
+    pub(crate) target: Arc<Closed>,
+    pub(crate) call: u64,
+    pub(crate) kind: EscapeKind,
+    pub(crate) dynamic: [crate::Handle; 3],
+    /// Ends the call of the callback that escaped once this goes, taken or
+    /// not: held for its drop.
+    #[allow(dead_code)]
+    pub(crate) done: EscapeDone,
+}
+
+pub(crate) enum EscapeKind {
+    /// Return `value` to the continuation `k`, as `%continue` does.
+    Continue {
+        k: crate::Handle,
+        value: crate::Handle,
+    },
+    /// Raise to the target's innermost `%catch`, as `%raise` does.
+    Raise(crate::Error),
+    /// Call `thunk` in place of the bridge call, in the target's own
+    /// dynamic state: how a continuation escapes, so that the target
+    /// leaves its own extent itself, and only once it takes the escape.
+    Call { thunk: crate::Handle },
+}
+
+/// Whether an escape has gone, and the waker of the call that left it,
+/// which completes then.
+#[derive(Default)]
+pub(crate) struct EscapeWait {
+    gone: AtomicBool,
+    waker: std::sync::Mutex<Option<std::task::Waker>>,
+}
+
+impl EscapeWait {
+    /// Whether the escape has gone; if not, `waker` is woken when it goes.
+    pub(crate) fn gone(&self, waker: &std::task::Waker) -> bool {
+        if self.gone.load(Ordering::Acquire) {
+            return true;
+        }
+        *self.waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(waker.clone());
+        self.gone.load(Ordering::Acquire)
+    }
+}
+
+/// An escape's hold on its [`EscapeWait`], which marks it gone when
+/// dropped.
+pub(crate) struct EscapeDone(pub(crate) Arc<EscapeWait>);
+
+impl Drop for EscapeDone {
+    fn drop(&mut self) {
+        self.0.gone.store(true, Ordering::Release);
+        let waker = self
+            .0
+            .waker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
 }
 
 /// Where a paused run stopped: the registers `interpret` keeps in locals,
@@ -133,6 +276,10 @@ impl Task {
             id: 0,
             works_for: 0,
             closed: None,
+            outer: None,
+            outer_catches: 0,
+            base_winders: None,
+            linked_call: false,
         }
     }
 }
@@ -183,6 +330,15 @@ impl Paused {
     pub(crate) fn waiting(&self) -> bool {
         self.awaiting.as_ref().is_some_and(|a| a.future.is_some())
     }
+
+    /// Drops the future the run waits on, for a callback's escape the run
+    /// goes on from instead of its answer (ADR 0004 #10).
+    pub(crate) fn drop_awaited(&mut self) {
+        if let Some(awaiting) = &mut self.awaiting {
+            awaiting.future = None;
+            awaiting.answer = Some(Box::new(|_| Ok(Value::UNSPECIFIED)));
+        }
+    }
 }
 
 /// A task whose run paused, in the isolate's table of them.
@@ -212,6 +368,9 @@ impl ParkedTasks {
             flag: AtomicBool::new(false),
             any: Arc::clone(&self.any_closed),
             wakers: std::sync::Mutex::default(),
+            poller: std::sync::Mutex::new(None),
+            escapable: AtomicBool::new(false),
+            calls: AtomicU64::new(0),
         })
     }
 
@@ -280,9 +439,58 @@ pub(crate) struct Closed {
     /// Its isolate's `ParkedTasks::any_closed`.
     any: Arc<AtomicBool>,
     wakers: std::sync::Mutex<Vec<std::task::Waker>>,
+    /// The waker of the poll that last found the run waiting on its
+    /// bridge's future, which an escape to the run wakes, however the
+    /// callback that escaped was driven: kept only once a callback made in
+    /// the run could escape to it.
+    poller: std::sync::Mutex<Option<std::task::Waker>>,
+    escapable: AtomicBool,
+    /// How many of the run's bridge calls that made a callback's context
+    /// have ended.
+    calls: AtomicU64,
 }
 
 impl Closed {
+    /// How many of the run's linked bridge calls have ended.
+    pub(crate) fn calls(&self) -> u64 {
+        self.calls.load(Ordering::Acquire)
+    }
+
+    /// Notes that a linked bridge call ended: the callbacks it made can no
+    /// longer escape to the run.
+    pub(crate) fn end_call(&self) {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Notes that a callback made in the run could escape to it.
+    pub(crate) fn may_be_escaped_to(&self) {
+        self.escapable.store(true, Ordering::Release);
+    }
+
+    /// Notes `waker` as the one to wake when the run is escaped to, if a
+    /// callback could escape to it.
+    pub(crate) fn set_poller(&self, waker: &std::task::Waker) {
+        if !self.escapable.load(Ordering::Acquire) {
+            return;
+        }
+        let mut poller = self.poller.lock().unwrap_or_else(|e| e.into_inner());
+        if !poller.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            *poller = Some(waker.clone());
+        }
+    }
+
+    /// Wakes the poll that last found the run waiting, if one did.
+    pub(crate) fn wake_poller(&self) {
+        let poller = self
+            .poller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(waker) = poller {
+            waker.wake();
+        }
+    }
+
     pub(crate) fn load(&self, order: Ordering) -> bool {
         self.flag.load(order)
     }
@@ -291,6 +499,7 @@ impl Closed {
     pub(crate) fn close(&self) {
         self.flag.store(true, Ordering::Release);
         self.any.store(true, Ordering::Release);
+        drop(self.poller.lock().unwrap_or_else(|e| e.into_inner()).take());
         let wakers = std::mem::take(&mut *self.wakers.lock().unwrap_or_else(|e| e.into_inner()));
         for waker in wakers {
             waker.wake();
