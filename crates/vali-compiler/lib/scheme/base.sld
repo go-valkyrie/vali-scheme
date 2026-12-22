@@ -250,13 +250,23 @@
       (let ((state (%dynamic-state)))
         (%call/cc
          (lambda (k)
-           (receiver
-            (lambda results
-              (%check-continuation-task k)
-              (%restore! state)
-              (%continue k (if (and (pair? results) (null? (cdr results)))
-                               (car results)
-                               (apply values results)))))))))
+           (define (escape . results)
+             (%check-continuation-task k)
+             (if (%outer-continuation? k)
+                 ;; A callback escaping to a run it is nested in (ADR 0004
+                 ;; #10) leaves only its own extent, and passes the escape
+                 ;; on to the run whose bridge made it, which calls this
+                 ;; thunk in place of the bridge call. So each run on the
+                 ;; way leaves its own extent.
+                 (begin
+                   (%travel-to (%base-winders))
+                   (%escape-with k (lambda () (apply escape results))))
+                 (begin
+                   (%restore! state)
+                   (%continue k (if (and (pair? results) (null? (cdr results)))
+                                    (car results)
+                                    (apply values results))))))
+           (receiver escape)))))
     (define call/cc call-with-current-continuation)
 
     ;; Exceptions (R7RS 6.11). A handler runs where the raise happened,
@@ -305,10 +315,15 @@
     (define (%guard body clauses)
       (let ((state (%dynamic-state))
             (tag (list 'guard)))
+        ;; A raise that no %catch can take any more, as in a callback whose
+        ;; bridge call has returned (ADR 0004 #10), is the run's error, with
+        ;; the object raised.
         (define (handler obj)
-          ((%call/cc
-            (lambda (k)
-              (%raise (vector %guard-escape tag obj k (%dynamic-state)))))))
+          (if (%catch-reachable?)
+              ((%call/cc
+                (lambda (k)
+                  (%raise (vector %guard-escape tag obj k (%dynamic-state))))))
+              (%raise obj)))
         (%set-handlers! (cons handler (%handlers)))
         (let ((result
                (%catch
@@ -326,8 +341,15 @@
                                (there (vector-ref c 4)))
                            (clauses obj
                                     (lambda ()
-                                      (%restore! there)
-                                      (%continue k (lambda () (raise-continuable obj)))))))
+                                      ;; Raised in a callback that has
+                                      ;; ended (ADR 0004 #10): its handler's
+                                      ;; continuation went with it, so the
+                                      ;; raise goes on from here.
+                                      (if (%continuation-here? k)
+                                          (begin
+                                            (%restore! there)
+                                            (%continue k (lambda () (raise-continuable obj))))
+                                          (raise-continuable obj))))))
                         ;; Bound for an outer guard.
                         (else (%raise c)))))))
           (%set-handlers! (vector-ref state 1))

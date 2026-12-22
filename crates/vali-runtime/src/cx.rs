@@ -127,6 +127,15 @@ pub struct Cx<S: Strategy> {
     pub(crate) retrying: bool,
     /// How many tasks have become futures', for their ids.
     pub(crate) future_tasks: u64,
+    /// How many callbacks' runs have started, for their tasks' ids, which
+    /// `CALLBACK_TASK` marks.
+    pub(crate) callback_tasks: u64,
+    /// The dynamic state a callback's run starts with, from `start_for`
+    /// to its entry.
+    pub(crate) inherited: Option<[crate::value::Value; 3]>,
+    /// What the escape the running callback just ended with waits on, for
+    /// its call to complete once that escape has gone.
+    pub(crate) escaped: Option<Arc<crate::task::EscapeWait>>,
     /// Calls made, the fuel used so far (ADR 0009).
     pub(crate) fuel_used: u64,
     /// What it has done, counted (the `counters` feature).
@@ -158,6 +167,15 @@ pub struct Cx<S: Strategy> {
     /// The procedure an error calls where it happens, while a handler is
     /// installed: (scheme base)'s `raise`.
     pub(crate) raise_hook: Option<Handle>,
+    /// The procedure a run calls in place of a bridge call whose answer is
+    /// an exit error from a callback: (vali exit)'s `exit`.
+    pub(crate) exit_hook: Option<Handle>,
+    /// Whether the last exit was an emergency exit, which no run it reaches
+    /// through a bridge leaves its extent for.
+    pub(crate) emergency_exit: bool,
+    /// Whether the exit error being raised is the answer of a bridge call
+    /// that made a callback's context, which calls `exit_hook`.
+    pub(crate) bridge_exit: bool,
     /// The record type of error objects, made when first needed.
     pub(crate) error_object_type: Option<Value>,
     /// The record type of multiple values, made when first needed.
@@ -284,6 +302,9 @@ impl<S: Strategy> Cx<S> {
             poisoned: None,
             panic: None,
             future_tasks: 0,
+            callback_tasks: 0,
+            inherited: None,
+            escaped: None,
             retrying: false,
             fuel_used: 0,
             #[cfg(feature = "counters")]
@@ -297,6 +318,9 @@ impl<S: Strategy> Cx<S> {
             expander_data: None,
             evaluator: None,
             raise_hook: None,
+            exit_hook: None,
+            emergency_exit: false,
+            bridge_exit: false,
             error_object_type: None,
             values_type: None,
             console_input: None,
