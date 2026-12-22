@@ -500,7 +500,7 @@ fn function(f: &syn::ImplItemFn, options: Options) -> syn::Result<Tokens> {
                 // an earlier one borrowed.
                 let __outcome = __p::guarded(|| -> ::core::result::Result<#output, #rt::Error> {
                     #(#takes)*
-                    Ok(#call)
+                    Ok(__p::lend(cx, || #call))
                 });
                 unsafe { __p::release(cx, &__held) };
                 match __outcome {

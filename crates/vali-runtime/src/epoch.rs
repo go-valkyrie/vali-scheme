@@ -76,6 +76,16 @@ impl<S: Strategy> Cx<S> {
             }
             roots.extend(Self::task_control_values(&parked.task).filter(|v| v.is_pointer()));
         }
+        // The runs interrupted while a bridge's future is polled inline,
+        // each in the frame that called the bridge.
+        for outer in &self.outer_runs {
+            // SAFETY: the frame is live until the poll returns.
+            match outer.scan {
+                None => {}
+                Some(slots) => roots.extend(unsafe { self.frame_roots(outer.fp, slots) }),
+            }
+            roots.extend(Self::task_control_values(&outer.task).filter(|v| v.is_pointer()));
+        }
         roots
     }
 

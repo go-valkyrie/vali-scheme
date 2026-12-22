@@ -171,6 +171,33 @@ impl Outer {
     }
 }
 
+/// A run interrupted while its bridge's future is polled inline: its task,
+/// and the frame that called the bridge, which a collection scans as it
+/// would a paused run's (ADR 0004 #10).
+pub(crate) struct OuterRun {
+    pub(crate) task: Task,
+    pub(crate) fp: *mut u64,
+    /// What of the frame to scan: `None` for the entry frame, which holds
+    /// nothing live, `Some(None)` for a bytecode function's whole frame,
+    /// `Some(Some(n))` for the first `n` slots of a tail-called bridge's.
+    pub(crate) scan: Option<Option<usize>>,
+}
+
+// SAFETY: as `Pending`'s: the frame is in the task's own stack.
+unsafe impl Send for OuterRun {}
+
+/// The frame that called a synchronous bridge, and what of it a
+/// collection scans if a call the bridge blocks on sets its run aside, as
+/// `OuterRun::scan` says.
+#[derive(Clone, Copy)]
+pub(crate) struct BridgeFrame {
+    pub(crate) fp: *mut u64,
+    pub(crate) scan: Option<Option<usize>>,
+}
+
+// SAFETY: as `OuterRun`'s.
+unsafe impl Send for BridgeFrame {}
+
 /// The bit that marks a callback's task id, apart from futures'.
 pub(crate) const CALLBACK_TASK: u64 = 1 << 62;
 
@@ -361,6 +388,10 @@ pub(crate) struct Awaiting {
     pub(crate) bridge: Box<str>,
     /// What it resolved to, to deliver as the run resumes.
     pub(crate) answer: Option<Deliver>,
+    /// Whether it was polled inline, as the bridge returned, so the poll
+    /// that paused does not poll it again: it said `Pending`, and is woken
+    /// when it can go on (ADR 0004 #10).
+    pub(crate) polled: bool,
 }
 
 impl Paused {
@@ -389,6 +420,14 @@ impl Paused {
     /// Whether the run waits on a future that has not resolved.
     pub(crate) fn waiting(&self) -> bool {
         self.awaiting.as_ref().is_some_and(|a| a.future.is_some())
+    }
+
+    /// Whether the future was just polled inline, clearing the mark: the
+    /// poll that paused the run leaves it to its waker.
+    pub(crate) fn take_polled(&mut self) -> bool {
+        self.awaiting
+            .as_mut()
+            .is_some_and(|a| std::mem::take(&mut a.polled))
     }
 
     /// Drops the future the run waits on, for a callback's escape the run

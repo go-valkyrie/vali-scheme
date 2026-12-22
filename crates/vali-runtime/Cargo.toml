@@ -11,7 +11,7 @@ repository.workspace = true
 caseless = "0.2.2"
 futures-lite = "2.7.0"
 smol = "2.0.2"
-tokio = { version = "1.54.2", default-features = false, features = ["rt", "time"], optional = true }
+tokio = { version = "1.54.2", default-features = false, features = ["rt", "rt-multi-thread", "time"], optional = true }
 vali-abi.workspace = true
 vali-bytecode.workspace = true
 vali-macros.workspace = true
