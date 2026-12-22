@@ -958,12 +958,47 @@ impl<S: Strategy> Cx<S> {
     }
 }
 
+thread_local! {
+    /// The context of the bridge this thread is running, as `lend` lent
+    /// it, or null.
+    static LENT: std::cell::Cell<*mut ()> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+/// Runs `f`, a bridge after its arguments are converted, with `cx` lent to
+/// the calls it blocks on: a call [`Call::block`](crate::Call::block) runs
+/// reaches the context through a pointer taken from `cx` here, the
+/// innermost borrow of it, so the frames further out, which hold `cx`'s
+/// parents, are not used until `f` returns (ADR 0004 #10).
+pub(crate) fn lend<R>(cx: &mut dyn Context, f: impl FnOnce() -> R) -> R {
+    /// Puts back the bridge further out, even if `f` panics.
+    struct Restore(*mut ());
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LENT.set(self.0);
+        }
+    }
+    let _restore = Restore(LENT.replace(cx as *mut dyn Context as *mut ()));
+    f()
+}
+
+/// The context `lend` lent the bridge this thread is running, if it is.
+pub(crate) fn lent() -> *mut () {
+    LENT.get()
+}
+
 /// What `#[vali::bridge]`'s generated code calls: not for use by hand.
 #[doc(hidden)]
 pub mod __private {
     use super::*;
 
     pub use std::any::TypeId;
+
+    /// Runs `f`, the bridge itself, with `cx` lent to the calls it blocks
+    /// on with [`Call::block`](crate::Call::block), which reach the context
+    /// through a pointer taken from `cx` (ADR 0004 #10).
+    pub fn lend<R>(cx: &mut dyn Context, f: impl FnOnce() -> R) -> R {
+        super::lend(cx, f)
+    }
 
     /// A function's arity, from its parameters' kinds.
     ///
@@ -1296,7 +1331,7 @@ macro_rules! functions {
                 let mut next = 0;
                 // SAFETY: passed on to the caller.
                 $(let $a = unsafe { $a::take(cx, args, &mut next) }.map_err(|bad| bad_arg(cx, bad))?;)*
-                (self)($($a),*).into_scheme(cx)
+                lend(cx, || (self)($($a),*)).into_scheme(cx)
             }
         }
 
@@ -1329,7 +1364,7 @@ macro_rules! functions {
                         .as_any_mut()
                         .downcast_mut::<T>()
                         .expect("the type was checked");
-                    let result = catch_unwind(AssertUnwindSafe(|| (self)(target, $($a),*)));
+                    let result = lend(cx, || catch_unwind(AssertUnwindSafe(|| (self)(target, $($a),*))));
                     cx.release_object(args[0]);
                     result
                 };
@@ -1368,7 +1403,7 @@ macro_rules! functions {
                         .as_any()
                         .downcast_ref::<T>()
                         .expect("the type was checked");
-                    let result = catch_unwind(AssertUnwindSafe(|| (self)(target, $($a),*)));
+                    let result = lend(cx, || catch_unwind(AssertUnwindSafe(|| (self)(target, $($a),*))));
                     cx.release_object(args[0]);
                     result
                 };

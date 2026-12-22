@@ -82,6 +82,16 @@ pub trait Runtime: Send + Sync + Sized + 'static {
         let _ = cx;
         Poll::Ready(())
     }
+
+    /// Runs `f`, which blocks the thread until a callback a synchronous
+    /// bridge made is done, where that blocks no other async task, as
+    /// Tokio's `block_in_place` does: `false`, without running it, if the
+    /// runtime cannot block the thread it runs on, so such a callback may
+    /// not wait ([`Call::block`](crate::Call::block)).
+    fn block_in_place(f: &mut dyn FnMut()) -> bool {
+        f();
+        true
+    }
 }
 
 /// The runtime built on smol's `async-io` and `blocking` (ADR 0026 #2),
@@ -195,5 +205,23 @@ impl Runtime for Tokio {
         let restore = std::task::ready!(tokio::task::coop::poll_proceed(cx));
         restore.made_progress();
         Poll::Ready(())
+    }
+
+    /// Hands the worker's other tasks to another thread first, with
+    /// `block_in_place`. A current-thread runtime has none to hand them
+    /// to, so its callbacks may not wait.
+    fn block_in_place(f: &mut dyn FnMut()) -> bool {
+        use tokio::runtime::{Handle, RuntimeFlavor};
+        match Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::CurrentThread => false,
+            Ok(_) => {
+                tokio::task::block_in_place(f);
+                true
+            }
+            Err(_) => {
+                f();
+                true
+            }
+        }
     }
 }

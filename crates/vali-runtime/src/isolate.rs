@@ -26,12 +26,12 @@
 //! that pauses keeps its task parked in the isolate until it is resumed or
 //! its `Call` is dropped (ADR 0026 #19 to #23).
 
+use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::marker::PhantomData;
-use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use crate::bridge::FromScheme;
@@ -208,7 +208,10 @@ impl<S: Strategy, R: Runtime> From<Cx<S>> for Isolate<S, R> {
                 // A bridge's `Callable` parameters call through it.
                 cx.drive = Some(shared.clone() as std::sync::Weak<dyn Drive>);
                 Shared {
-                    cx: Mutex::new(cx),
+                    cx: UnsafeCell::new(cx),
+                    locked: AtomicBool::new(false),
+                    lent: AtomicPtr::new(std::ptr::null_mut()),
+                    lender: AtomicUsize::new(0),
                     holder: AtomicU64::new(0),
                     waiters: Mutex::new(VecDeque::new()),
                     metered,
@@ -223,13 +226,28 @@ impl<S: Strategy, R: Runtime> From<Cx<S>> for Isolate<S, R> {
 
 /// What an isolate's clones, callables and calls share.
 pub(crate) struct Shared<S: Strategy> {
-    cx: Mutex<Cx<S>>,
+    /// The context, which only the holder of `locked` touches. A lock of
+    /// its own, not a `Mutex`, so a synchronous bridge blocked on a
+    /// callback can hand the isolate over and take it back without the
+    /// guard a frame further out holds (ADR 0004 #10).
+    cx: UnsafeCell<Cx<S>>,
+    /// Whether a thread holds the context.
+    locked: AtomicBool,
+    /// The context as the synchronous bridge that blocked last lent it,
+    /// while it waits, or null: the holder of `locked` reaches the context
+    /// through it, a pointer taken from the innermost borrow on that
+    /// bridge's thread, so the frames there, further out, see their own
+    /// borrow used. Changed only under the lock (ADR 0004 #10).
+    lent: AtomicPtr<Cx<S>>,
+    /// Which bridge lent `lent`, as the address of its waiting frame: the
+    /// pointers all have the context's address.
+    lender: AtomicUsize,
     /// The thread holding `cx`'s lock, as [`thread_token`] numbers it, or
     /// zero: how `with` tells a re-entry from contention.
     holder: AtomicU64,
-    /// The wakers of polls that found the isolate busy, woken when it is
-    /// unlocked. Locked only to push or take them, never while blocking on
-    /// `cx`.
+    /// The wakers of polls that found the isolate busy, and of threads
+    /// waiting for it, woken when it is unlocked. Locked only to push or
+    /// take them, never while blocking on `cx`.
     waiters: Mutex<VecDeque<Waker>>,
     /// Whether the isolate counts fuel; fixed when it is made.
     metered: bool,
@@ -241,6 +259,10 @@ pub(crate) struct Shared<S: Strategy> {
     /// outside the lock, poisons it without taking the lock.
     poison: Mutex<Option<String>>,
 }
+
+// SAFETY: the context is reached only by the thread holding `locked`, so
+// it is shared as a `Mutex` shares what it holds: it need only be `Send`.
+unsafe impl<S: Strategy> Sync for Shared<S> where Cx<S>: Send {}
 
 impl<S: Strategy> Shared<S> {
     /// Why the isolate is poisoned, if it is.
@@ -271,39 +293,141 @@ pub(crate) fn thread_token() -> u64 {
     TOKEN.with(|token| *token)
 }
 
-/// The context behind a mutex a poll unwound holding: poisoned, with the
-/// reason the poll gave if it gave one (ADR 0026 #18). It is entered
-/// anyway, so `with` and every call say why.
-fn recovered<S: Strategy>(
-    poisoned: std::sync::PoisonError<MutexGuard<'_, Cx<S>>>,
-) -> MutexGuard<'_, Cx<S>> {
-    let mut guard = poisoned.into_inner();
-    guard
-        .poisoned
-        .get_or_insert_with(|| "a call panicked inside the isolate".to_owned());
-    guard
+/// Wakes a thread parked waiting for the isolate or for a callback.
+struct Unpark(std::thread::Thread);
+
+impl std::task::Wake for Unpark {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// A waker that unparks the current thread.
+fn unpark_waker() -> Waker {
+    Waker::from(Arc::new(Unpark(std::thread::current())))
 }
 
 impl<S: Strategy> Shared<S> {
-    /// Takes the lock if it is free.
-    fn try_enter(&self) -> Result<Option<Entered<'_, S>>, Error> {
-        match self.cx.try_lock() {
-            Ok(guard) => Ok(Some(self.entered(guard))),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Poisoned(e)) => Ok(Some(self.entered(recovered(e)))),
+    /// The context, for the holder of the lock: as the bridge that blocked
+    /// last lent it, if one waits.
+    fn cx_ptr(&self) -> *mut Cx<S> {
+        let lent = self.lent.load(Ordering::Acquire);
+        if lent.is_null() { self.cx.get() } else { lent }
+    }
+
+    /// Takes the lock if it is free, for this thread.
+    fn try_lock(&self) -> bool {
+        if self
+            .locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
         }
+        self.holder.store(thread_token(), Ordering::Release);
+        // A panic outside the lock poisons the context too.
+        // SAFETY: just locked.
+        let cx = unsafe { &mut *self.cx_ptr() };
+        if cx.poisoned.is_none() {
+            cx.poisoned = self.poisoned();
+        }
+        true
+    }
+
+    /// Takes the lock, parking the thread until it is free.
+    fn lock_blocking(&self) {
+        let waker = unpark_waker();
+        while !self.try_lock() {
+            self.waiters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(waker.clone());
+            if self.try_lock() {
+                return;
+            }
+            std::thread::park();
+        }
+    }
+
+    /// Takes the lock back for the bridge `me` that lent the context, once
+    /// no bridge that blocked after it waits: their threads' frames hold
+    /// borrows taken from its pointer, so it goes on only once they are
+    /// done with them (ADR 0004 #10).
+    fn lock_lent(&self, me: usize) {
+        let waker = unpark_waker();
+        loop {
+            self.lock_blocking();
+            if self.lender.load(Ordering::Acquire) == me {
+                return;
+            }
+            // `lent` changes only under the lock, and the unlock that
+            // follows wakes this thread, queued before it looks again.
+            self.unlock();
+            self.waiters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(waker.clone());
+            if self.lender.load(Ordering::Acquire) != me {
+                std::thread::park();
+            }
+        }
+    }
+
+    /// Releases the lock, publishing the fuel counter and any poisoning,
+    /// and wakes every waiting poll. All of them, not one, since a waker
+    /// may belong to a poll that has since taken the lock and finished.
+    fn unlock(&self) {
+        {
+            // SAFETY: this thread holds the lock until the store below.
+            let cx = unsafe { &mut *self.cx_ptr() };
+            // Unwinding with the lock held may leave the heap half-updated.
+            if std::thread::panicking() && cx.poisoned.is_none() {
+                cx.poisoned = Some("a call panicked inside the isolate".to_owned());
+            }
+            self.fuel_used.store(cx.fuel_counter(), Ordering::Relaxed);
+            if let Some(what) = &cx.poisoned {
+                self.poison
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert_with(|| what.clone());
+            }
+        }
+        self.holder.store(0, Ordering::Release);
+        self.locked.store(false, Ordering::Release);
+        let waiters = std::mem::take(&mut *self.waiters.lock().unwrap_or_else(|e| e.into_inner()));
+        for waker in waiters {
+            waker.wake();
+        }
+    }
+
+    /// Takes the lock if it is free.
+    fn try_enter(&self) -> Option<Entered<'_, S>> {
+        // Built only once locked: dropping an `Entered` unlocks.
+        self.try_lock().then(|| Entered {
+            shared: self,
+            cx: self.cx_ptr(),
+            locked: true,
+        })
     }
 
     /// Takes the lock, waiting for it, unless this thread holds it.
     fn enter(&self) -> Result<Entered<'_, S>, Error> {
-        if let Some(entered) = self.try_enter()? {
+        if let Some(entered) = self.try_enter() {
             return Ok(entered);
         }
         if self.holder.load(Ordering::Acquire) == thread_token() {
             return Err(Error::Reentered);
         }
-        let guard = self.cx.lock().unwrap_or_else(recovered);
-        Ok(self.entered(guard))
+        self.lock_blocking();
+        Ok(Entered {
+            shared: self,
+            cx: self.cx_ptr(),
+            locked: true,
+        })
     }
 
     /// Takes the lock for a poll: `Pending`, with the waker queued, if it is
@@ -311,8 +435,16 @@ impl<S: Strategy> Shared<S> {
     /// missed. A poll on the thread that holds it, inside `with`, fails with
     /// [`Error::Reentered`]: it would wait for itself.
     fn poll_enter(&self, waker: &Waker) -> Poll<Result<Entered<'_, S>, Error>> {
-        if let Some(entered) = self.try_enter().transpose() {
-            return Poll::Ready(entered);
+        let (shared, lent) = INLINE.get();
+        if shared == self as *const Self as usize {
+            return Poll::Ready(Ok(Entered {
+                shared: self,
+                cx: lent.cast(),
+                locked: false,
+            }));
+        }
+        if let Some(entered) = self.try_enter() {
+            return Poll::Ready(Ok(entered));
         }
         if self.holder.load(Ordering::Acquire) == thread_token() {
             return Poll::Ready(Err(Error::Reentered));
@@ -321,70 +453,71 @@ impl<S: Strategy> Shared<S> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_back(waker.clone());
-        match self.try_enter().transpose() {
-            Some(entered) => Poll::Ready(entered),
+        match self.try_enter() {
+            Some(entered) => Poll::Ready(Ok(entered)),
             None => Poll::Pending,
-        }
-    }
-
-    fn entered<'a>(&'a self, mut guard: MutexGuard<'a, Cx<S>>) -> Entered<'a, S> {
-        self.holder.store(thread_token(), Ordering::Release);
-        // A panic outside the lock poisons the context too.
-        if guard.poisoned.is_none() {
-            guard.poisoned = self.poisoned();
-        }
-        Entered {
-            shared: self,
-            guard: ManuallyDrop::new(guard),
         }
     }
 }
 
-/// The isolate's lock, held: unlocking wakes every waiting poll. All of
-/// them, not one, since a waker may belong to a poll that has since taken
-/// the lock and finished.
+/// The isolate's lock, held, or an inline entry under a poll that holds
+/// it; dropping a held one unlocks it.
 struct Entered<'a, S: Strategy> {
     shared: &'a Shared<S>,
-    guard: ManuallyDrop<MutexGuard<'a, Cx<S>>>,
+    /// The context, as the lock or the inline poll gave it.
+    cx: *mut Cx<S>,
+    /// Whether this entry took the lock. An inline entry holds none: the
+    /// poll that holds it is polling this one.
+    locked: bool,
+}
+
+impl<S: Strategy> Entered<'_, S> {
+    /// Whether this entry is inline, inside a poll that holds the lock.
+    fn is_inline(&self) -> bool {
+        !self.locked
+    }
+}
+
+thread_local! {
+    /// The isolate whose bridge's future this thread is polling inline,
+    /// as the address of its `Shared`, or zero, and its context as the
+    /// innermost borrow of it on this thread lent it.
+    static INLINE: std::cell::Cell<(usize, *mut ())> =
+        const { std::cell::Cell::new((0, std::ptr::null_mut())) };
+}
+
+/// Runs `f`, a poll of a bridge's future, with the isolate `shared`'s
+/// context open to the calls into it that `f` polls: they run inline, as
+/// nested runs, instead of waiting for the lock this thread holds (ADR
+/// 0004 #10). Zero opens none.
+pub(crate) fn inline<T>(shared: usize, cx: *mut (), f: impl FnOnce() -> T) -> T {
+    let outer = INLINE.replace((shared, cx));
+    let result = f();
+    INLINE.set(outer);
+    result
 }
 
 impl<S: Strategy> Deref for Entered<'_, S> {
     type Target = Cx<S>;
     fn deref(&self) -> &Cx<S> {
-        &self.guard
+        // SAFETY: this thread holds the lock, itself or in the poll this
+        // inline entry is under, which does not touch the context until
+        // this one returns; `cx` is the pointer it was lent.
+        unsafe { &*self.cx }
     }
 }
 
 impl<S: Strategy> DerefMut for Entered<'_, S> {
     fn deref_mut(&mut self) -> &mut Cx<S> {
-        &mut self.guard
+        // SAFETY: as in `deref`.
+        unsafe { &mut *self.cx }
     }
 }
 
 impl<S: Strategy> Drop for Entered<'_, S> {
     fn drop(&mut self) {
-        self.shared
-            .fuel_used
-            .store(self.guard.fuel_counter(), Ordering::Relaxed);
-        if let Some(what) = &self.guard.poisoned {
-            self.shared
-                .poison
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_or_insert_with(|| what.clone());
-        }
-        self.shared.holder.store(0, Ordering::Release);
-        // SAFETY: dropped once, here, and not used after.
-        unsafe { ManuallyDrop::drop(&mut self.guard) };
-        let waiters = std::mem::take(
-            &mut *self
-                .shared
-                .waiters
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-        );
-        for waker in waiters {
-            waker.wake();
+        if self.locked {
+            self.shared.unlock();
         }
     }
 }
@@ -392,6 +525,127 @@ impl<S: Strategy> Drop for Entered<'_, S> {
 impl<S: Strategy> Drive for Shared<S> {
     fn metered(&self) -> bool {
         self.metered
+    }
+
+    fn block(
+        &self,
+        account: &Account,
+        wait: &mut dyn FnMut(&mut dyn FnMut()) -> bool,
+        poll: &mut dyn FnMut(&mut Context<'_>) -> bool,
+    ) -> Result<(), Error> {
+        let refused = || {
+            Error::scheme(
+                "Call::block: only a synchronous bridge of the call's isolate blocks on a call",
+            )
+        };
+        if self.holder.load(Ordering::Acquire) != thread_token() {
+            return Err(refused());
+        }
+        // The context as the bridge's glue lent it, the innermost borrow of
+        // it on this thread: what reaches it until this returns, here, in
+        // the nested runs, and on the threads it is handed over to.
+        let cx = crate::bridge::lent().cast::<Cx<S>>();
+        if cx.is_null() || !std::ptr::addr_eq(cx, self.cx.get()) {
+            return Err(refused());
+        }
+        // SAFETY: this thread holds the lock, in a poll or `with` further
+        // out, whose frames do not touch the context until this returns.
+        let Some(frame) = (unsafe { (*cx).bridge_frame.take() }) else {
+            return Err(refused());
+        };
+        // SAFETY: as above.
+        let (me, outer) = unsafe { ((*cx).task.closed.clone(), (*cx).task.outer.clone()) };
+        // SAFETY: as above.
+        let saved = unsafe { (*cx).set_aside(frame) };
+        // A callback escaped to this run or to one it is nested in: the
+        // call blocked on will not return.
+        let escaped = || account.escapes_within(me.as_ref(), &outer);
+        let waker = unpark_waker();
+        let mut task = Context::from_waker(&waker);
+        let stuck = || {
+            if escaped() {
+                Some(Error::Escaped)
+            } else if account.starving() {
+                // Out of fuel, it waits for the root call to be refuelled,
+                // which cannot happen while the root's run blocks here.
+                Some(Error::OutOfFuel {
+                    used: account.used(),
+                })
+            } else {
+                None
+            }
+        };
+        // First inline, as a nested run, under the lock this thread holds:
+        // a callback that does not wait needs no more.
+        let first = inline(self as *const Self as usize, cx.cast(), || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| poll(&mut task)))
+        });
+        let mut handed = 0;
+        let outcome = match first {
+            Err(panic) => Err(panic),
+            Ok(true) => Ok(Ok(())),
+            Ok(false) => match stuck() {
+                Some(e) => Ok(Err(e)),
+                None => {
+                    // It waits: hand the isolate over, so other calls run
+                    // while this thread blocks, and take it back after.
+                    // SAFETY: as above.
+                    let before = unsafe { (*cx).fuel_counter() };
+                    let mut waited = Ok(Ok(()));
+                    let blocked = wait(&mut || {
+                        // Whoever takes the lock meanwhile reaches the
+                        // context through `cx`, a pointer from this frame's
+                        // borrow.
+                        let token = &waited as *const _ as usize;
+                        let outer = (
+                            self.lent.swap(cx, Ordering::AcqRel),
+                            self.lender.swap(token, Ordering::AcqRel),
+                        );
+                        self.unlock();
+                        waited = inline(0, std::ptr::null_mut(), || {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                loop {
+                                    if poll(&mut task) {
+                                        break Ok(());
+                                    }
+                                    if let Some(e) = stuck() {
+                                        break Err(e);
+                                    }
+                                    std::thread::park();
+                                }
+                            }))
+                        });
+                        self.lock_lent(token);
+                        self.lent.store(outer.0, Ordering::Release);
+                        self.lender.store(outer.1, Ordering::Release);
+                    });
+                    if blocked {
+                        // SAFETY: as above: this thread holds the lock again.
+                        handed = unsafe { (*cx).fuel_counter() } - before;
+                        waited
+                    } else {
+                        Ok(Err(Error::scheme(
+                            "Call::block: the callback waits, and this runtime cannot \
+                             block the thread it runs on",
+                        )))
+                    }
+                }
+            },
+        };
+        // SAFETY: as above.
+        let cx = unsafe { &mut *cx };
+        cx.take_back(saved, handed);
+        cx.bridge_frame = Some(frame);
+        match outcome {
+            Err(panic) => std::panic::resume_unwind(panic),
+            Ok(Err(Error::Escaped)) => {
+                // A callback escaped to this run, or to one it is in: the
+                // bridge's result is ignored, and the run takes the escape.
+                cx.bridge_escaped = true;
+                Err(Error::Escaped)
+            }
+            Ok(result) => result,
+        }
     }
 
     fn poll_run(
@@ -497,6 +751,7 @@ impl<S: Strategy> Shared<S> {
             cx.callback_tasks += 1;
             id = crate::task::CALLBACK_TASK | cx.callback_tasks;
         }
+        let waker = std::mem::replace(&mut cx.poll_waker, task.waker() as *const Waker as usize);
         let ran = self.guarded(&mut cx, |cx| match step {
             Step::Start {
                 procedure,
@@ -514,6 +769,7 @@ impl<S: Strategy> Shared<S> {
             Step::Fail(e) => Err(e),
             Step::Escaped => unreachable!("an escaped call is not run"),
         });
+        cx.poll_waker = waker;
         // A bridge or primitive panicked, and the VM caught it: the poll
         // unwinds with it, the isolate poisoned (ADR 0026 #18).
         if let Some(panic) = cx.panic.take() {
@@ -521,7 +777,13 @@ impl<S: Strategy> Shared<S> {
             std::panic::resume_unwind(panic);
         }
         cx.account = None;
-        account.spend(cx.fuel_counter() - base);
+        // Inline, the poll that holds the lock charges what this one ran.
+        // Neither does a poll charge what other runs used while a bridge
+        // blocked in this one had handed the isolate over.
+        if !cx.is_inline() {
+            let handed = std::mem::take(&mut cx.handed_fuel);
+            account.spend((cx.fuel_counter() - base).saturating_sub(handed));
+        }
         cx.set_run_deadline(None);
         Poll::Ready(Some(match ran {
             Err(Error::Escaped) => {
@@ -621,8 +883,11 @@ impl<S: Strategy> Shared<S> {
             Some(run) if paused.waiting() => Arc::clone(run),
             _ => return Poll::Ready(()),
         };
+        // A future polled inline as its bridge returned said `Pending`, and
+        // is woken when it can go on: it is not polled again until then.
+        let polled = paused.take_polled();
         if !account.escapes_to(&run) {
-            if self.poll_future_once(paused, task).is_ready() {
+            if !polled && self.poll_future_once(paused, task).is_ready() {
                 return Poll::Ready(());
             }
             // An escape wakes this poll, wherever its callback ran: one

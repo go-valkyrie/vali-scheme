@@ -567,8 +567,11 @@ impl<S: Strategy> Cx<S> {
         library: bool,
     ) -> Result<usize, Error> {
         // Nothing runs code of a retired instance here: it was running
-        // frames or holding closures only until it was freed.
-        self.instances.empty_graveyard();
+        // frames or holding closures only until it was freed. A run
+        // interrupted by an inline poll may still be in its frames.
+        if self.outer_runs.is_empty() {
+            self.instances.empty_graveyard();
+        }
         // A lazy module's other functions are checked as they are converted.
         let valid = if converter.is_some() {
             validate_lazy(&module)
@@ -1625,7 +1628,7 @@ impl<S: Strategy> Cx<S> {
         }
         // No frame of any task is live now, so no register points into a
         // module freed while one was.
-        if self.parked.is_empty() {
+        if self.parked.is_empty() && self.outer_runs.is_empty() {
             self.instances.empty_graveyard();
         }
     }
@@ -2378,15 +2381,35 @@ impl<S: Strategy> Cx<S> {
         // `Call` driving the run to unwind with.
         let called = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match code.kind() {
             Kind::Native(f) => f(self, args),
-            Kind::Bridge(f) => f.invoke(self, args),
+            Kind::Bridge(f) => {
+                // A call the bridge blocks on sets this run aside, its frame
+                // scanned as a paused run's is (ADR 0004 #10).
+                self.bridge_frame = Some(crate::task::BridgeFrame {
+                    fp,
+                    scan: Self::caller_scan(first, argc, from_host),
+                });
+                let result = f.invoke(self, args);
+                self.bridge_frame = None;
+                result
+            }
             _ => unreachable!("only Rust procedures are called here"),
         }));
         let result = called.unwrap_or_else(|panic| Err(self.poison(&code.name, panic)));
+        if self.bridge_escaped {
+            // A call the bridge blocked on escaped to a run this one is in:
+            // whatever the bridge returned, the run takes the escape.
+            std::hint::cold_path();
+            self.bridge_escaped = false;
+            self.task.tail_call = None;
+            return Err(Error::Escaped);
+        }
         if result.is_err() {
             self.task.tail_call = None;
         }
         if self.deferred.is_some() {
-            return self.deferred_answer(code, result).map(Some);
+            return self
+                .deferred_answer(code, result, fp, first, argc, from_host)
+                .map(Some);
         }
         result.map(Some)
     }
@@ -2400,6 +2423,10 @@ impl<S: Strategy> Cx<S> {
         &mut self,
         code: &Code<S>,
         result: Result<Value, Error>,
+        fp: *mut u64,
+        first: usize,
+        argc: usize,
+        from_host: bool,
     ) -> Result<Value, Error> {
         let future = self.deferred.take().expect("checked");
         let twice = std::mem::take(&mut self.deferred_twice);
@@ -2421,12 +2448,153 @@ impl<S: Strategy> Cx<S> {
                 code.name
             )));
         }
+        // Polled once inline first: a future that is ready at once, a
+        // callback that does not wait say, answers as a synchronous bridge
+        // would, with no pause (ADR 0004 #10).
+        let mut future = future;
+        let mut polled = false;
+        if self.poll_waker != 0 {
+            // SAFETY: the poll running the VM set it, and outlives this.
+            let waker = unsafe { &*(self.poll_waker as *const std::task::Waker) };
+            polled = true;
+            let scan = Self::caller_scan(first, argc, from_host);
+            match self.poll_inline(fp, scan, &mut future, waker) {
+                // A callback the future polled escaped to this run, and the
+                // future finished anyway: the run goes on from the escape.
+                // One still pending is dropped once the run pauses, outside
+                // the lock (ADR 0004 #10).
+                Ok(std::task::Poll::Ready(_)) if self.escape_waits() => {
+                    std::hint::cold_path();
+                    return Err(Error::Escaped);
+                }
+                Ok(std::task::Poll::Ready(answer)) => {
+                    let converted =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(self)));
+                    return match converted {
+                        Ok(result) => result.map_err(|e| crate::bridge::named(&code.name, e)),
+                        Err(panic) => Err(self.poison(&code.name, panic)),
+                    };
+                }
+                Ok(std::task::Poll::Pending) => {}
+                Err(panic) => return Err(self.poison(&code.name, panic)),
+            }
+        }
         self.awaiting = Some(crate::task::Awaiting {
             future: Some(future),
             bridge: code.name.clone(),
             answer: None,
+            polled,
         });
         Ok(value)
+    }
+
+    /// Polls an async bridge's future once, under the lock, with the run
+    /// that called the bridge set aside, as a pause would set it, so a
+    /// callback the future polls runs as a nested run on a task of its own
+    /// (ADR 0004 #10). `fp` is the frame that called the bridge, which a
+    /// collection meanwhile scans as `scan` says.
+    #[cold]
+    #[inline(never)]
+    fn poll_inline(
+        &mut self,
+        fp: *mut u64,
+        scan: Option<Option<usize>>,
+        future: &mut crate::task::Deferred,
+        waker: &std::task::Waker,
+    ) -> std::thread::Result<std::task::Poll<crate::task::Deliver>> {
+        let Some(shared) = self
+            .drive
+            .as_ref()
+            .map(|d| d.as_ptr() as *const () as usize)
+        else {
+            return Ok(std::task::Poll::Pending);
+        };
+        let saved = self.set_aside(crate::task::BridgeFrame { fp, scan });
+        // The nested runs reach the context through a pointer from this
+        // frame's borrow, the innermost, untouched until they are done.
+        let lent = self as *mut Self as *mut ();
+        let polled = crate::isolate::inline(shared, lent, || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                future
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(waker))
+            }))
+        });
+        self.take_back(saved, 0);
+        polled
+    }
+
+    /// What of the frame `fp` that called a Rust procedure a collection
+    /// scans while its run is set aside: nothing of the entry frame, the
+    /// arguments of a tail call, which replaced the caller's frame, and
+    /// the whole frame of a bytecode function otherwise.
+    fn caller_scan(first: usize, argc: usize, from_host: bool) -> Option<Option<usize>> {
+        if from_host {
+            None
+        } else if first == 1 {
+            Some(Some(1 + argc))
+        } else {
+            Some(None)
+        }
+    }
+
+    /// Sets the running run aside, as a pause would, for a nested run on a
+    /// task of its own (ADR 0004 #10): its task out of the way, its frame
+    /// `at` scanned by collections, and what it keeps in the isolate given
+    /// back, for `take_back`.
+    pub(crate) fn set_aside(&mut self, at: crate::task::BridgeFrame) -> SetAside {
+        let idle = self.spare_task.take().unwrap_or_else(Task::new);
+        let task = std::mem::replace(&mut self.task, idle);
+        self.parked_stack_words += task.stack_words;
+        self.outer_runs.push(crate::task::OuterRun {
+            task,
+            fp: at.fp,
+            scan: at.scan,
+        });
+        SetAside {
+            fp: at.fp,
+            running: std::mem::replace(&mut self.running, false),
+            awaitable: self.awaitable,
+            retrying: std::mem::take(&mut self.retrying),
+            run_deadline: self.run_deadline,
+            fuel_limit: self.fuel_limit,
+            delivered: self.delivered.take(),
+            account: self.account.clone(),
+        }
+    }
+
+    /// Goes back to a run `set_aside` set aside. `handed` is the fuel
+    /// other runs used meanwhile, while a blocked bridge had handed the
+    /// isolate over: the run's deadline moves past it, and its poll does
+    /// not charge it.
+    pub(crate) fn take_back(&mut self, saved: SetAside, handed: u64) {
+        self.running = saved.running;
+        self.awaitable = saved.awaitable;
+        self.retrying = saved.retrying;
+        self.delivered = saved.delivered;
+        self.account = saved.account;
+        if handed == 0 {
+            self.run_deadline = saved.run_deadline;
+            self.fuel_limit = saved.fuel_limit;
+        } else {
+            let deadline = saved.run_deadline.saturating_add(handed);
+            self.run_deadline = deadline;
+            self.fuel_limit = self.fuel_cap.min(deadline);
+            if self.account.is_some() {
+                self.handed_fuel += handed;
+            }
+        }
+        // Not always the last: another thread's may be set aside after it
+        // while the isolate was handed over.
+        let at = self
+            .outer_runs
+            .iter()
+            .rposition(|outer| outer.fp == saved.fp)
+            .expect("a run set aside");
+        let outer = self.outer_runs.remove(at);
+        self.parked_stack_words -= outer.task.stack_words;
+        let idle = std::mem::replace(&mut self.task, outer.task);
+        self.spare_task = Some(idle);
     }
 
     /// Poisons the isolate with `panic`, which the procedure `name` raised,
@@ -4224,4 +4392,17 @@ pub enum Exported {
     Primitive(Box<str>),
     /// A macro or a core form.
     Syntax,
+}
+
+/// What a run set aside for a nested one keeps in the isolate, which the
+/// nested run changes (`Cx::set_aside`).
+pub(crate) struct SetAside {
+    fp: *mut u64,
+    running: bool,
+    awaitable: bool,
+    retrying: bool,
+    run_deadline: u64,
+    fuel_limit: u64,
+    delivered: Option<Result<Value, Error>>,
+    account: Option<std::sync::Arc<crate::call::Account>>,
 }
