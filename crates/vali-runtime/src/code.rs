@@ -673,6 +673,12 @@ impl ModuleId {
 
     /// The module numbered `number`, as Scheme code that holds one names
     /// it.
+    ///
+    /// This is for `vali_compiler`'s eval primitives only, which compare
+    /// the id with the ids of modules they loaded. Nothing checks that a
+    /// module with this number is loaded, so the id may name none, and the
+    /// [`Cx`] methods that look a module up, such as [`Cx::run`], panic
+    /// when given such an id: pass them only an id a load returned.
     #[doc(hidden)]
     pub fn from_number(number: usize) -> ModuleId {
         ModuleId(number)
