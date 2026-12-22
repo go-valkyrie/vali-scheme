@@ -291,6 +291,47 @@ impl<S: Strategy> Cx<S> {
         self.task.dynamic[i] = v;
     }
 
+    /// The run `k` escapes to, if `k` was captured in a run this callback's
+    /// run is nested in (ADR 0004 #10).
+    pub(crate) fn escape_target(&self, k: Value) -> Option<u64> {
+        let task = Self::sealed(k)?.task;
+        (task != self.task.id && self.task.outer.contains(&task)).then_some(task)
+    }
+
+    /// Ends this callback's run with an escape to `target`, keeping the
+    /// dynamic state it leaves, for that run to go on with.
+    pub(crate) fn escape_to(&mut self, target: u64, kind: crate::task::EscapeKind) {
+        let [w, h, p] = self.task.dynamic;
+        // SAFETY: the registers hold valid values.
+        let dynamic = unsafe { [self.root(w), self.root(h), self.root(p)] };
+        let chain = self.chain();
+        self.escapes.push(crate::task::Escape {
+            target,
+            chain,
+            kind,
+            dynamic,
+        });
+    }
+
+    /// The account of the chain of calls running now, as an address, or
+    /// zero outside a call.
+    pub(crate) fn chain(&self) -> usize {
+        self.account
+            .as_ref()
+            .map_or(0, |a| std::sync::Arc::as_ptr(a) as usize)
+    }
+
+    /// Where in `escapes` an escape to the current run is, if one is.
+    pub(crate) fn escape_here(&self) -> Option<usize> {
+        if self.escapes.is_empty() {
+            return None;
+        }
+        let (id, chain) = (self.task.id, self.chain());
+        self.escapes
+            .iter()
+            .position(|e| e.target == id && e.chain == chain)
+    }
+
     /// Empties the dynamic state, as every host call starts and ends.
     pub(crate) fn reset_dynamic(&mut self) {
         for i in 0..self.task.dynamic.len() {
@@ -351,11 +392,15 @@ fn check_task<S: Strategy>(cx: &mut Cx<S>, args: &[Value]) -> Result<Value, Erro
     let Some(sealed) = Cx::<S>::sealed(args[0]) else {
         return Ok(Value::UNSPECIFIED);
     };
-    if sealed.task == cx.task.id {
+    // A callback's run may escape to a run it is nested in (ADR 0004 #10).
+    if sealed.task == cx.task.id || cx.task.outer.contains(&sealed.task) {
         return Ok(Value::UNSPECIFIED);
     }
     let task = |id: u64| match id {
         0 => "the call's own task".to_owned(),
+        id if id & crate::task::CALLBACK_TASK != 0 => {
+            format!("callback task {}", id & !crate::task::CALLBACK_TASK)
+        }
         id => format!("future task {id}"),
     };
     Err(Error::scheme(format!(

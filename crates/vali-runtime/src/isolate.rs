@@ -407,6 +407,27 @@ impl<S: Strategy> Drive for Shared<S> {
         if run.nested && account.is_closed() {
             return Poll::Ready(Err(Stop::Failed(Error::CallClosed)));
         }
+        // A call whose run escaped waits to be dropped, with the bridge
+        // that made it (ADR 0004 #10).
+        if let Some(Step::Escaped) = run.step_mut() {
+            if account.escaping().is_some() {
+                task.waker().wake_by_ref();
+            }
+            return Poll::Pending;
+        }
+        // A callback in the chain escaped to a run it is nested in. If that
+        // is this call's, drop the bridge's future it waits on, and resume:
+        // the run goes on from the escape. The runs in between go on
+        // polling their bridges, so an escape the target passes on reaches
+        // the next.
+        if let Some(target) = account.escaping()
+            && let Some(Step::Resume(paused)) = run.step_mut()
+            && paused.closed.as_ref().is_some_and(|c| c.task == target)
+            && paused.awaiting.is_some()
+        {
+            account.escaped();
+            paused.drop_awaited();
+        }
         // A call made in its context that waits for fuel stops this one,
         // the root, for the host to refuel, once; driven again, refuelled
         // or not, the waiting calls try again.
@@ -486,20 +507,28 @@ impl<S: Strategy> Shared<S> {
         // A bridge's `CallContext` continues this call's account.
         cx.account = Some(Arc::clone(&account));
         let step = run.take();
+        let mut id = 0;
+        if let Step::Start { link: Some(_), .. } = &step {
+            // A callback's run is in a task of its own (ADR 0004 #10).
+            cx.callback_tasks += 1;
+            id = crate::task::CALLBACK_TASK | cx.callback_tasks;
+        }
         let ran = self.guarded(&mut cx, |cx| match step {
             Step::Start {
                 procedure,
                 args,
                 task,
+                link,
             } => {
                 let args = match args {
                     CallArgs::Handles(args) => Ok(args),
                     CallArgs::Rust(convert) => convert(&mut *cx),
                 };
-                args.and_then(|args| cx.start_for(task, &procedure, &args))
+                args.and_then(|args| cx.start_for(task, id, link.as_deref(), &procedure, &args))
             }
             Step::Resume(paused) => cx.resume(paused),
             Step::Fail(e) => Err(e),
+            Step::Escaped => unreachable!("an escaped call is not run"),
         });
         // A bridge or primitive panicked, and the VM caught it: the poll
         // unwinds with it, the isolate poisoned (ADR 0026 #18).
@@ -511,6 +540,17 @@ impl<S: Strategy> Shared<S> {
         account.spend(cx.fuel_counter() - base);
         cx.set_run_deadline(None);
         Poll::Ready(Some(match ran {
+            Err(Error::Escaped) => {
+                // The run escaped to a run it is nested in: that run goes
+                // on from the escape at its next poll, dropping the bridge
+                // that waits for this call (ADR 0004 #10).
+                let target = cx.escapes.last().expect("an escape").target;
+                account.escape_to(target);
+                run.escaped();
+                drop(cx);
+                task.waker().wake_by_ref();
+                return Poll::Pending;
+            }
             Err(e) => Err(Stop::Failed(e)),
             Ok(Run::Returned(value)) => self
                 .guarded(&mut cx, |cx| finish(cx, &value))

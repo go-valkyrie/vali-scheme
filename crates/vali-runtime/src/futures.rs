@@ -347,7 +347,7 @@ fn drive(
             Status::Unstarted => {
                 state.status = Status::Running;
                 let call = Callable::<Inline>::new(Arc::clone(&context.drive), runner)
-                    .call_in(&context, []);
+                    .call_in(&context.unlinked(), []);
                 Entry::Driving { call: Some(call) }
             }
             Status::Running => Entry::Waiting { key: None },
@@ -501,7 +501,8 @@ fn spawn(context: MaybeContext, cell: CellRef, runner: Handle) -> Result<Spawnin
     if !owned(&cell.0, &context) {
         return Ok(Spawning::Refused(FOREIGN));
     }
-    let call = Callable::<Inline>::new(Arc::clone(&context.drive), runner).call_in(&context, []);
+    let call = Callable::<Inline>::new(Arc::clone(&context.drive), runner)
+        .call_in(&context.unlinked(), []);
     let account = &context.account;
     let id = account.next_task();
     let wake = Arc::new(TaskWake {

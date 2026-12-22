@@ -145,7 +145,7 @@ pub trait Context {
     fn defer(&mut self, future: Deferred);
     /// The call the bridge runs in, if a [`Call`](crate::Call) drives it.
     #[doc(hidden)]
-    fn call_context(&self) -> Option<CallContext>;
+    fn call_context(&mut self) -> Option<CallContext>;
     /// Ends the running task's slice within `fuel`, if it is sooner than
     /// the run's deadline: `false` if the run does not count fuel, so
     /// cannot be preempted before it pauses (ADR 0027 #5).
@@ -321,11 +321,32 @@ impl<S: Strategy> Context for Cx<S> {
         true
     }
 
-    fn call_context(&self) -> Option<CallContext> {
+    fn call_context(&mut self) -> Option<CallContext> {
+        let drive = self.drive.as_ref()?.upgrade()?;
+        let account = Arc::clone(self.account.as_ref()?);
+        // A callback made in this context runs nested in this run, as it
+        // is now (ADR 0004 #10).
+        let mut outer = self.task.outer.clone();
+        outer.push(self.task.id);
+        let outer_catches = self.task.outer_catches + self.task.catches.len();
+        let [winders, handlers, parameterization] = self.task.dynamic;
+        // SAFETY: the registers hold valid values.
+        let dynamic = unsafe {
+            [
+                self.root(winders),
+                self.root(handlers),
+                self.root(parameterization),
+            ]
+        };
         Some(CallContext {
-            drive: self.drive.as_ref()?.upgrade()?,
-            account: Arc::clone(self.account.as_ref()?),
+            drive,
+            account,
             task: self.task.works_for,
+            link: Some(Arc::new(crate::task::Link {
+                outer,
+                outer_catches,
+                dynamic,
+            })),
         })
     }
 

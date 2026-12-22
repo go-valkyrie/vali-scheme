@@ -57,6 +57,48 @@ pub(crate) struct Task {
     /// call waiting for a library the run instantiates watches the one
     /// that is set, however often the run pauses (ADR 0026 #29).
     pub(crate) closed: Option<Arc<Closed>>,
+    /// For a callback's task, the tasks of the runs it is nested in, the
+    /// outermost first, the one whose bridge made it last: a continuation
+    /// captured in one of them escapes to it (ADR 0004 #10). Empty for a
+    /// call's own task and a future's.
+    pub(crate) outer: Vec<u64>,
+    /// How many `%catch`es those runs had waiting when they made their
+    /// calls, which a raise no catch of this task takes escapes to.
+    pub(crate) outer_catches: usize,
+}
+
+/// The bit that marks a callback's task id, apart from futures'.
+pub(crate) const CALLBACK_TASK: u64 = 1 << 62;
+
+/// What a callback's run takes from the run whose bridge made it, as that
+/// run was at the call (ADR 0004 #10): the tasks it is nested in, the
+/// catches they have waiting, and the dynamic state, which it starts with.
+pub(crate) struct Link {
+    pub(crate) outer: Vec<u64>,
+    pub(crate) outer_catches: usize,
+    pub(crate) dynamic: [crate::Handle; 3],
+}
+
+/// A run that ends by escaping to a run it is nested in (ADR 0004 #10):
+/// the target task, what it does there, and the dynamic state the escape
+/// left, which that run takes on before it acts.
+pub(crate) struct Escape {
+    pub(crate) target: u64,
+    /// The account of the chain the escape is in, as an address: task 0
+    /// is every host call's, so the target's id alone is not enough.
+    pub(crate) chain: usize,
+    pub(crate) kind: EscapeKind,
+    pub(crate) dynamic: [crate::Handle; 3],
+}
+
+pub(crate) enum EscapeKind {
+    /// Return `value` to the continuation `k`, as `%continue` does.
+    Continue {
+        k: crate::Handle,
+        value: crate::Handle,
+    },
+    /// Raise to the target's innermost `%catch`, as `%raise` does.
+    Raise(crate::Error),
 }
 
 /// Where a paused run stopped: the registers `interpret` keeps in locals,
@@ -133,6 +175,8 @@ impl Task {
             id: 0,
             works_for: 0,
             closed: None,
+            outer: Vec::new(),
+            outer_catches: 0,
         }
     }
 }
@@ -183,6 +227,15 @@ impl Paused {
     pub(crate) fn waiting(&self) -> bool {
         self.awaiting.as_ref().is_some_and(|a| a.future.is_some())
     }
+
+    /// Drops the future the run waits on, for a callback's escape the run
+    /// goes on from instead of its answer (ADR 0004 #10).
+    pub(crate) fn drop_awaited(&mut self) {
+        if let Some(awaiting) = &mut self.awaiting {
+            awaiting.future = None;
+            awaiting.answer = Some(Box::new(|_| Ok(Value::UNSPECIFIED)));
+        }
+    }
 }
 
 /// A task whose run paused, in the isolate's table of them.
@@ -207,11 +260,12 @@ pub(crate) struct ParkedTasks {
 
 impl ParkedTasks {
     /// The flag for a run that pauses for the first time.
-    pub(crate) fn new_closed(&self) -> Arc<Closed> {
+    pub(crate) fn new_closed(&self, task: u64) -> Arc<Closed> {
         Arc::new(Closed {
             flag: AtomicBool::new(false),
             any: Arc::clone(&self.any_closed),
             wakers: std::sync::Mutex::default(),
+            task,
         })
     }
 
@@ -280,6 +334,9 @@ pub(crate) struct Closed {
     /// Its isolate's `ParkedTasks::any_closed`.
     any: Arc<AtomicBool>,
     wakers: std::sync::Mutex<Vec<std::task::Waker>>,
+    /// The id of the run's task, which a callback's escape names
+    /// (ADR 0004 #10).
+    pub(crate) task: u64,
 }
 
 impl Closed {

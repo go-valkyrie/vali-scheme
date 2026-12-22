@@ -127,6 +127,16 @@ pub struct Cx<S: Strategy> {
     pub(crate) retrying: bool,
     /// How many tasks have become futures', for their ids.
     pub(crate) future_tasks: u64,
+    /// How many callbacks' runs have started, for their tasks' ids, which
+    /// `CALLBACK_TASK` marks.
+    pub(crate) callback_tasks: u64,
+    /// The escapes callbacks' runs ended with, each until the run it
+    /// escapes to goes on from it (ADR 0004 #10). Several chains' may wait
+    /// at once, each until its target is polled.
+    pub(crate) escapes: Vec<crate::task::Escape>,
+    /// The dynamic state a callback's run starts with, from `start_for`
+    /// to its entry.
+    pub(crate) inherited: Option<[crate::value::Value; 3]>,
     /// Calls made, the fuel used so far (ADR 0009).
     pub(crate) fuel_used: u64,
     /// What it has done, counted (the `counters` feature).
@@ -284,6 +294,9 @@ impl<S: Strategy> Cx<S> {
             poisoned: None,
             panic: None,
             future_tasks: 0,
+            callback_tasks: 0,
+            escapes: Vec::new(),
+            inherited: None,
             retrying: false,
             fuel_used: 0,
             #[cfg(feature = "counters")]

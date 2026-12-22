@@ -94,7 +94,13 @@ pub(crate) enum Step {
         args: CallArgs,
         /// The task of the call it works for (`Task::works_for`).
         task: u64,
+        /// For a callback, what it takes from the run whose bridge made it
+        /// (ADR 0004 #10).
+        link: Option<Arc<crate::task::Link>>,
     },
+    /// Nothing more: the run escaped to a run it is nested in, which drops
+    /// this call with the bridge that made it.
+    Escaped,
     Resume(Paused),
     /// Fail at the first poll: a call that could not be made.
     Fail(Error),
@@ -152,9 +158,26 @@ pub(crate) struct Account {
     ready: Mutex<VecDeque<u64>>,
     /// The number the next task spawned gets.
     next_task: AtomicU64,
+    /// The task a callback in the chain escaped to, which goes on from the
+    /// escape at its next poll, or `u64::MAX` for none (ADR 0004 #10).
+    escape_to: AtomicU64,
 }
 
 impl Account {
+    /// The task a callback in the chain escaped to, if one did.
+    pub(crate) fn escaping(&self) -> Option<u64> {
+        let to = self.escape_to.load(Ordering::Acquire);
+        (to != u64::MAX).then_some(to)
+    }
+
+    pub(crate) fn escape_to(&self, task: u64) {
+        self.escape_to.store(task, Ordering::Release);
+    }
+
+    pub(crate) fn escaped(&self) {
+        self.escape_to.store(u64::MAX, Ordering::Release);
+    }
+
     fn new(options: CallOptions) -> Arc<Account> {
         let account = Arc::new(Account {
             used: AtomicU64::new(0),
@@ -174,6 +197,7 @@ impl Account {
             spawned: Mutex::new(BTreeMap::new()),
             ready: Mutex::new(VecDeque::new()),
             next_task: AtomicU64::new(0),
+            escape_to: AtomicU64::new(u64::MAX),
         });
         account.set_options(options);
         account
@@ -418,6 +442,11 @@ impl CallState {
         self.step.get_mut().as_mut()
     }
 
+    /// Marks the call as escaped: its run ended in an escape.
+    pub(crate) fn escaped(&mut self) {
+        *self.step.get_mut() = Some(Step::Escaped);
+    }
+
     /// Keeps the paused run for the next poll.
     pub(crate) fn park(&mut self, paused: Paused) {
         *self.step.get_mut() = Some(Step::Resume(paused));
@@ -439,6 +468,8 @@ pub struct CallContext {
     /// The task the bridge runs in, which calls made in its context work
     /// for (`Task::works_for`).
     pub(crate) task: u64,
+    /// What a callback made in this context takes from the bridge's run.
+    pub(crate) link: Option<Arc<crate::task::Link>>,
 }
 
 impl fmt::Debug for CallContext {
@@ -451,6 +482,15 @@ impl fmt::Debug for CallContext {
 }
 
 impl CallContext {
+    /// This context for a run not nested in the bridge's: a future's, a
+    /// task of its own (ADR 0026 #25), not a callback (ADR 0004 #10).
+    pub(crate) fn unlinked(&self) -> CallContext {
+        CallContext {
+            link: None,
+            ..self.clone()
+        }
+    }
+
     /// Whether the call has completed, so calls in its context fail.
     pub fn is_closed(&self) -> bool {
         self.account.is_closed()
@@ -602,6 +642,7 @@ impl<R: Runtime> Callable<R> {
                 procedure: self.procedure.clone(),
                 args,
                 task: 0,
+                link: None,
             })),
             account: Account::new(options),
             nested: false,
@@ -620,6 +661,7 @@ impl<R: Runtime> Callable<R> {
                 procedure: self.procedure.clone(),
                 args,
                 task: context.task,
+                link: context.link.clone(),
             }
         } else {
             Step::Fail(Error::scheme(

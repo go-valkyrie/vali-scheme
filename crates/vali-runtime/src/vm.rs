@@ -1582,8 +1582,14 @@ impl<S: Strategy> Cx<S> {
             self.push_segment(5 + 255)?;
         }
         // Every host call starts in an empty dynamic environment, however
-        // the last one ended.
+        // the last one ended; a callback, in the one its bridge was
+        // called in.
         self.reset_dynamic();
+        if let Some(dynamic) = self.inherited.take() {
+            for (i, v) in dynamic.into_iter().enumerate() {
+                self.set_dynamic(i, v);
+            }
+        }
         let segment = &self.task.stack[0];
         // The entry frame and its arguments: slots 0 to 2, and 3 to 258.
         crate::asan::unpoison_words(
@@ -1650,14 +1656,19 @@ impl<S: Strategy> Cx<S> {
     /// drives, with its deadline set (ADR 0026 #19).
     #[doc(hidden)]
     pub fn start(&mut self, procedure: &Handle, args: &[Handle]) -> Result<Run, Error> {
-        self.start_for(0, procedure, args)
+        self.start_for(0, 0, None, procedure, args)
     }
 
     /// As [`Cx::start`], for a run that works for the task `task` of its
-    /// call: 0 for the call's own, or the one whose bridge made it.
+    /// call: 0 for the call's own, or the one whose bridge made it. A
+    /// callback's run is in its own task, `id`, nested in the runs its
+    /// `link` names, and starts with the dynamic state of the run whose
+    /// bridge made it (ADR 0004 #10).
     pub(crate) fn start_for(
         &mut self,
         task: u64,
+        id: u64,
+        link: Option<&crate::task::Link>,
         procedure: &Handle,
         args: &[Handle],
     ) -> Result<Run, Error> {
@@ -1669,11 +1680,18 @@ impl<S: Strategy> Cx<S> {
             .collect::<Result<Vec<_>, _>>()?;
         // Every host call starts as the call's own task; a future's run
         // marks itself as it starts (ADR 0026 #25).
-        self.task.id = 0;
+        self.task.id = id;
         self.task.works_for = task;
         self.task.closed = None;
+        if let Some(link) = link {
+            self.task.outer = link.outer.clone();
+            self.task.outer_catches = link.outer_catches;
+            let [w, h, p] = &link.dynamic;
+            self.inherited = Some([self.get(w)?, self.get(h)?, self.get(p)?]);
+        }
         self.awaitable = true;
         let ran = self.run_vm(Some((procedure, &args)));
+        self.inherited = None;
         self.awaitable = false;
         Ok(self.ran(ran?, Task::new()))
     }
@@ -1773,7 +1791,7 @@ impl<S: Strategy> Cx<S> {
         // A run that paused before keeps its flag.
         let closed = match task.closed.take() {
             Some(closed) => closed,
-            None => self.parked.new_closed(),
+            None => self.parked.new_closed(task.id),
         };
         let slot = self.parked.insert(Parked {
             task,
@@ -1833,6 +1851,8 @@ impl<S: Strategy> Cx<S> {
         self.task.id = 0;
         self.task.works_for = 0;
         self.task.closed = None;
+        self.task.outer.clear();
+        self.task.outer_catches = 0;
         while let Some(catch) = self.task.catches.pop() {
             if S::PRECISE {
                 S::release(self.heap_mut(), catch.handler);
@@ -2709,6 +2729,15 @@ impl<S: Strategy> Cx<S> {
                                 switch_to!(resumed);
                             }
                         }
+                        if self.escape_here().is_some() {
+                            // A callback nested in this run escaped to it:
+                            // its bridge's future was dropped, and the run
+                            // takes the escape (ADR 0004 #10).
+                            std::hint::cold_path();
+                            drop(result);
+                            next = Next::Raise(Error::Escaped);
+                            continue;
+                        }
                         match (delivery, result) {
                             (_, Err(e)) => {
                                 next = Next::Raise(e);
@@ -2861,6 +2890,46 @@ impl<S: Strategy> Cx<S> {
                         switch_to!(code);
                         pause_if_out_of_fuel!();
                     }
+                    Next::Raise(Error::Escaped) if !self.escapes.is_empty() => {
+                        // A callback nested in this run, made by the bridge
+                        // that returned this, escaped. To this run: it goes
+                        // on from the escape, in the dynamic state the
+                        // escape left. To a run further out: this run
+                        // escapes too, on its way there (ADR 0004 #10).
+                        std::hint::cold_path();
+                        let Some(i) = self.escape_here() else {
+                            if fp == top {
+                                self.release_slots(top, 3, 3 + frame_slots);
+                            } else {
+                                self.release_frames(fp, frame_slots, std::ptr::null_mut());
+                            }
+                            return Err(Error::Escaped);
+                        };
+                        let escape = self.escapes.swap_remove(i);
+                        let get = |cx: &Self, h: &Handle| {
+                            cx.get(h).expect("an escape's handles are its isolate's")
+                        };
+                        for (i, h) in escape.dynamic.iter().enumerate() {
+                            let v = get(self, h);
+                            self.set_dynamic(i, v);
+                        }
+                        match escape.kind {
+                            crate::task::EscapeKind::Continue { k, value } => {
+                                let (k, value) = (get(self, &k), get(self, &value));
+                                if S::PRECISE {
+                                    S::retain(self.heap_mut(), k);
+                                    S::retain(self.heap_mut(), value);
+                                }
+                                self.discard(fp, frame_slots, top);
+                                next = self.resume_into(k, value);
+                                if let Next::Return(value) = next {
+                                    return Ok(Ran::Returned(value));
+                                }
+                            }
+                            crate::task::EscapeKind::Raise(error) => next = Next::Raise(error),
+                        }
+                        continue;
+                    }
                     Next::Raise(error) => {
                         self.debug_at(fp, pc);
                         // Unwind to the innermost `%catch` and call its
@@ -2872,6 +2941,22 @@ impl<S: Strategy> Cx<S> {
                             _ => self.task.catches.pop(),
                         };
                         let Some(catch) = catch else {
+                            if self.task.outer_catches > 0
+                                && matches!(&error, Error::Scheme(e) if e.escaping)
+                            {
+                                // A raise to a `%catch` of a run this
+                                // callback's run is nested in: escape to
+                                // the run whose bridge made it, which raises
+                                // on (ADR 0004 #10).
+                                let target = *self.task.outer.last().expect("a callback's task");
+                                self.escape_to(target, crate::task::EscapeKind::Raise(error));
+                                if fp == top {
+                                    self.release_slots(top, 3, 3 + frame_slots);
+                                } else {
+                                    self.release_frames(fp, frame_slots, std::ptr::null_mut());
+                                }
+                                return Err(Error::Escaped);
+                            }
                             if fp == top {
                                 self.release_slots(top, 3, 3 + frame_slots);
                                 return Err(error);
@@ -3009,6 +3094,18 @@ impl<S: Strategy> Cx<S> {
                                 let (k, value) = (slot(fp, base + 4), slot(fp, base + 5));
                                 if argc != 2 || Self::sealed(k).is_none() {
                                     fail!(wrong_type(self, "%continue", "a continuation", k));
+                                }
+                                if let Some(target) = self.escape_target(k) {
+                                    // A callback's run escapes to a run it
+                                    // is nested in (ADR 0004 #10).
+                                    std::hint::cold_path();
+                                    let kind = crate::task::EscapeKind::Continue {
+                                        k: self.root(k),
+                                        value: self.root(value),
+                                    };
+                                    self.escape_to(target, kind);
+                                    self.discard(fp, frame_slots, top);
+                                    return Err(Error::Escaped);
                                 }
                                 if S::PRECISE {
                                     S::retain(self.heap_mut(), k);
@@ -3292,6 +3389,18 @@ impl<S: Strategy> Cx<S> {
                                 let (k, value) = (slot(fp, 1), slot(fp, 2));
                                 if argc != 2 || Self::sealed(k).is_none() {
                                     fail!(wrong_type(self, "%continue", "a continuation", k));
+                                }
+                                if let Some(target) = self.escape_target(k) {
+                                    // A callback's run escapes to a run it
+                                    // is nested in (ADR 0004 #10).
+                                    std::hint::cold_path();
+                                    let kind = crate::task::EscapeKind::Continue {
+                                        k: self.root(k),
+                                        value: self.root(value),
+                                    };
+                                    self.escape_to(target, kind);
+                                    self.discard(fp, frame_slots, top);
+                                    return Err(Error::Escaped);
                                 }
                                 if S::PRECISE {
                                     S::retain(self.heap_mut(), k);
