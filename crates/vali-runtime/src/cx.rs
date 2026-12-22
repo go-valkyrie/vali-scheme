@@ -93,6 +93,15 @@ pub struct Cx<S: Strategy> {
     pub(crate) max_stack_words: usize,
     /// Whether Scheme code is running, which forbids re-entering it.
     pub(crate) running: bool,
+    /// The runs interrupted while an async bridge's future is polled
+    /// inline, under the lock, innermost last (ADR 0004 #10).
+    pub(crate) outer_runs: Vec<crate::task::OuterRun>,
+    /// The waker of the poll running the VM, for polling a bridge's
+    /// future inline: its address, valid while the poll runs, or 0.
+    pub(crate) poll_waker: usize,
+    /// An idle task kept for the nested runs of inline polls, so each does
+    /// not allocate a stack.
+    pub(crate) spare_task: Option<crate::task::Task>,
     /// Whether the run may pause at an async bridge: one a
     /// [`Call`](crate::Call) drives. Elsewhere, as in `Cx::call` or while
     /// expanding, an async bridge raises instead (ADR 0026 #17).
@@ -134,6 +143,16 @@ pub struct Cx<S: Strategy> {
     /// escapes to goes on from it (ADR 0004 #10). Several chains' may wait
     /// at once, each until its target is polled.
     pub(crate) escapes: Vec<crate::task::Escape>,
+    /// The frame that called the synchronous bridge running now, for a
+    /// call it blocks on to set its run aside (ADR 0004 #10).
+    pub(crate) bridge_frame: Option<crate::task::BridgeFrame>,
+    /// Whether a call the running synchronous bridge blocked on escaped to
+    /// a run it is nested in: the bridge's result is ignored, and the run
+    /// takes the escape.
+    pub(crate) bridge_escaped: bool,
+    /// The fuel other runs used while a blocked bridge had handed the
+    /// isolate over, which the poll that holds the lock does not charge.
+    pub(crate) handed_fuel: u64,
     /// The dynamic state a callback's run starts with, from `start_for`
     /// to its entry.
     pub(crate) inherited: Option<[crate::value::Value; 3]>,
@@ -291,11 +310,17 @@ impl<S: Strategy> Cx<S> {
             debug: crate::debug::Registered::new(),
             max_stack_words: crate::stack::MAX_STACK_WORDS,
             running: false,
+            outer_runs: Vec::new(),
+            poll_waker: 0,
+            spare_task: None,
             poisoned: None,
             panic: None,
             future_tasks: 0,
             callback_tasks: 0,
             escapes: Vec::new(),
+            bridge_frame: None,
+            bridge_escaped: false,
+            handed_fuel: 0,
             inherited: None,
             retrying: false,
             fuel_used: 0,
