@@ -204,6 +204,12 @@ pub(crate) const CONSTANT: &[&str] = &[
     "%exit",
     "%become-future-task!",
     "%check-continuation-task",
+    "%continuation-here?",
+    "%outer-continuation?",
+    "%escape-with",
+    "%base-winders",
+    "%catch-reachable?",
+    "%set-exit-handler!",
     // Fixnums and flonums fit a word.
     "fixnum?",
     "fx=?",

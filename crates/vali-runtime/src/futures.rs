@@ -206,7 +206,7 @@ impl Param for MaybeContext {
     const KIND: ParamKind = ParamKind::Context;
 
     unsafe fn take(cx: &mut dyn Context, _: &[Value], _: &mut usize) -> Result<Self, BadArg> {
-        Ok(MaybeContext(cx.call_context()))
+        Ok(MaybeContext(cx.unlinked_call_context()))
     }
 }
 
@@ -546,7 +546,7 @@ unsafe impl IntoScheme for Spawning {
         if let Spawning::Refused(code) = self {
             return code.into_scheme(cx);
         }
-        let slice = cx.call_context().map(|c| c.account.slice_fuel());
+        let slice = cx.unlinked_call_context().map(|c| c.account.slice_fuel());
         // With the slice off there is nothing to preempt for, nor to count.
         if slice.is_some_and(|slice| slice == u64::MAX || cx.preempt_within(slice)) {
             return 0.into_scheme(cx);
