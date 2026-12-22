@@ -93,6 +93,15 @@ pub struct Cx<S: Strategy> {
     pub(crate) max_stack_words: usize,
     /// Whether Scheme code is running, which forbids re-entering it.
     pub(crate) running: bool,
+    /// The runs interrupted while an async bridge's future is polled
+    /// inline, under the lock, innermost last (ADR 0004 #10).
+    pub(crate) outer_runs: Vec<crate::task::OuterRun>,
+    /// The waker of the poll running the VM, for polling a bridge's
+    /// future inline: its address, valid while the poll runs, or 0.
+    pub(crate) poll_waker: usize,
+    /// An idle task kept for the nested runs of inline polls, so each does
+    /// not allocate a stack.
+    pub(crate) spare_task: Option<crate::task::Task>,
     /// Whether the run may pause at an async bridge: one a
     /// [`Call`](crate::Call) drives. Elsewhere, as in `Cx::call` or while
     /// expanding, an async bridge raises instead (ADR 0026 #17).
@@ -130,6 +139,24 @@ pub struct Cx<S: Strategy> {
     /// How many callbacks' runs have started, for their tasks' ids, which
     /// `CALLBACK_TASK` marks.
     pub(crate) callback_tasks: u64,
+    /// The frame that called the synchronous bridge running now, for a
+    /// call it blocks on to set its run aside (ADR 0004 #10).
+    pub(crate) bridge_frame: Option<crate::task::BridgeFrame>,
+    /// Whether a call the running synchronous bridge blocked on escaped to
+    /// a run it is nested in: the bridge's result is ignored, and the run
+    /// takes the escape.
+    pub(crate) bridge_escaped: bool,
+    /// The fuel counter as far as the running poll has charged its call's
+    /// account: a run set aside for a nested one charges what it ran
+    /// first, and goes on from the counter as it is taken back, so each
+    /// run charges its own, and a deadline counts what nested runs spent
+    /// (ADR 0026 #9).
+    pub(crate) charged: u64,
+    /// Where the running poll's slice ends, a value of the fuel counter.
+    pub(crate) slice_end: Option<u64>,
+    /// How many bridges' futures are being polled inline, one inside
+    /// another: each holds its run's VM frames on the native stack.
+    pub(crate) inline_depth: u32,
     /// The dynamic state a callback's run starts with, from `start_for`
     /// to its entry.
     pub(crate) inherited: Option<[crate::value::Value; 3]>,
@@ -290,10 +317,18 @@ impl<S: Strategy> Cx<S> {
             debug: crate::debug::Registered::new(),
             max_stack_words: crate::stack::MAX_STACK_WORDS,
             running: false,
+            outer_runs: Vec::new(),
+            poll_waker: 0,
+            spare_task: None,
             poisoned: None,
             panic: None,
             future_tasks: 0,
             callback_tasks: 0,
+            bridge_frame: None,
+            bridge_escaped: false,
+            charged: 0,
+            slice_end: None,
+            inline_depth: 0,
             inherited: None,
             escaped: None,
             retrying: false,

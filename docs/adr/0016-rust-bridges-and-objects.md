@@ -33,7 +33,7 @@ What makes an embedding API pleasant, judging by mlua, pyo3, rquickjs and wasmti
 
 ### How aliasing is ruled out
 
-A bridge taking `&mut T` must not see the same object through another reference. Without threads (ADR 0008), and with no Rust code waiting synchronously on Scheme (ADR 0004 #10), two cases remain: one call passing the same object for a `&mut` parameter and another parameter, as `(copy-port! p p)` could; and host code in `Cx::with` borrowing the same object twice. Async bridges cannot conflict, since their futures are `'static` and hold no borrow across an `await`.
+A bridge taking `&mut T` must not see the same object through another reference. Without threads (ADR 0008), three cases remain: one call passing the same object for a `&mut` parameter and another parameter, as `(copy-port! p p)` could; host code in `Cx::with` borrowing the same object twice; and a synchronous bridge blocked on a callback (ADR 0004 #10) that reaches the object it borrows. Async bridges cannot conflict, since their futures are `'static` and hold no borrow across an `await`.
 
 - **A borrow flag per table entry**, set as arguments convert and cleared when the call ends, by a guard, on return, error and panic alike. A conflict raises a Scheme condition. A load and a store per object argument. This is what pyo3, mlua and wasmtime do.
 - **A per-call alias check**, comparing a call's object arguments. No per-object state, but it sees only one call's arguments, so host borrows need a check of their own.

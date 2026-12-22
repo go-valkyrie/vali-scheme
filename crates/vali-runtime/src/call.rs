@@ -68,6 +68,17 @@ pub(crate) trait Drive: Send + Sync {
         task: &mut Context<'_>,
         finish: Finish<'_>,
     ) -> Poll<Result<(), Stop>>;
+    /// Drives a call to its end from a synchronous bridge running on this
+    /// thread, under the isolate's lock: `poll` polls it, and is `true`
+    /// once it is done. The first poll runs inline; if the call waits,
+    /// `wait` runs the rest with the isolate handed over, or is `false` if
+    /// the thread cannot block (ADR 0004 #10).
+    fn block(
+        &self,
+        account: &Account,
+        wait: &mut dyn FnMut(&mut dyn FnMut()) -> bool,
+        poll: &mut dyn FnMut(&mut Context<'_>) -> bool,
+    ) -> Result<(), Error>;
 }
 
 /// How a poll of a run that did not return ended.
@@ -201,6 +212,25 @@ impl Account {
                 .iter()
                 .any(|e| Arc::ptr_eq(&e.target, run) && e.call == call)
         }
+    }
+
+    /// Whether a callback in the chain escaped to the run whose pause `run`
+    /// flags, or to one of `outer`, the runs that one is nested in, from
+    /// the bridge call it waits on.
+    pub(crate) fn escapes_within(
+        &self,
+        run: Option<&Arc<crate::task::Closed>>,
+        outer: &Option<Arc<crate::task::Outer>>,
+    ) -> bool {
+        if self.escape_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.escapes().iter().any(|e| {
+            e.call == e.target.calls()
+                && (run.is_some_and(|run| Arc::ptr_eq(&e.target, run))
+                    || std::iter::successors(outer.as_deref(), |o| o.next.as_deref())
+                        .any(|o| Arc::ptr_eq(&e.target, &o.run)))
+        })
     }
 
     /// Takes the first escape to the run whose pause `run` flags from the
@@ -389,6 +419,26 @@ impl Account {
     }
 
     /// Notes that the root call's poll has returned.
+    /// Starts the root call's poll budget over, for a poll of a bridge's
+    /// callback that blocks the thread the root's poll runs on, which
+    /// cannot yield (ADR 0004 #10).
+    pub(crate) fn restart_poll(&self) {
+        self.poll_start.store(self.used(), Ordering::Relaxed);
+    }
+
+    /// The waker of the root call's poll, if it has been polled.
+    pub(crate) fn root_waker(&self) -> Option<Waker> {
+        self.root.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Makes `waker` the root call's, returning the one it had.
+    pub(crate) fn swap_root(&self, waker: Option<Waker>) -> Option<Waker> {
+        std::mem::replace(
+            &mut *self.root.lock().unwrap_or_else(|e| e.into_inner()),
+            waker,
+        )
+    }
+
     pub(crate) fn end_poll(&self) {
         self.polling.store(0, Ordering::Release);
     }
@@ -889,6 +939,44 @@ impl<R: Runtime, T> Call<R, T> {
             owns,
             runtime: PhantomData,
         }
+    }
+
+    /// Runs the call to its end from a synchronous bridge of the same
+    /// isolate, and gives its result: how Rust code that cannot be a future,
+    /// a sort's comparator say, calls back into Scheme (ADR 0004 #10). The
+    /// call runs inline, as a nested run, with no pause. If it waits, the
+    /// thread blocks until it is done, through the runtime's
+    /// [`Runtime::block_in_place`], and hands the isolate over meanwhile, so
+    /// other calls go on: Rust values the bridge took from the heap, as
+    /// opposed to handles, are not to be used after. Bridges blocked on
+    /// different threads go on in the reverse of the order they blocked in:
+    /// one whose call is done waits for those that blocked after it to
+    /// return, so a call must not wait for the run of a bridge that blocked
+    /// before its own. It fails if called
+    /// anywhere but a synchronous bridge of the call's isolate, if the call
+    /// waits where the thread cannot block, or if it runs out of fuel, which
+    /// it cannot wait for. A call that escapes to the run that called the
+    /// bridge, or one further out, fails with an error the bridge returns,
+    /// and the run goes on from the escape whatever the bridge returns.
+    pub fn block(mut self) -> Result<T, Error> {
+        let account = Arc::clone(&self.run.account);
+        let drive = Arc::clone(&self.drive);
+        let mut out = None;
+        let mut poll = |task: &mut Context<'_>| match Pin::new(&mut self).poll(task) {
+            Poll::Pending => false,
+            Poll::Ready(result) => {
+                out = Some(result.map_err(|stopped| match stopped {
+                    Stopped::Failed(e) => e,
+                    Stopped::OutOfFuel(call) => Error::OutOfFuel {
+                        used: call.fuel_used().unwrap_or(0),
+                    },
+                }));
+                true
+            }
+        };
+        let mut wait = |f: &mut dyn FnMut()| R::block_in_place(f);
+        drive.block(&account, &mut wait, &mut poll)?;
+        out.expect("a finished call has a result")
     }
 
     /// The fuel the call has used so far, in all its polls; `None` in an

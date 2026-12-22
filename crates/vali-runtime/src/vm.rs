@@ -39,6 +39,10 @@ use vali_num::Integer;
 /// it leaves the VM.
 pub(crate) const ENTRY: u64 = u64::MAX;
 
+/// How many bridges' futures are polled inline, one inside another, before
+/// a run pauses at its bridge instead (ADR 0004 #10).
+const MAX_INLINE_DEPTH: u32 = 16;
+
 /// Set in a frame's position word when the frame is the first in its
 /// segment, so returning from it drops back to the previous segment.
 pub(crate) const BOUNDARY: u64 = 1 << 63;
@@ -571,8 +575,11 @@ impl<S: Strategy> Cx<S> {
         library: bool,
     ) -> Result<usize, Error> {
         // Nothing runs code of a retired instance here: it was running
-        // frames or holding closures only until it was freed.
-        self.instances.empty_graveyard();
+        // frames or holding closures only until it was freed. A run
+        // interrupted by an inline poll may still be in its frames.
+        if self.outer_runs.is_empty() {
+            self.instances.empty_graveyard();
+        }
         // A lazy module's other functions are checked as they are converted.
         let valid = if converter.is_some() {
             validate_lazy(&module)
@@ -1504,6 +1511,35 @@ impl<S: Strategy> Cx<S> {
     /// Sets where the next runs pause besides the isolate's cap, as a value
     /// of the fuel counter, or `None`: a call's limit or the end of its poll
     /// budget (ADR 0026 #12). An unmetered isolate counts while one is set.
+    /// Charges the running poll's account what it has run since it last
+    /// charged.
+    pub(crate) fn charge(&mut self) {
+        let counter = self.fuel_counter();
+        if let Some(account) = &self.account {
+            account.spend(counter - self.charged);
+        }
+        self.charged = counter;
+    }
+
+    /// The run's deadline under `account`, from the fuel counter now: the
+    /// soonest of the call's limit, what is left of the root call's poll
+    /// budget, and the end of the slice; the isolate's cap is the VM's own
+    /// (ADR 0026 #12, ADR 0027 #5).
+    pub(crate) fn deadline_for(&self, account: &crate::call::Account) -> Option<u64> {
+        let base = self.fuel_counter();
+        let options = account.options();
+        let limit = options
+            .fuel
+            .map(|fuel| base.saturating_add(fuel.saturating_sub(account.used())));
+        let budget = options.poll_budget.map(|budget| {
+            let left = account
+                .poll_left(budget, crate::isolate::thread_token())
+                .unwrap_or(budget);
+            base.saturating_add(left)
+        });
+        [limit, budget, self.slice_end].into_iter().flatten().min()
+    }
+
     pub(crate) fn set_run_deadline(&mut self, deadline: Option<u64>) {
         self.run_deadline = deadline.unwrap_or(u64::MAX);
         self.fuel_limit = self.fuel_cap.min(self.run_deadline);
@@ -1629,7 +1665,7 @@ impl<S: Strategy> Cx<S> {
         }
         // No frame of any task is live now, so no register points into a
         // module freed while one was.
-        if self.parked.is_empty() {
+        if self.parked.is_empty() && self.outer_runs.is_empty() {
             self.instances.empty_graveyard();
         }
     }
@@ -2385,19 +2421,42 @@ impl<S: Strategy> Cx<S> {
         // `Call` driving the run to unwind with.
         let called = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match code.kind() {
             Kind::Native(f) => f(self, args),
-            Kind::Bridge(f) => f.invoke(self, args),
+            Kind::Bridge(f) => {
+                // A call the bridge blocks on sets this run aside, its frame
+                // scanned as a paused run's is (ADR 0004 #10).
+                self.bridge_frame = Some(crate::task::BridgeFrame {
+                    fp,
+                    scan: Self::caller_scan(first, argc, from_host),
+                });
+                let result = f.invoke(self, args);
+                self.bridge_frame = None;
+                result
+            }
             _ => unreachable!("only Rust procedures are called here"),
         }));
         let result = called.unwrap_or_else(|panic| Err(self.poison(&code.name, panic)));
+        if self.bridge_escaped {
+            // A call the bridge blocked on escaped to a run this one is in:
+            // whatever the bridge returned, the run takes the escape.
+            std::hint::cold_path();
+            self.bridge_escaped = false;
+            self.task.tail_call = None;
+            return Err(Error::Escaped);
+        }
         if result.is_err() {
             self.task.tail_call = None;
         }
         let result = if self.deferred.is_some() {
-            self.deferred_answer(code, result)
+            self.deferred_answer(code, result, fp, first, argc, from_host)
         } else {
             result
         };
-        if self.task.linked_call && self.awaiting.is_none() {
+        // A callback that escaped to this run waits for the run to take
+        // the escape, which ends the call then.
+        if self.task.linked_call
+            && self.awaiting.is_none()
+            && !matches!(result, Err(Error::Escaped))
+        {
             // A bridge that made a callback's context returned: its
             // callbacks can no longer escape to this run (ADR 0004 #10).
             std::hint::cold_path();
@@ -2425,6 +2484,10 @@ impl<S: Strategy> Cx<S> {
         &mut self,
         code: &Code<S>,
         result: Result<Value, Error>,
+        fp: *mut u64,
+        first: usize,
+        argc: usize,
+        from_host: bool,
     ) -> Result<Value, Error> {
         let future = self.deferred.take().expect("checked");
         let twice = std::mem::take(&mut self.deferred_twice);
@@ -2446,12 +2509,159 @@ impl<S: Strategy> Cx<S> {
                 code.name
             )));
         }
+        // Polled once inline first: a future that is ready at once, a
+        // callback that does not wait say, answers as a synchronous bridge
+        // would, with no pause (ADR 0004 #10).
+        let mut future = future;
+        let mut polled = false;
+        // Each inline poll holds the run's VM frames on the native stack:
+        // past a few, the run pauses instead, so recursion through a bridge
+        // costs what it did before, until its fuel runs out.
+        if self.poll_waker != 0 && self.inline_depth < MAX_INLINE_DEPTH {
+            // SAFETY: the poll running the VM set it, and outlives this.
+            let waker = unsafe { &*(self.poll_waker as *const std::task::Waker) };
+            polled = true;
+            let scan = Self::caller_scan(first, argc, from_host);
+            match self.poll_inline(fp, scan, &mut future, waker) {
+                // A callback the future polled escaped to this run, and the
+                // future finished anyway: the run goes on from the escape.
+                // One still pending is dropped once the run pauses, outside
+                // the lock (ADR 0004 #10).
+                Ok(std::task::Poll::Ready(_)) if self.escape_waits() => {
+                    std::hint::cold_path();
+                    return Err(Error::Escaped);
+                }
+                Ok(std::task::Poll::Ready(answer)) => {
+                    let converted =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(self)));
+                    return match converted {
+                        Ok(result) => result.map_err(|e| crate::bridge::named(&code.name, e)),
+                        Err(panic) => Err(self.poison(&code.name, panic)),
+                    };
+                }
+                Ok(std::task::Poll::Pending) => {}
+                Err(panic) => return Err(self.poison(&code.name, panic)),
+            }
+        }
         self.awaiting = Some(crate::task::Awaiting {
             future: Some(future),
             bridge: code.name.clone(),
             answer: None,
+            polled,
         });
         Ok(value)
+    }
+
+    /// Polls an async bridge's future once, under the lock, with the run
+    /// that called the bridge set aside, as a pause would set it, so a
+    /// callback the future polls runs as a nested run on a task of its own
+    /// (ADR 0004 #10). `fp` is the frame that called the bridge, which a
+    /// collection meanwhile scans as `scan` says.
+    #[cold]
+    #[inline(never)]
+    fn poll_inline(
+        &mut self,
+        fp: *mut u64,
+        scan: Option<Option<usize>>,
+        future: &mut crate::task::Deferred,
+        waker: &std::task::Waker,
+    ) -> std::thread::Result<std::task::Poll<crate::task::Deliver>> {
+        let Some(shared) = self
+            .drive
+            .as_ref()
+            .map(|d| d.as_ptr() as *const () as usize)
+        else {
+            return Ok(std::task::Poll::Pending);
+        };
+        let saved = self.set_aside(crate::task::BridgeFrame { fp, scan });
+        // The nested runs reach the context through a pointer from this
+        // frame's borrow, the innermost, untouched until they are done.
+        let lent = self as *mut Self as *mut ();
+        self.inline_depth += 1;
+        let polled = crate::isolate::inline(shared, lent, || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                future
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(waker))
+            }))
+        });
+        self.take_back(saved, 0);
+        self.inline_depth -= 1;
+        polled
+    }
+
+    /// What of the frame `fp` that called a Rust procedure a collection
+    /// scans while its run is set aside: nothing of the entry frame, the
+    /// arguments of a tail call, which replaced the caller's frame, and
+    /// the whole frame of a bytecode function otherwise.
+    fn caller_scan(first: usize, argc: usize, from_host: bool) -> Option<Option<usize>> {
+        if from_host {
+            None
+        } else if first == 1 {
+            Some(Some(1 + argc))
+        } else {
+            Some(None)
+        }
+    }
+
+    /// Sets the running run aside, as a pause would, for a nested run on a
+    /// task of its own (ADR 0004 #10): its task out of the way, its frame
+    /// `at` scanned by collections, and what it keeps in the isolate given
+    /// back, for `take_back`.
+    pub(crate) fn set_aside(&mut self, at: crate::task::BridgeFrame) -> SetAside {
+        self.charge();
+        let idle = self.spare_task.take().unwrap_or_else(Task::new);
+        let task = std::mem::replace(&mut self.task, idle);
+        self.parked_stack_words += task.stack_words;
+        self.outer_runs.push(crate::task::OuterRun {
+            task,
+            fp: at.fp,
+            scan: at.scan,
+        });
+        SetAside {
+            fp: at.fp,
+            running: std::mem::replace(&mut self.running, false),
+            awaitable: self.awaitable,
+            retrying: std::mem::take(&mut self.retrying),
+            run_deadline: self.run_deadline,
+            slice_end: self.slice_end,
+            delivered: self.delivered.take(),
+            account: self.account.clone(),
+        }
+    }
+
+    /// Goes back to a run `set_aside` set aside. `handed` is the fuel
+    /// other runs used meanwhile, while a blocked bridge had handed the
+    /// isolate over, which they charged their own calls: the run's slice
+    /// moves past it. The nested runs charged theirs, which the run's
+    /// deadline counts if they charged its call (ADR 0026 #9).
+    pub(crate) fn take_back(&mut self, saved: SetAside, handed: u64) {
+        self.running = saved.running;
+        self.awaitable = saved.awaitable;
+        self.retrying = saved.retrying;
+        self.delivered = saved.delivered;
+        self.account = saved.account;
+        self.charged = self.fuel_counter();
+        self.slice_end = saved.slice_end.map(|end| end.saturating_add(handed));
+        match self.account.clone() {
+            Some(account) => self.set_run_deadline(self.deadline_for(&account)),
+            None => {
+                let deadline = saved.run_deadline.saturating_add(handed);
+                self.run_deadline = deadline;
+                self.fuel_limit = self.fuel_cap.min(deadline);
+            }
+        }
+        // Not always the last: another thread's may be set aside after it
+        // while the isolate was handed over.
+        let at = self
+            .outer_runs
+            .iter()
+            .rposition(|outer| outer.fp == saved.fp)
+            .expect("a run set aside");
+        let outer = self.outer_runs.remove(at);
+        self.parked_stack_words -= outer.task.stack_words;
+        let idle = std::mem::replace(&mut self.task, outer.task);
+        self.spare_task = Some(idle);
     }
 
     /// Poisons the isolate with `panic`, which the procedure `name` raised,
@@ -3205,6 +3415,26 @@ impl<S: Strategy> Cx<S> {
                                     argc,
                                     from_host,
                                 );
+                                if matches!(called, Err(Error::Escaped)) && self.escape_waits() {
+                                    // A callback the bridge ran inline or
+                                    // blocked on escaped to this run: it goes
+                                    // on from the escape in place of the
+                                    // bridge call (ADR 0004 #10). The
+                                    // arguments are dead.
+                                    std::hint::cold_path();
+                                    self.release_slots(fp, base + 4, base + 4 + argc);
+                                    next = if from_host {
+                                        Next::Escape(Delivery::Entry)
+                                    } else {
+                                        frame_slots = frame_slots.max(base + 4);
+                                        pc = (resume & !CATCH) as usize;
+                                        Next::Escape(Delivery::Slot {
+                                            base,
+                                            catch: resume & CATCH != 0,
+                                        })
+                                    };
+                                    continue;
+                                }
                                 let Some(result) = attempt!(called) else {
                                     // It costs more fuel than is left: pause
                                     // before it, to make it as the run
@@ -3488,6 +3718,15 @@ impl<S: Strategy> Cx<S> {
                                     self.debug_at(fp, pc);
                                 }
                                 let called = self.call_native::<COUNTS>(callee, fp, 1, argc, false);
+                                if matches!(called, Err(Error::Escaped)) && self.escape_waits() {
+                                    // As above, the bridge call this
+                                    // frame's return.
+                                    std::hint::cold_path();
+                                    self.release_slots(fp, 1, 1 + argc);
+                                    frame_slots = 1;
+                                    next = Next::Escape(Delivery::Return);
+                                    continue;
+                                }
                                 let Some(result) = attempt!(called) else {
                                     // As above: this frame, the procedure in
                                     // slot 0, makes the call as it resumes.
@@ -4294,4 +4533,17 @@ pub enum Exported {
     Primitive(Box<str>),
     /// A macro or a core form.
     Syntax,
+}
+
+/// What a run set aside for a nested one keeps in the isolate, which the
+/// nested run changes (`Cx::set_aside`).
+pub(crate) struct SetAside {
+    fp: *mut u64,
+    running: bool,
+    awaitable: bool,
+    retrying: bool,
+    run_deadline: u64,
+    slice_end: Option<u64>,
+    delivered: Option<Result<Value, Error>>,
+    account: Option<std::sync::Arc<crate::call::Account>>,
 }
