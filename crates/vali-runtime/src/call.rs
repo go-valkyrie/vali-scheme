@@ -94,7 +94,13 @@ pub(crate) enum Step {
         args: CallArgs,
         /// The task of the call it works for (`Task::works_for`).
         task: u64,
+        /// For a callback, what it takes from the run whose bridge made it
+        /// (ADR 0004 #10).
+        link: Option<Arc<crate::task::Link>>,
     },
+    /// Nothing more: the run escaped to a run it is nested in, which drops
+    /// this call with the bridge that made it.
+    Escaped,
     Resume(Paused),
     /// Fail at the first poll: a call that could not be made.
     Fail(Error),
@@ -152,9 +158,64 @@ pub(crate) struct Account {
     ready: Mutex<VecDeque<u64>>,
     /// The number the next task spawned gets.
     next_task: AtomicU64,
+    /// The escapes callbacks in the chain ended with, each until the run
+    /// it escapes to goes on from it (ADR 0004 #10), and how many there
+    /// are, which a run's resumption checks without the lock. Dropped with
+    /// the account, so with the call.
+    escapes: Mutex<Vec<crate::task::Escape>>,
+    escape_count: AtomicUsize,
 }
 
 impl Account {
+    fn escapes(&self) -> MutexGuard<'_, Vec<crate::task::Escape>> {
+        self.escapes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Keeps `escape` for its target, and wakes the poll waiting on that
+    /// run's bridge, however the callback was driven. Escapes to runs
+    /// dropped since go.
+    pub(crate) fn leave_escape(&self, escape: crate::task::Escape) {
+        let target = Arc::clone(&escape.target);
+        let stale = {
+            let mut escapes = self.escapes();
+            let stale: Vec<_> = escapes
+                .extract_if(.., |e| e.target.load(Ordering::Acquire))
+                .collect();
+            escapes.push(escape);
+            self.escape_count.store(escapes.len(), Ordering::Release);
+            stale
+        };
+        drop(stale);
+        target.wake_poller();
+    }
+
+    /// Whether a callback in the chain escaped to the run whose pause
+    /// `run` flags.
+    pub(crate) fn escapes_to(&self, run: &Arc<crate::task::Closed>) -> bool {
+        self.escape_count.load(Ordering::Acquire) > 0
+            && self.escapes().iter().any(|e| Arc::ptr_eq(&e.target, run))
+    }
+
+    /// Takes the first escape to the run whose pause `run` flags, and
+    /// drops the others to it: the run goes on from one.
+    pub(crate) fn take_escape(
+        &self,
+        run: &Arc<crate::task::Closed>,
+    ) -> Option<crate::task::Escape> {
+        if self.escape_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut taken = {
+            let mut escapes = self.escapes();
+            let taken: Vec<_> = escapes
+                .extract_if(.., |e| Arc::ptr_eq(&e.target, run))
+                .collect();
+            self.escape_count.store(escapes.len(), Ordering::Release);
+            taken
+        };
+        (!taken.is_empty()).then(|| taken.swap_remove(0))
+    }
+
     fn new(options: CallOptions) -> Arc<Account> {
         let account = Arc::new(Account {
             used: AtomicU64::new(0),
@@ -174,6 +235,8 @@ impl Account {
             spawned: Mutex::new(BTreeMap::new()),
             ready: Mutex::new(VecDeque::new()),
             next_task: AtomicU64::new(0),
+            escapes: Mutex::new(Vec::new()),
+            escape_count: AtomicUsize::new(0),
         });
         account.set_options(options);
         account
@@ -246,6 +309,9 @@ impl Account {
         if !self.closed.swap(true, Ordering::AcqRel) {
             self.feed();
         }
+        let escapes = std::mem::take(&mut *self.escapes());
+        self.escape_count.store(0, Ordering::Release);
+        drop(escapes);
         let spawned = std::mem::take(&mut *self.spawned());
         self.count_tasks(-(spawned.len() as isize));
         for task in spawned.into_values() {
@@ -418,6 +484,11 @@ impl CallState {
         self.step.get_mut().as_mut()
     }
 
+    /// Marks the call as escaped: its run ended in an escape.
+    pub(crate) fn escaped(&mut self) {
+        *self.step.get_mut() = Some(Step::Escaped);
+    }
+
     /// Keeps the paused run for the next poll.
     pub(crate) fn park(&mut self, paused: Paused) {
         *self.step.get_mut() = Some(Step::Resume(paused));
@@ -439,6 +510,8 @@ pub struct CallContext {
     /// The task the bridge runs in, which calls made in its context work
     /// for (`Task::works_for`).
     pub(crate) task: u64,
+    /// What a callback made in this context takes from the bridge's run.
+    pub(crate) link: Option<Arc<crate::task::Link>>,
 }
 
 impl fmt::Debug for CallContext {
@@ -602,6 +675,7 @@ impl<R: Runtime> Callable<R> {
                 procedure: self.procedure.clone(),
                 args,
                 task: 0,
+                link: None,
             })),
             account: Account::new(options),
             nested: false,
@@ -620,6 +694,7 @@ impl<R: Runtime> Callable<R> {
                 procedure: self.procedure.clone(),
                 args,
                 task: context.task,
+                link: context.link.clone(),
             }
         } else {
             Step::Fail(Error::scheme(

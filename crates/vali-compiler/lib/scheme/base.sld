@@ -326,8 +326,15 @@
                                (there (vector-ref c 4)))
                            (clauses obj
                                     (lambda ()
-                                      (%restore! there)
-                                      (%continue k (lambda () (raise-continuable obj)))))))
+                                      ;; Raised in a callback that has
+                                      ;; ended (ADR 0004 #10): its handler's
+                                      ;; continuation went with it, so the
+                                      ;; raise goes on from here.
+                                      (if (%continuation-here? k)
+                                          (begin
+                                            (%restore! there)
+                                            (%continue k (lambda () (raise-continuable obj))))
+                                          (raise-continuable obj))))))
                         ;; Bound for an outer guard.
                         (else (%raise c)))))))
           (%set-handlers! (vector-ref state 1))

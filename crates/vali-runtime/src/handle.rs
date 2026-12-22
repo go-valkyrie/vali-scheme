@@ -72,6 +72,11 @@ pub enum Error {
     /// runs after it, not even `dynamic-wind` cleanup. The text names the
     /// primitive and what it said (ADR 0016 #9).
     Poisoned(String),
+    /// A callback's run escaped to a run it is nested in, which goes on
+    /// from there (ADR 0004 #10). Internal: the call that made the
+    /// callback never completes with it.
+    #[doc(hidden)]
+    Escaped,
     /// Scheme code raised an error. Until Scheme has conditions, errors
     /// unwind to the host with a backtrace.
     Scheme(Box<SchemeError>),
@@ -270,7 +275,8 @@ impl Error {
             | Error::Reentered
             | Error::NotMetered
             | Error::CallClosed
-            | Error::Poisoned(_) => false,
+            | Error::Poisoned(_)
+            | Error::Escaped => false,
             _ => true,
         }
     }
@@ -303,6 +309,7 @@ impl fmt::Display for Error {
                 "the isolate does not count fuel: make it with HeapConfig::metered to limit it",
             ),
             Error::Poisoned(what) => write!(f, "the isolate is poisoned: {what}"),
+            Error::Escaped => f.write_str("the callback escaped to a run it is nested in"),
             Error::Compile(diagnostic) => diagnostic.fmt(f),
             Error::Scheme(e) => {
                 f.write_str(&e.message)?;

@@ -7,6 +7,7 @@ mod async_bridges;
 mod async_eval;
 mod bridges;
 mod cache;
+mod callback_chain;
 mod calls;
 mod compile;
 mod costs;

@@ -1,0 +1,506 @@
+//! Callbacks in their call's continuation (ADR 0004 #10): a callback an
+//! async bridge makes with `call_in` runs in the dynamic state its bridge
+//! was called in, and escapes to the run it is nested in, by continuation
+//! or by raise, dropping the bridges in between.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
+
+use vali_compiler::{Identity, LibraryName, LoadError, Loader, Source, compile_program};
+use vali_runtime::bridge::Answer;
+use vali_runtime::{
+    CallContext, CallOptions, Callable, DeferredHeadered, DeferredSideCounts, Error, HeapConfig,
+    Isolate, NativeLibrary, NoCollection, PreciseHeadered, PreciseSideCounts, Strategy,
+};
+
+/// A future that is pending once, waking itself, then ready.
+async fn yield_once() {
+    let mut yielded = false;
+    std::future::poll_fn(|task| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            task.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+thread_local! {
+    /// How many bridges' futures were dropped before they finished, on
+    /// this thread, which drives the test's calls: tests run side by side.
+    static DROPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts a drop in `DROPPED` unless the future finished.
+struct Unfinished(bool);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if !self.0 {
+            DROPPED.set(DROPPED.get() + 1);
+        }
+    }
+}
+
+fn library() -> NativeLibrary {
+    NativeLibrary::new(&["test", "chain"])
+        .function("call-later", |f: Callable, context: CallContext| {
+            Answer::later(async move {
+                let mut unfinished = Unfinished(false);
+                yield_once().await;
+                let result = f.call_in(&context, []).await.map_err(Error::from);
+                yield_once().await;
+                unfinished.0 = true;
+                result
+            })
+        })
+        .function("tick", || {
+            Answer::later(async {
+                yield_once().await;
+                Ok::<_, Error>("tick".to_owned())
+            })
+        })
+        // Polls its callback once, and returns whatever it did, as a race
+        // with a timeout can.
+        .function("race", |f: Callable, context: CallContext| {
+            Answer::later(async move {
+                let mut call = std::pin::pin!(f.call_in(&context, []));
+                std::future::poll_fn(|task| {
+                    let _ = call.as_mut().poll(task);
+                    Poll::Ready(())
+                })
+                .await;
+                "raced".to_owned()
+            })
+        })
+        // Polls two callbacks together, as a join does.
+        .function("both", |f: Callable, g: Callable, context: CallContext| {
+            Answer::later(async move {
+                let mut first = std::pin::pin!(f.call_in(&context, []));
+                let mut second = std::pin::pin!(g.call_in(&context, []));
+                let (mut a, mut b) = (false, false);
+                std::future::poll_fn(|task| {
+                    a = a || first.as_mut().poll(task).is_ready();
+                    b = b || second.as_mut().poll(task).is_ready();
+                    if a && b {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+                "both".to_owned()
+            })
+        })
+        // Drives its callback on a thread of its own, and waits for it
+        // through a waker, as a bridge that spawns it on an executor does.
+        .function("on-thread", |f: Callable, context: CallContext| {
+            Answer::later(async move {
+                let slot = Arc::new(Mutex::new((None::<String>, None::<Waker>)));
+                let theirs = Arc::clone(&slot);
+                std::thread::spawn(move || {
+                    let thread = Arc::new(Unpark(std::thread::current()));
+                    let waker = Waker::from(thread);
+                    let mut task = Context::from_waker(&waker);
+                    let mut call = std::pin::pin!(f.call_in(&context, []));
+                    let result = loop {
+                        if let Poll::Ready(result) = call.as_mut().poll(&mut task) {
+                            break result;
+                        }
+                        // The bridge was dropped: the callback escaped.
+                        if Arc::strong_count(&theirs) == 1 {
+                            return;
+                        }
+                        std::thread::park_timeout(std::time::Duration::from_millis(10));
+                    };
+                    let written = match result {
+                        Ok(_) => "returned".to_owned(),
+                        Err(e) => format!("failed: {}", Error::from(e)),
+                    };
+                    let mut slot = theirs.lock().unwrap();
+                    slot.0 = Some(written);
+                    if let Some(waker) = slot.1.take() {
+                        waker.wake();
+                    }
+                });
+                std::future::poll_fn(|task| {
+                    let mut slot = slot.lock().unwrap();
+                    match slot.0.take() {
+                        Some(written) => Poll::Ready(written),
+                        None => {
+                            slot.1 = Some(task.waker().clone());
+                            Poll::Pending
+                        }
+                    }
+                })
+                .await
+            })
+        })
+        .function("call-catching", |f: Callable, context: CallContext| {
+            Answer::later(async move {
+                match f.call_in(&context, []).await {
+                    Ok(_) => "returned".to_owned(),
+                    Err(e) => format!("failed: {}", Error::from(e)),
+                }
+            })
+        })
+}
+
+/// Wakes a thread parked for its call.
+struct Unpark(std::thread::Thread);
+
+impl Wake for Unpark {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+struct Chain;
+
+impl Loader for Chain {
+    async fn load(
+        &self,
+        name: &LibraryName,
+        _importer: Option<&Identity>,
+    ) -> Result<Option<Source>, LoadError> {
+        Ok((name.to_string() == "(test chain)")
+            .then(|| Source::native(Identity::new("native:test/chain"), Arc::new(library()))))
+    }
+}
+
+const PROGRAM: &str = r#"(import (scheme base) (vali async) (test chain))
+(define p (make-parameter 1))
+(define (inherits-parameter) (parameterize ((p 2)) (call-later (lambda () (p)))))
+(define (inherits-handler)
+  (with-exception-handler
+    (lambda (e) 10)
+    (lambda () (+ 1 (call-later (lambda () (raise-continuable 'x)))))))
+(define (escapes)
+  (let ((n 0))
+    (let ((r (call/cc (lambda (k) (call-later (lambda () (k 'out)))))))
+      (set! n (+ n 1))
+      (list r n))))
+(define (escapes-deep)
+  (call/cc (lambda (k) (call-later (lambda () (call-later (lambda () (k 'deep))))))))
+(define (unwinds)
+  (let ((log '()))
+    (define (note x) (set! log (cons x log)))
+    (call/cc
+      (lambda (k)
+        (dynamic-wind
+          (lambda () (note 'in))
+          (lambda ()
+            (call-later
+              (lambda ()
+                (dynamic-wind
+                  (lambda () (note 'cb-in))
+                  (lambda () (k 0))
+                  (lambda () (note 'cb-out))))))
+          (lambda () (note 'out)))))
+    (reverse log)))
+(define (guarded-raise)
+  (guard (e ((symbol? e) (list 'caught e))) (call-later (lambda () (raise 'boom)))))
+(define (guarded-error)
+  (guard (e ((error-object? e) (error-object-message e)))
+    (call-later (lambda () (error "bad")))))
+(define (guarded-deep)
+  (guard (e (#t (list 'caught e)))
+    (call-later (lambda () (call-later (lambda () (raise 'deep)))))))
+(define (guard-in-callback)
+  (call-later (lambda () (guard (e (#t (list 'inner e))) (raise 'x)))))
+(define (uncaught) (call-catching (lambda () (raise 'nobody))))
+(define (uncaught-error) (call-catching (lambda () (car '()))))
+(define saved #f)
+(define (save) (call-later (lambda () (call/cc (lambda (k) (set! saved k) 1)))))
+(define (reenter) (saved 2))
+(define (plain) (call-later (lambda () 7)))
+(define (guard-no-match)
+  (list 'rest
+    (with-exception-handler
+      (lambda (e) 10)
+      (lambda ()
+        (guard (e ((string? e) e))
+          (+ 1 (call-later (lambda () (raise-continuable 'boom)))))))))
+(define (guard-nested-no-match)
+  (guard (o (#t (list 'outer o)))
+    (guard (e ((string? e) e))
+      (call-later (lambda () (raise 'boom))))))
+(define (escape-and-finish)
+  (let ((n 0))
+    (let* ((r (call/cc (lambda (k) (race (lambda () (k 'escaped))))))
+           (t (begin (set! n (+ n 1)) (tick)))
+           (u (tick)))
+      (list r t u n))))
+(define (two-escapes)
+  (let ((log '()))
+    (let* ((r (call/cc
+                (lambda (k) (both (lambda () (k 'first)) (lambda () (k 'second))))))
+           (t (begin (set! log (cons r log)) (tick))))
+      (list r t (reverse log)))))
+(define (two-raises)
+  (let* ((r (guard (e (#t (list 'caught e)))
+              (both (lambda () (raise 'a)) (lambda () (raise 'b)))))
+         (t (tick)))
+    (list r t)))
+(define (one-of-two x)
+  (future
+    (lambda ()
+      (guard (e (#t (list 'caught e)))
+        (call-later (lambda () (raise x)))))))
+(define (escapes-in-two-futures) (await-all (one-of-two 'a) (one-of-two 'b)))
+(define (escapes-in-a-future) (await (one-of-two 'a)))
+(define (cancelled) (guard (e (#t (list 'caught e))) (call-later (lambda () (raise 'cancelled)))))
+(define (after-cancelled) (guard (e (#t (list 'caught e))) (tick)))
+(define (escapes-elsewhere) (guard (e (#t (list 'caught e))) (on-thread (lambda () (raise 'a)))))
+(define (returns-elsewhere) (on-thread (lambda () 1)))
+"#;
+
+fn program<S: Strategy>() -> (Isolate<S>, vali_runtime::ModuleId) {
+    program_in(&HeapConfig::default())
+}
+
+fn program_in<S: Strategy>(config: &HeapConfig) -> (Isolate<S>, vali_runtime::ModuleId) {
+    let program = pollster::block_on(compile_program(PROGRAM, &Identity::new("chain"), &Chain))
+        .unwrap_or_else(|e| panic!("{}", e.message));
+    let isolate = Isolate::<S>::new(config);
+    let (id, body) = isolate
+        .with(|cx| {
+            cx.install_primitives()?;
+            let id = vali_compiler::load(cx, program)?;
+            Ok((id, cx.module_body(id)?))
+        })
+        .unwrap();
+    pollster::block_on(isolate.callable(&body).call([])).unwrap();
+    (isolate, id)
+}
+
+/// Runs `name` to its value, written, or its error, collecting garbage
+/// at every pause.
+fn run<S: Strategy>(isolate: &Isolate<S>, id: vali_runtime::ModuleId, name: &str) -> String {
+    run_with(isolate, id, name, CallOptions::default())
+}
+
+/// As `run`, under `options`, giving up after a million polls.
+fn run_with<S: Strategy>(
+    isolate: &Isolate<S>,
+    id: vali_runtime::ModuleId,
+    name: &str,
+    options: CallOptions,
+) -> String {
+    let procedure = isolate
+        .with(|cx| Ok(cx.variable(id, name).expect("defined")))
+        .unwrap();
+    let mut call = isolate.callable(&procedure).call_with([], options);
+    let mut task = Context::from_waker(Waker::noop());
+    let mut polls = 0;
+    let result = loop {
+        if let Poll::Ready(result) = Pin::new(&mut call).poll(&mut task) {
+            break result;
+        }
+        polls += 1;
+        assert!(polls < 1_000_000, "{name} is still pending");
+        isolate
+            .with(|cx| {
+                cx.collect_garbage();
+                Ok(())
+            })
+            .unwrap();
+    };
+    match result {
+        Ok(value) => isolate.with(|cx| cx.write_string(&value)).unwrap(),
+        Err(e) => format!("error: {}", Error::from(e)),
+    }
+}
+
+macro_rules! under_every_strategy {
+    ($f:ident) => {
+        $f::<NoCollection>();
+        $f::<DeferredHeadered>();
+        $f::<DeferredSideCounts>();
+        $f::<PreciseHeadered>();
+        $f::<PreciseSideCounts>();
+    };
+}
+
+fn inherits<S: Strategy>() {
+    let (isolate, id) = program::<S>();
+    assert_eq!(run(&isolate, id, "inherits-parameter"), "2");
+    assert_eq!(run(&isolate, id, "inherits-handler"), "11");
+    assert_eq!(run(&isolate, id, "guard-in-callback"), "(inner x)");
+}
+
+#[test]
+fn a_callback_runs_in_the_dynamic_state_of_its_bridge_call() {
+    under_every_strategy!(inherits);
+}
+
+fn escapes<S: Strategy>() {
+    let (isolate, id) = program::<S>();
+    let dropped = |name: &str| {
+        let before = DROPPED.get();
+        let written = run(&isolate, id, name);
+        (written, DROPPED.get() - before)
+    };
+    assert_eq!(dropped("escapes"), ("(out 1)".to_owned(), 1));
+    assert_eq!(dropped("escapes-deep"), ("deep".to_owned(), 2));
+    assert_eq!(dropped("unwinds"), ("(in cb-in cb-out out)".to_owned(), 1));
+    assert_eq!(dropped("guarded-raise"), ("(caught boom)".to_owned(), 1));
+    assert_eq!(dropped("guarded-error"), ("\"bad\"".to_owned(), 1));
+    assert_eq!(dropped("guarded-deep"), ("(caught deep)".to_owned(), 2));
+    // The isolate is whole after the escapes: the dropped callbacks' runs
+    // are torn down, and the next call runs.
+    assert_eq!(run(&isolate, id, "plain"), "7");
+    assert_eq!(isolate.with(|cx| Ok(cx.paused_runs())).unwrap(), 0);
+}
+
+#[test]
+fn a_callback_escapes_to_the_run_it_is_nested_in() {
+    under_every_strategy!(escapes);
+}
+
+fn uncaught<S: Strategy>() {
+    let (isolate, id) = program::<S>();
+    let nobody = run(&isolate, id, "uncaught");
+    assert!(
+        nobody.contains("failed:") && nobody.contains("nobody"),
+        "{nobody}"
+    );
+    let error = run(&isolate, id, "uncaught-error");
+    assert!(error.starts_with("\"failed:"), "{error}");
+}
+
+#[test]
+fn what_no_handler_takes_goes_to_the_bridge() {
+    under_every_strategy!(uncaught);
+}
+
+fn barrier<S: Strategy>() {
+    let (isolate, id) = program::<S>();
+    assert_eq!(run(&isolate, id, "save"), "1");
+    let reentered = run(&isolate, id, "reenter");
+    assert!(
+        reentered.contains("captured in callback task")
+            && reentered.contains("cannot be invoked in the call's own task"),
+        "{reentered}"
+    );
+}
+
+#[test]
+fn a_continuation_from_a_finished_callback_cannot_be_reentered() {
+    under_every_strategy!(barrier);
+}
+
+fn guard_without_a_clause<S: Strategy>() {
+    let (isolate, id) = program::<S>();
+    // Re-raised from the guard: the callback, and its handler's
+    // continuation, ended with the escape.
+    assert_eq!(run(&isolate, id, "guard-no-match"), "(rest 10)");
+    assert_eq!(run(&isolate, id, "guard-nested-no-match"), "(outer boom)");
+}
+
+#[test]
+fn a_guard_with_no_clause_for_a_callback_raise_raises_on() {
+    under_every_strategy!(guard_without_a_clause);
+}
+
+fn several_escapes<S: Strategy>() {
+    let (isolate, id) = program::<S>();
+    // The bridge finished in the poll its callback escaped in: the next
+    // bridge call gets its own answer.
+    assert_eq!(
+        run(&isolate, id, "escape-and-finish"),
+        "(escaped \"tick\" \"tick\" 1)"
+    );
+    // Two callbacks escape to one run: it takes the first, once.
+    assert_eq!(run(&isolate, id, "two-escapes"), "(first \"tick\" (first))");
+    assert_eq!(run(&isolate, id, "two-raises"), "((caught a) \"tick\")");
+    // Two runs of one call each take their own.
+    assert_eq!(
+        run(&isolate, id, "escapes-in-two-futures"),
+        "((caught a) (caught b))"
+    );
+    assert_eq!(isolate.with(|cx| Ok(cx.paused_runs())).unwrap(), 0);
+}
+
+#[test]
+fn escapes_of_several_callbacks_each_reach_their_run_once() {
+    under_every_strategy!(several_escapes);
+}
+
+fn cancelled<S: Strategy>() {
+    let (isolate, id) = program::<S>();
+    let procedure = isolate
+        .with(|cx| Ok(cx.variable(id, "cancelled").expect("defined")))
+        .unwrap();
+    for polls in 1..=4 {
+        let mut call = isolate.callable(&procedure).call([]);
+        let mut task = Context::from_waker(Waker::noop());
+        for _ in 0..polls {
+            if Pin::new(&mut call).poll(&mut task).is_ready() {
+                break;
+            }
+        }
+        drop(call);
+        // Nothing of the dropped call's escape reaches the next.
+        assert_eq!(run(&isolate, id, "after-cancelled"), "\"tick\"", "{polls}");
+    }
+}
+
+#[test]
+fn a_cancelled_calls_escape_goes_with_it() {
+    under_every_strategy!(cancelled);
+}
+
+#[test]
+fn a_future_escaped_to_before_it_marks_its_task_takes_the_escape() {
+    let (isolate, id) = program_in::<DeferredHeadered>(&HeapConfig {
+        metered: true,
+        ..HeapConfig::default()
+    });
+    for budget in (1..80).chain([200, 1000]) {
+        let options = CallOptions {
+            poll_budget: Some(budget),
+            ..Default::default()
+        };
+        assert_eq!(
+            run_with(&isolate, id, "escapes-in-a-future", options),
+            "(caught a)",
+            "{budget}"
+        );
+    }
+}
+
+fn elsewhere<S: Strategy>() {
+    let (isolate, id) = program::<S>();
+    let isolate = Arc::new(isolate);
+    let (send, receive) = std::sync::mpsc::channel();
+    let ours = Arc::clone(&isolate);
+    std::thread::spawn(move || {
+        let call = |name: &str| {
+            let procedure = ours
+                .with(|cx| Ok(cx.variable(id, name).expect("defined")))
+                .unwrap();
+            // `block_on` sleeps until the call is woken.
+            let value = pollster::block_on(ours.callable(&procedure).call([])).unwrap();
+            ours.with(|cx| cx.write_string(&value)).unwrap()
+        };
+        let _ = send.send((call("returns-elsewhere"), call("escapes-elsewhere")));
+    });
+    let written = receive
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the escape wakes its call");
+    assert_eq!(
+        written,
+        ("\"returned\"".to_owned(), "(caught a)".to_owned())
+    );
+}
+
+#[test]
+fn an_escape_wakes_its_run_wherever_the_callback_ran() {
+    under_every_strategy!(elsewhere);
+}
