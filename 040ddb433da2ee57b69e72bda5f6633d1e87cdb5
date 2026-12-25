@@ -147,6 +147,24 @@
       "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
     },
     {
+      "unresolved": false,
+      "key": {
+        "uuid": "3b91a6d3_db7781df",
+        "filename": "crates/vali-runtime/src/vm.rs",
+        "patchSetId": 2
+      },
+      "lineNbr": 2943,
+      "author": {
+        "id": 1004381
+      },
+      "writtenOn": "2026-12-25T10:49:51Z",
+      "side": 1,
+      "message": "Fixed in patch set 4. Each `Outer` now keeps its own run\u0027s count of catches, and `raise_target` counts only the runs out to the first that has gone on from its bridge call (`Outer::catch_reachable`). The `outer_catches` total is gone. When its catch can no longer be reached, `%guard`\u0027s handler raises the object itself (`%catch-reachable?`), so the bridge\u0027s `SchemeError::raised` is `late`, not the internal vector. The test now checks for `failed: uncaught exception: late`, and your `seen` example gives `(bridge-got \"failed: uncaught exception: x ...\")`. On patch set 3\u0027s count that example fails.",
+      "parentUuid": "6d59d559_37e38076",
+      "revId": "040ddb433da2ee57b69e72bda5f6633d1e87cdb5",
+      "serverId": "d5d70762-12d0-45a1-890d-524b12d3f735"
+    },
+    {
       "unresolved": true,
       "key": {
         "uuid": "23cc2f54_36178486",
